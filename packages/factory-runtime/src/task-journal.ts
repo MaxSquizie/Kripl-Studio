@@ -59,6 +59,13 @@ function validateJudge(task: FactoryTaskState, evidence: FactoryJudgeEvidence, e
   ensure(evidence.findings.every(nonempty) && (evidence.verdict === "accept" || evidence.findings.length > 0), "Invalid findings");
 }
 
+export function assertIntegrationEvidence(task: FactoryTaskState, revision: string, gate: FactoryGateEvidence, judge: FactoryJudgeEvidence): void {
+  ensure(task.status === "verified", "Task cannot be integrated");
+  ensure(gatePassed(task, gate, revision), "Integration proof failed");
+  validateJudge(task, judge, revision);
+  ensure(judge.verdict === "accept", "Integration is not approved");
+}
+
 function ready(task: FactoryTaskState, tasks: FactoryTaskState[]): boolean {
   return task.status === "queued" && task.attempts < task.definition.maxAttempts &&
     task.definition.dependencies.every(id => tasks.some(dep => dep.definition.id === id && dep.status === "integrated"));
@@ -148,9 +155,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       return;
     case "task.integrated":
       ensure(state.phase === "running" && task.status === "verified" && revision(event.revision), "Task cannot be integrated");
-      ensure(gatePassed(task, event.gate, event.revision), "Integration proof failed");
-      validateJudge(task, event.judge, event.revision);
-      ensure(event.judge.verdict === "accept", "Integration is not approved");
+      assertIntegrationEvidence(task, event.revision, event.gate, event.judge);
       task.integrationRevision = event.revision;
       task.status = "integrated";
       return;

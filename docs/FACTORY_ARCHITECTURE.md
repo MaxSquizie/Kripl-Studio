@@ -16,7 +16,7 @@ The new @kripl/factory-runtime package depends only on @kripl/core and does not 
 
 The pool allocates capacity across explicitly configured model roles, capabilities and shared resource groups. Model availability must be established by the host. A pinned assignment waits rather than silently switching. Only existing loopback endpoints are allowed until explicit LAN policy and credential handling are implemented. The pool is not yet wired to actual inference requests. No cloud fallback.
 
-Separate task worktrees, verified candidate revisions, independently generated proof results, fresh read-only judge sessions, and controlled integration are required before any agent can execute in the factory. Worktree isolation does not constitute a security sandbox. User checkout is never modified implicitly. No publication or automatic merge into main by default.
+The Git workspace host clones committed source into a private repository without shared object links or an origin remote; it creates detached attempt worktrees and seals candidates into commits. It rejects changed worker HEADs, edits outside the task scope, and symlink/submodule changes. Separate inspection worktrees can detect tracked or nonignored untracked mutations. Integration uses Git merge-tree to produce a new candidate revision without changing the result ref; conflicts leave that ref unchanged. Promotion requires verification evidence on the new revision and uses update-ref with the expected previous head. This is a low-level trusted-host API: durable integration intent and journal/ref reconciliation, actual check execution, read-only permission enforcement, worker termination and worktree recovery remain necessary before connecting real agents. Uncommitted source changes are intentionally excluded; failed and unfinished worktrees are retained rather than deleted automatically. Requires Git 2.38 or newer for merge-tree --write-tree. Worktree isolation does not constitute a security sandbox. User checkout is never modified implicitly. No publication or automatic merge into main by default.
 
 ## Implementation stages
 
@@ -24,7 +24,8 @@ Separate task worktrees, verified candidate revisions, independently generated p
 - [x] Durable SQLite journal, initial schema migration, stale-writer rejection and token reservation/accounting.
 - [x] Explicit interrupted-run recovery: pause, fail interrupted attempts, preserve uncertain reservations and prevent dispatch until reconciled.
 - [ ] Host reconciliation: confirm process termination, inspect worktrees and integration intents, obtain authoritative usage or explicit owner reconciliation; wire recovery and storage into Electron.
-- [ ] Worktree/snapshot host, permissions, trusted gate executor, manual approval evidence and integration transactions.
+- [x] Private Git clone, separate attempt and inspection worktrees, candidate sealing, path-scoped per-file diffs, conflict-safe integration preparation and revision-bound CAS promotion.
+- [ ] Host lifecycle, worktree reopen/cleanup, permissions, trusted gate executor, manual approval evidence and durable integration intents/reconciliation.
 - [ ] Director planning adapter, role templates, validated structured output, bounded repair and actual worker/judge orchestration.
 - [ ] Model registry, shared inference admission with Agent, explicit LAN policy and provider capability verification.
 - [ ] Document import, immutable content references, extraction and retrieval.
@@ -42,3 +43,5 @@ Manual proof criteria currently remain held; the owner approval flow is intentio
 
 - [Node SQLite API](https://nodejs.org/download/release/v22.13.0/docs/api/sqlite.html): built-in database without another native dependency (experimental in Node 22).
 - [SQLite transactions](https://www.sqlite.org/lang_transaction.html) and [WAL synchronization](https://www.sqlite.org/pragma.html#pragma_synchronous): transactional writer admission and durable commits.
+
+- [Git merge-tree](https://git-scm.com/docs/git-merge-tree), [update-ref](https://git-scm.com/docs/git-update-ref), [clone](https://git-scm.com/docs/git-clone): separate integration preview, expected-head ref update, and independent object storage.

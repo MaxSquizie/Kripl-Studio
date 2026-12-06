@@ -1,0 +1,339 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, realpath } from "node:fs/promises";
+import { devNull } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import type { FactoryGateEvidence, FactoryJudgeEvidence, FactoryTaskState } from "@kripl/core";
+import { assertIntegrationEvidence } from "./task-journal.js";
+
+const exec = promisify(execFile);
+const RESULT_REF = "refs/heads/kripl-factory-result";
+const TIMEOUT = 120_000;
+const MAX_OUTPUT = 8 * 1024 * 1024;
+
+export interface FactoryWorktree {
+  id: string;
+  path: string;
+  baseRevision: string;
+  taskId: string;
+  attemptId: string;
+}
+
+export interface FactoryFileChange {
+  path: string;
+  status: "added" | "modified" | "deleted";
+}
+
+export interface FactoryCandidate {
+  id: string;
+  taskId: string;
+  attemptId: string;
+  baseRevision: string;
+  revision: string;
+  changes: FactoryFileChange[];
+}
+
+export interface FactoryIntegration {
+  id: string;
+  candidateId: string;
+  previousRevision: string;
+  revision: string;
+}
+
+export type FactoryIntegrationPreparation =
+  | { kind: "ready"; integration: FactoryIntegration }
+  | { kind: "conflict" };
+
+export interface FactoryInspection {
+  id: string;
+  path: string;
+  revision: string;
+}
+
+class GitError extends Error {
+  constructor(readonly code: unknown, command: string) {
+    super("Git " + command + " failed (" + String(code ?? "unknown") + ")");
+  }
+}
+
+function ensure(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function oid(value: string): string {
+  ensure(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value), "Expected an exact Git object ID");
+  return value;
+}
+
+function safePath(value: string): string {
+  ensure(typeof value === "string" && value.length > 0 && value.length <= 32768, "Invalid repository path");
+  ensure(!/[\\:\x00-\x1f\x7f<>|?*"]/.test(value), "Non-portable repository path");
+  for (const part of value.split("/")) {
+    ensure(part && part !== "." && part !== ".." && part.toLowerCase() !== ".git" &&
+      !/[. ]$/.test(part) && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part),
+      "Non-portable repository path");
+  }
+  return value;
+}
+
+function scope(paths: readonly string[]): string[] {
+  return [...new Set(paths.map(value => value.endsWith("/") ? safePath(value.slice(0, -1)) + "/" : safePath(value)))];
+}
+
+function within(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
+}
+
+function splitNull(output: Buffer): string[] {
+  if (!output.length) return [];
+  const text = output.toString("utf8");
+  ensure(Buffer.from(text, "utf8").equals(output) && text.endsWith("\0"), "Invalid Git path encoding");
+  return text.slice(0, -1).split("\0");
+}
+
+function parseChanges(output: Buffer, paths: readonly string[]): FactoryFileChange[] {
+  const parts = splitNull(output);
+  ensure(parts.length % 2 === 0, "Invalid raw diff");
+  const result: FactoryFileChange[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const header = /^:([0-7]{6}) ([0-7]{6}) [a-f0-9]+ [a-f0-9]+ ([AMD])$/.exec(parts[i]!);
+    ensure(header, "Unsupported Git change");
+    const path = safePath(parts[i + 1]!);
+    ensure(["000000", "100644", "100755"].includes(header[1]!) &&
+      ["000000", "100644", "100755"].includes(header[2]!), "Symlink or submodule changes are unsupported");
+    ensure(paths.some(prefix => prefix.endsWith("/") ? path.startsWith(prefix) : path === prefix), "Change outside task scope: " + path);
+    result.push({ path, status: header[3] === "A" ? "added" : header[3] === "D" ? "deleted" : "modified" });
+  }
+  return result;
+}
+
+function gitEnv(): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+  return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
+}
+
+async function git(cwd: string, args: string[], hooks: string): Promise<Buffer> {
+  try {
+    const result = await exec("git", [
+      "-c", "core.hooksPath=" + hooks,
+      "-c", "core.autocrlf=false",
+      "-c", "core.fsmonitor=false",
+      "-c", "core.protectNTFS=true",
+      "-c", "core.protectHFS=true",
+      "-c", "user.name=Kripl Factory",
+      "-c", "user.email=kripl-factory@localhost",
+      "-c", "commit.gpgSign=false",
+      "--literal-pathspecs",
+      ...args
+    ], { cwd, env: gitEnv(), encoding: "buffer", timeout: TIMEOUT, maxBuffer: MAX_OUTPUT, windowsHide: true });
+    return Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout, "utf8");
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+    throw new GitError(code, args[0] ?? "command");
+  }
+}
+
+type AttemptEntry = { worktree: FactoryWorktree; allowedPaths: string[]; candidateId?: string };
+
+export class FactoryGitWorkspace {
+  private readonly attempts = new Map<string, AttemptEntry>();
+  private readonly candidates = new Map<string, FactoryCandidate>();
+  private readonly integrations = new Map<string, FactoryIntegration>();
+  private readonly inspections = new Map<string, FactoryInspection>();
+  private queue: Promise<void> = Promise.resolve();
+
+  private constructor(
+    readonly root: string,
+    private readonly repository: string,
+    private readonly hooks: string,
+    readonly baseRevision: string
+  ) {}
+
+  static async create(sourcePath: string, storageRoot: string, baseRevision: string): Promise<FactoryGitWorkspace> {
+    oid(baseRevision);
+    const source = await realpath(sourcePath);
+    await mkdir(storageRoot, { recursive: true });
+    const storage = await realpath(storageRoot);
+    ensure(!within(source, storage), "Factory storage must be outside the source checkout");
+    const root = await mkdtemp(join(storage, "factory-"));
+    const hooks = join(root, "hooks");
+    await mkdir(hooks);
+    const repository = join(root, "repository");
+    const sourceRoot = (await git(source, ["rev-parse", "--show-toplevel"], hooks)).toString("utf8").trim();
+    ensure(relative(source, await realpath(sourceRoot)) === "", "Expected source repository root");
+    const common = (await git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], hooks)).toString("utf8").trim();
+    ensure(!within(await realpath(common), storage), "Factory storage must be outside source Git metadata");
+    const type = (await git(source, ["cat-file", "-t", baseRevision], hooks)).toString("utf8").trim();
+    ensure(type === "commit", "Factory base must be a commit");
+    await git(root, ["clone", "--no-local", "--no-checkout", "--no-tags", "--", source, repository], hooks);
+    try {
+      await git(repository, ["cat-file", "-e", baseRevision + "^{commit}"], hooks);
+    } catch (error) {
+      if (!(error instanceof GitError)) throw error;
+      await git(repository, ["fetch", "--no-tags", "--", source, baseRevision], hooks);
+    }
+    await git(repository, ["remote", "remove", "origin"], hooks);
+    await git(repository, ["update-ref", RESULT_REF, baseRevision, "0".repeat(baseRevision.length)], hooks);
+    return new FactoryGitWorkspace(root, repository, hooks, baseRevision);
+  }
+
+  resultRevision(): Promise<string> {
+    return this.serial(() => this.head());
+  }
+
+  createAttempt(taskId: string, attemptId: string, allowedPaths: readonly string[]): Promise<FactoryWorktree> {
+    return this.serial(async () => {
+      ensure(taskId.trim() && attemptId.trim(), "Missing task or attempt identity");
+      ensure(![...this.attempts.values()].some(entry => entry.worktree.attemptId === attemptId), "Attempt already exists");
+      const paths = scope(allowedPaths);
+      const baseRevision = await this.head();
+      const id = randomUUID();
+      const path = join(this.root, "attempt-" + id);
+      await this.run(["worktree", "add", "--detach", path, baseRevision]);
+      const worktree = { id, path, baseRevision, taskId, attemptId };
+      this.attempts.set(id, { worktree, allowedPaths: paths });
+      return structuredClone(worktree);
+    });
+  }
+
+  seal(worktreeId: string): Promise<FactoryCandidate> {
+    return this.serial(async () => {
+      const entry = this.attempts.get(worktreeId);
+      ensure(entry && !entry.candidateId, "Unknown or already sealed attempt");
+      const { worktree, allowedPaths } = entry;
+      const head = await this.text(["rev-parse", "HEAD"], worktree.path);
+      ensure(head === worktree.baseRevision, "Worker changed its base revision");
+      await this.run(["add", "-A", "--", "."], worktree.path);
+      const tree = oid(await this.text(["write-tree"], worktree.path));
+      const changes = await this.changes(worktree.baseRevision, tree, allowedPaths);
+      const revision = oid(await this.text(["commit-tree", tree, "-p", worktree.baseRevision, "-m", "Kripl Factory candidate"]));
+      const id = randomUUID();
+      await this.run(["update-ref", "refs/kripl/candidates/" + id, revision, "0".repeat(revision.length)]);
+      const candidate = { id, taskId: worktree.taskId, attemptId: worktree.attemptId, baseRevision: worktree.baseRevision, revision, changes };
+      entry.candidateId = id;
+      this.candidates.set(id, candidate);
+      return structuredClone(candidate);
+    });
+  }
+
+  candidateDiff(candidateId: string, filePath: string): Promise<string> {
+    return this.serial(async () => {
+      const candidate = this.candidate(candidateId);
+      const path = safePath(filePath);
+      ensure(candidate.changes.some(change => change.path === path), "File is not part of candidate");
+      const output = await this.run(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", candidate.baseRevision, candidate.revision, "--", path]);
+      return output.toString("utf8");
+    });
+  }
+
+  prepareIntegration(candidateId: string, task: FactoryTaskState): Promise<FactoryIntegrationPreparation> {
+    return this.serial(async () => {
+      const candidate = this.candidate(candidateId);
+      this.assertCandidate(task, candidate);
+      const previousRevision = await this.head();
+      ensure(previousRevision !== candidate.revision, "Candidate already integrated");
+      const ancestor = await this.text(["merge-base", previousRevision, candidate.revision]);
+      ensure(ancestor === candidate.baseRevision, "Candidate base is stale or already integrated");
+      let tree: string;
+      try {
+        tree = oid((await this.text(["merge-tree", "--write-tree", previousRevision, candidate.revision])).split(/\r?\n/)[0]!);
+      } catch (error) {
+        if (error instanceof GitError && error.code === 1) return { kind: "conflict" };
+        throw error;
+      }
+      const entry = [...this.attempts.values()].find(item => item.candidateId === candidateId);
+      ensure(entry, "Candidate attempt missing");
+      await this.changes(previousRevision, tree, entry.allowedPaths);
+      const revision = oid(await this.text(["commit-tree", tree, "-p", previousRevision, "-p", candidate.revision, "-m", "Kripl Factory integration"]));
+      const id = randomUUID();
+      await this.run(["update-ref", "refs/kripl/integrations/" + id, revision, "0".repeat(revision.length)]);
+      const integration = { id, candidateId, previousRevision, revision };
+      this.integrations.set(id, integration);
+      return { kind: "ready", integration: structuredClone(integration) };
+    });
+  }
+
+  promoteIntegration(id: string, task: FactoryTaskState, gate: FactoryGateEvidence, judge: FactoryJudgeEvidence): Promise<string> {
+    return this.serial(async () => {
+      const integration = this.integrations.get(id);
+      ensure(integration, "Unknown integration");
+      this.assertCandidate(task, this.candidate(integration.candidateId));
+      assertIntegrationEvidence(task, integration.revision, gate, judge);
+      ensure(await this.head() === integration.previousRevision, "Integration head changed; prepare and verify again");
+      await this.run(["update-ref", RESULT_REF, integration.revision, integration.previousRevision]);
+      this.integrations.delete(id);
+      return integration.revision;
+    });
+  }
+
+  createInspection(revision: string): Promise<FactoryInspection> {
+    return this.serial(async () => {
+      oid(revision);
+      ensure([...this.candidates.values()].some(c => c.revision === revision) ||
+        [...this.integrations.values()].some(i => i.revision === revision) ||
+        revision === await this.head(), "Unknown inspection revision");
+      const id = randomUUID();
+      const path = join(this.root, "inspection-" + id);
+      await this.run(["worktree", "add", "--detach", path, revision]);
+      const inspection = { id, path, revision };
+      this.inspections.set(id, inspection);
+      return structuredClone(inspection);
+    });
+  }
+
+  assertInspectionClean(id: string): Promise<void> {
+    return this.serial(async () => {
+      const inspection = this.inspections.get(id);
+      ensure(inspection, "Unknown inspection");
+      ensure(await this.text(["rev-parse", "HEAD"], inspection.path) === inspection.revision, "Inspection revision changed");
+      ensure(!(await this.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], inspection.path)).length, "Inspection worktree changed");
+    });
+  }
+
+  removeInspection(id: string): Promise<void> {
+    return this.serial(async () => {
+      const inspection = this.inspections.get(id);
+      ensure(inspection, "Unknown inspection");
+      await this.run(["worktree", "remove", inspection.path]);
+      this.inspections.delete(id);
+    });
+  }
+
+  private assertCandidate(task: FactoryTaskState, candidate: FactoryCandidate): void {
+    ensure(task.status === "verified" && task.definition.id === candidate.taskId &&
+      task.attemptId === candidate.attemptId && task.candidateRevision === candidate.revision,
+      "Candidate does not match verified task attempt");
+    ensure(task.gate && task.judge, "Candidate evidence missing");
+    assertIntegrationEvidence(task, candidate.revision, task.gate, task.judge);
+  }
+
+  private candidate(id: string): FactoryCandidate {
+    const candidate = this.candidates.get(id);
+    ensure(candidate, "Unknown candidate");
+    return candidate;
+  }
+
+  private async changes(from: string, to: string, paths: readonly string[]): Promise<FactoryFileChange[]> {
+    return parseChanges(await this.run(["diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "-z", from, to, "--"]), paths);
+  }
+
+  private head(): Promise<string> {
+    return this.text(["rev-parse", "--verify", RESULT_REF]).then(oid);
+  }
+
+  private run(args: string[], cwd = this.repository): Promise<Buffer> {
+    return git(resolve(cwd), args, this.hooks);
+  }
+
+  private async text(args: string[], cwd = this.repository): Promise<string> {
+    return (await this.run(args, cwd)).toString("utf8").trim();
+  }
+
+  private serial<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(operation);
+    this.queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}

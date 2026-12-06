@@ -131,6 +131,7 @@ export class FactoryCoordinator {
             continue;
           }
           this.append({ type: "plan.revision-proposed", proposal: { request, tasks } });
+          if (this.automatic(this.state())) this.append({ type: "plan.revision-accepted" });
           return this.result("progress");
         }
         return this.result("blocked", "Director revision rejected: " + (diagnostic?.error ?? "Repair limit reached"));
@@ -245,17 +246,21 @@ export class FactoryCoordinator {
     });
     if (approved) {
       const record = this.store.submittedCandidates(this.runId).find(item => item.taskId === approved.definition.id && item.attemptId === approved.attemptId && item.revision === approved.candidateRevision);
-      if (!record) return this.result("blocked", "Approved candidate record is missing");
-      const candidate = await this.workspace.restoreCandidate(record);
-      if (approved.manualApproval && candidate.baseRevision !== await this.workspace.resultRevision()) {
-        if (auto && approved.attempts < factoryTaskAttemptLimit(approved)) {
-          this.append({ type: "task.retried", taskId: approved.definition.id });
-          return this.result("progress");
-        }
-        return this.result("blocked", "Approved candidate is stale; retry against current result");
+      if (!approved.attemptId) return this.result("blocked", "Held candidate attempt is missing");
+      const attempt = { taskId: approved.definition.id, attemptId: approved.attemptId };
+      if (auto) this.append({ type: "task.recheck", ...attempt });
+      try {
+        if (!record) throw new Blocked("Approved candidate record is missing");
+        const candidate = await this.workspace.restoreCandidate(record);
+        if (approved.manualApproval && candidate.baseRevision !== await this.workspace.resultRevision()) throw new Blocked("Approved candidate is stale; retry against current result");
+        if (!auto) this.append({ type: "task.recheck", ...attempt });
+        return this.verifyAndIntegrate(candidate, approved, attempt);
+      } catch (error) {
+        const reason = error instanceof Blocked ? error.message : "Saved candidate could not be restored";
+        if (!auto) return this.result("blocked", reason);
+        this.hold(attempt, reason);
+        return this.result("progress");
       }
-      this.append({ type: "task.recheck", taskId: record.taskId, attemptId: record.attemptId });
-      return this.verifyAndIntegrate(candidate, approved, { taskId: record.taskId, attemptId: record.attemptId });
     }
     const ready = run.snapshot.tasks.filter(task => task.status === "queued" && task.attempts < factoryTaskAttemptLimit(task) && task.definition.dependencies.every(id =>
       run.snapshot.tasks.some(dep => dep.definition.id === id && dep.status === "integrated")));

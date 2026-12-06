@@ -253,6 +253,10 @@ export class FactoryDesktopService {
         }
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
+        const fullAuto = snapshot.autoConfirmRequests === true && snapshot.autonomousAcceptance === true;
+        if (fullAuto && current.run.budget.uncertain > 0 && ["run", "step", "retry", "resume", "plan", "replan"].includes(command.kind)) {
+          this.store.settleIdleUncertainEstimates(id);
+        }
         if (command.kind === "approve-candidate") {
           const task = snapshot.tasks.find(item => item.definition.id === command.taskId && item.attemptId === command.attemptId && item.candidateRevision === command.revision);
           ensure(task && task.status === "held", "Stale or unavailable candidate");
@@ -305,7 +309,10 @@ export class FactoryDesktopService {
         if (command.kind === "pause" || command.kind === "resume" || command.kind === "stop") {
           ensure(!snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Task is still active; reconcile before changing phase");
           const type = command.kind === "pause" ? "run.paused" : command.kind === "resume" ? "run.resumed" : "run.stopped";
-          this.store.append(id, command.expectedSequence, { type });
+          if (command.kind === "resume" && fullAuto && snapshot.pendingPlanRevision && snapshot.definition.autonomy !== "strict-plan") {
+            const revised = this.store.append(id, command.expectedSequence, { type: "plan.revision-accepted" });
+            this.store.append(id, revised.snapshot.sequence, { type });
+          } else this.store.append(id, command.expectedSequence, { type });
           return { view: this.catalog.get(id) };
         }
         const models = new FactoryModelPool(configuration.models, configuration.resourceGroups);
@@ -318,7 +325,7 @@ export class FactoryDesktopService {
             if (first) live.activity = first;
             else delete live.activity;
           }
-        }, (request, signal) => this.waitForConfirmation(id, request, signal));
+        }, (request, signal) => this.waitForConfirmation(id, request, signal), snapshot.autoConfirmRequests === true);
         const checks = snapshot.checks ?? [];
         const allowed = execution.checkExecutionAllowed?.() === true;
         const coordinatorSettings = { ...configuration.coordinator, stagedPlanning: configuration.coordinator.stagedPlanning ?? true, approvedCheckIds: checks.map(check => check.id), maxParallelWorkers: snapshot.autoConfirmRequests === true ? configuration.coordinator.maxParallelWorkers ?? 1 : 1 };
@@ -349,7 +356,12 @@ export class FactoryDesktopService {
                 }
                 if (this.store.get(id).snapshot.phase === "draft" && !live.control) await coordinator.start();
               }
-              const result = command.kind === "replan" ? await coordinator.proposeRevision(command.text) : kind === "plan" ? await coordinator.proposePlan() : kind === "step" ? await coordinator.step() : await coordinator.runUntilBlocked(100, () => Boolean(live.control));
+              let result = command.kind === "replan" ? await coordinator.proposeRevision(command.text) : kind === "plan" ? await coordinator.proposePlan() : kind === "step" ? await coordinator.step() : await coordinator.runUntilBlocked(100, () => Boolean(live.control));
+              while (kind === "run" && fullAuto && !live.control && result.kind === "blocked" && result.reason === "Execution step limit reached") {
+                const sequence = result.snapshot.snapshot.sequence;
+                result = await coordinator.runUntilBlocked(100, () => Boolean(live.control));
+                if (result.snapshot.snapshot.sequence === sequence) break;
+              }
               if (live.control && !turns.hasUnconfirmedTermination && !this.store.pendingIntegration(id)) {
                 const state = this.store.get(id);
                 if ((state.snapshot.phase === "running" || (state.snapshot.phase === "draft" && live.control === "stop")) && !state.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status))) {

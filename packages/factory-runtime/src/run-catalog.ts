@@ -144,11 +144,12 @@ export class FactoryRunCatalog {
     const run = this.store.get(id);
     const config = this.store.configuration(id);
     const idleHeld = run.snapshot.tasks.some(task => task.status === "held" && task.candidateRevision) && !run.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)) && run.budget.reserved === 0 && run.budget.uncertain === 0 && !this.store.pendingIntegration(id);
+    const idleAuto = run.snapshot.autoConfirmRequests === true && run.snapshot.autonomousAcceptance === true && !run.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)) && !this.store.pendingIntegration(id) && (run.budget.reserved === 0 || (run.budget.uncertain > 0 && this.store.listReservations(id).every(reservation => reservation.state !== "open")));
     return {
       run,
       workers: factoryWorkers(run.snapshot),
       configuration: config ? { models: config.models, resourceGroups: config.resourceGroups, coordinator: config.coordinator } : null,
-      recoveryRequired: !config || (!this.recovered.has(id) && !idleHeld && (run.snapshot.phase === "running" || run.snapshot.phase === "paused" || run.budget.reserved > 0 || Boolean(this.store.pendingIntegration(id))))
+      recoveryRequired: !config || (!this.recovered.has(id) && !idleHeld && !idleAuto && (run.snapshot.phase === "running" || run.snapshot.phase === "paused" || run.budget.reserved > 0 || Boolean(this.store.pendingIntegration(id))))
     };
   }
 

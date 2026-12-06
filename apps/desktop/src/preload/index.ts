@@ -12,6 +12,7 @@ const IPC = {
   factoryCommand: "kripl:factory-command",
   factoryChanges: "kripl:factory-changes",
   factoryFileDiff: "kripl:factory-file-diff",
+  factoryControl: "kripl:factory-control",
   appInfo: "kripl:app-info",
   windowMinimize: "kripl:window-minimize",
   windowToggleMaximize: "kripl:window-toggle-maximize",
@@ -94,7 +95,8 @@ const factoryApi: FactoryDesktopApi = {
   readFactoryDocument: (runId: string, documentId: string) => ipcRenderer.invoke(IPC.factoryReadDocument, runId, documentId),
   commandFactoryRun: (runId: string, command: FactoryDesktopCommand) => ipcRenderer.invoke(IPC.factoryCommand, runId, command),
   listFactoryChanges: (runId: string) => ipcRenderer.invoke(IPC.factoryChanges, runId),
-  getFactoryFileDiff: (runId: string, attemptId: string, path: string) => ipcRenderer.invoke(IPC.factoryFileDiff, runId, attemptId, path)
+  getFactoryFileDiff: (runId: string, attemptId: string, path: string) => ipcRenderer.invoke(IPC.factoryFileDiff, runId, attemptId, path),
+  requestFactoryControl: (runId: string, executionId: string, control: "pause" | "stop") => ipcRenderer.invoke(IPC.factoryControl, runId, executionId, control)
 };
 
 const api = {

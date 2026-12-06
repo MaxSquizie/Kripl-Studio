@@ -204,3 +204,14 @@ test("worker assignment is preserved across retry and replay", async t => {
     assert.equal(reopened.get("run").snapshot.workers[0].name, "Manual");
   } finally { reopened.close(); }
 });
+
+test("continuous coordinator stops at a task boundary without dispatching dependent tasks", async t => {
+  const f = await fixture(t);
+  await f.coordinator.proposePlan();
+  await f.coordinator.start(true);
+  const stopped = await f.coordinator.runUntilBlocked(100, () => f.store.get("run").snapshot.tasks[0].status === "integrated");
+  assert.equal(stopped.kind, "blocked");
+  assert.deepEqual(stopped.snapshot.snapshot.tasks.map(task => task.status), ["integrated", "queued"]);
+  assert.equal(f.launches.filter(item => item.role === "worker").length, 1);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+});

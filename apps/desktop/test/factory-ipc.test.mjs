@@ -72,6 +72,7 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   let admissions = 0;
   let admitted = false;
   let quarantined = false;
+  let requestedPause = false;
   const service = await FactoryDesktopService.open({
     storageRoot: join(root, "factory"),
     isKnownProject: path => path === source,
@@ -107,6 +108,13 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
               else {
                 assert.equal(launch.role, "worker");
                 assert.match(launch.systemInstruction, /SPECIALIZED-IPC/);
+                const live = service.get(id).execution;
+                assert.equal(live.kind, "run");
+                assert.equal(live.activity.role, "worker");
+                assert.equal(live.activity.phase, "running");
+                assert.throws(() => service.requestControl(id, "wrong", "pause"), /No matching/);
+                assert.equal(service.requestControl(id, live.id, "pause").execution.control, "pause");
+                requestedPause = true;
                 await writeFile(join(workspace, "result.txt"), "Implemented");
                 answer = "Done";
               }
@@ -144,7 +152,10 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   assert.equal((await command("approve")).view.run.snapshot.phase, "running");
   assert.equal((await command("pause")).view.run.snapshot.phase, "paused");
   assert.equal((await command("resume")).view.run.snapshot.phase, "running");
-  const executed = await command("step");
+  const executed = await command("run");
+  assert.equal(requestedPause, true);
+  assert.equal(executed.view.run.snapshot.phase, "paused");
+  assert.equal(service.get(id).execution, undefined);
   assert.equal(executed.view.run.snapshot.tasks[0].status, "held");
   assert.equal(executed.view.run.budget.spent, 20);
   const changes = await service.listChanges(id);

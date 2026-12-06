@@ -1,4 +1,4 @@
-import type { AgentEvent, FactoryAgentHost, FactoryModelProfile, FactoryRole } from "@kripl/core";
+import type { AgentEvent, FactoryAgentHost, FactoryModelProfile, FactoryRole, FactoryAgentActivity } from "@kripl/core";
 import { roleInstruction } from "./role-contracts.js";
 
 export interface FactoryTurnRequest {
@@ -27,7 +27,7 @@ const MAX_TEXT = 512 * 1024;
 export class FactoryAgentTurnExecutor {
   private terminationUnconfirmed = false;
 
-  constructor(private readonly host: FactoryAgentHost) {}
+  constructor(private readonly host: FactoryAgentHost, private readonly observe?: (activity: FactoryAgentActivity | null) => void) {}
 
   get hasUnconfirmedTermination(): boolean {
     return this.terminationUnconfirmed;
@@ -35,12 +35,15 @@ export class FactoryAgentTurnExecutor {
 
   async run(request: FactoryTurnRequest): Promise<FactoryTurnResult> {
     if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 30 * 60 * 1000) throw new Error("Invalid turn timeout");
+    const startedAt = Date.now();
+    const activity = (phase: FactoryAgentActivity["phase"]) => this.observe?.({ agentId: request.agentId, role: request.role, modelId: request.model.id, phase, startedAt });
+    activity("starting");
     const runtime = await this.host.create({
       agentId: request.agentId, role: request.role, model: structuredClone(request.model),
       systemInstruction: roleInstruction(request.role, request.additionalInstructions),
       access: request.role === "worker" ? "worker" : "read-only",
       ...(request.allowedPaths ? { allowedPaths: [...request.allowedPaths] } : {})
-    });
+    }).catch(error => { this.observe?.(null); throw error; });
     let started = false;
     let settled = false;
     let tokens = 0;
@@ -55,7 +58,7 @@ export class FactoryAgentTurnExecutor {
     const onEvent = (event: AgentEvent) => {
       if (settled) return;
       if (event.type === "agent.status") {
-        if (event.status === "running") started = true;
+        if (event.status === "running") { started = true; activity("running"); }
         if (event.status === "ready" && started) finish("completed");
         if (event.status === "error" || event.status === "stopped") {
           reason = "Agent stopped before completion";
@@ -104,6 +107,7 @@ export class FactoryAgentTurnExecutor {
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       unsubscribe();
+      activity("disposing");
       try {
         await runtime.dispose();
         terminated = true;
@@ -111,6 +115,8 @@ export class FactoryAgentTurnExecutor {
         this.terminationUnconfirmed = true;
         status = "failed";
         reason = "Agent termination not confirmed";
+      } finally {
+        this.observe?.(null);
       }
     }
     return {

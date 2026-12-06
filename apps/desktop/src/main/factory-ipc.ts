@@ -1,4 +1,4 @@
-import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput } from "@kripl/core";
+import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState } from "@kripl/core";
 import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, unlink } from "node:fs/promises";
@@ -50,7 +50,7 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(typeof item.expectedSequence === "number" && Number.isSafeInteger(item.expectedSequence) && item.expectedSequence >= 0, "Invalid factory sequence");
   const expectedSequence = item.expectedSequence;
   switch (item.kind) {
-    case "plan": case "approve": case "step": case "pause": case "resume": case "stop":
+    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop":
       return { kind: item.kind, expectedSequence };
     case "owner-plan":
       ensure(typeof item.text === "string" && item.text.length <= 512 * 1024, "Invalid owner plan");
@@ -71,6 +71,7 @@ export class FactoryDesktopService {
   private readonly catalog: FactoryRunCatalog;
   private readonly issued = new Map<string, FactoryDocument>();
   private readonly operations = new AgentOperationQueue();
+  private readonly executions = new Map<string, FactoryExecutionState>();
 
   private constructor(private readonly options: FactoryDesktopServiceOptions, private readonly store: FactorySqliteStore) {
     this.documents = new FactoryDocumentStore(join(options.storageRoot, "documents"));
@@ -91,7 +92,10 @@ export class FactoryDesktopService {
   }
 
   get(id: unknown): FactoryRunView {
-    return this.catalog.get(identifier(id));
+    const runId = identifier(id);
+    const view = this.catalog.get(runId);
+    const execution = this.executions.get(runId);
+    return execution ? { ...view, execution: structuredClone(execution) } : view;
   }
 
   baseRevision(repositoryPath: unknown): Promise<string> {
@@ -141,6 +145,15 @@ export class FactoryDesktopService {
     return this.catalog.fileDiff(identifier(runId), identifier(attemptId), path);
   }
 
+  requestControl(runId: unknown, executionId: unknown, value: unknown): FactoryRunView {
+    const id = identifier(runId);
+    const execution = this.executions.get(id);
+    ensure(execution && execution.id === identifier(executionId) && execution.kind === "run", "No matching continuous execution");
+    ensure(value === "pause" || value === "stop", "Invalid execution control");
+    if (execution.control !== "stop") execution.control = value;
+    return this.get(id);
+  }
+
   command(runId: unknown, value: unknown): Promise<FactoryDesktopCommandResult> {
     const id = identifier(runId);
     const command = parseCommand(value);
@@ -177,7 +190,13 @@ export class FactoryDesktopService {
           return { view: this.catalog.get(id) };
         }
         const models = new FactoryModelPool(configuration.models, configuration.resourceGroups);
-        const turns = new FactoryAgentTurnExecutor(execution.createHost(id));
+        const turns = new FactoryAgentTurnExecutor(execution.createHost(id), activity => {
+          const live = this.executions.get(id);
+          if (live) {
+            if (activity) live.activity = activity;
+            else delete live.activity;
+          }
+        });
         const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner([]), models, turns, configuration.coordinator, this.documents);
         if (command.kind === "owner-plan") {
           await coordinator.submitOwnerPlan(command.text);
@@ -185,15 +204,27 @@ export class FactoryDesktopService {
           await coordinator.start(true);
         } else if (command.kind === "retry") {
           await coordinator.retry(command.taskId);
-        } else if (command.kind === "plan" || command.kind === "step") {
+        } else if (command.kind === "plan" || command.kind === "step" || command.kind === "run") {
+          const kind = command.kind;
           return await execution.withInference(async () => {
+            const live: FactoryExecutionState = { id: randomUUID(), kind, startedAt: Date.now() };
+            this.executions.set(id, live);
             try {
               for (const model of configuration.models) {
+                if (live.control) break;
                 models.setAvailable(model.id, await execution.probeModel(model).catch(() => false));
               }
-              const result = command.kind === "plan" ? await coordinator.proposePlan() : await coordinator.step();
+              const result = kind === "plan" ? await coordinator.proposePlan() : kind === "step" ? await coordinator.step() : await coordinator.runUntilBlocked(100, () => Boolean(live.control));
+              if (live.control && !turns.hasUnconfirmedTermination && !this.store.pendingIntegration(id)) {
+                const state = this.store.get(id);
+                if (state.snapshot.phase === "running" && !state.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status))) {
+                  this.store.append(id, state.snapshot.sequence, { type: live.control === "pause" ? "run.paused" : "run.stopped" });
+                  return { view: this.catalog.get(id), reason: live.control === "pause" ? "Paused at task boundary" : "Stopped at task boundary" };
+                }
+              }
               return { view: this.catalog.get(id), ...(result.reason ? { reason: result.reason } : {}) };
             } finally {
+              this.executions.delete(id);
               if (turns.hasUnconfirmedTermination) {
                 unsafe = true;
                 execution.onUnconfirmedTermination();

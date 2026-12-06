@@ -115,10 +115,11 @@ export class FactoryCoordinator {
     return this.serial(() => this.executeStep());
   }
 
-  runUntilBlocked(maxSteps = 100): Promise<FactoryCoordinatorResult> {
+  runUntilBlocked(maxSteps = 100, stopRequested: () => boolean = () => false): Promise<FactoryCoordinatorResult> {
     ensure(Number.isSafeInteger(maxSteps) && maxSteps > 0 && maxSteps <= 500, "Invalid step limit");
     return this.serial(async () => {
       for (let step = 0; step < maxSteps; step++) {
+        if (stopRequested()) return this.result("blocked", "Execution stopped at task boundary");
         const result = await this.executeStep();
         if (result.kind !== "progress") return result;
       }

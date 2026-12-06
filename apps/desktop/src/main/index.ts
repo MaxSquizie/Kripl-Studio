@@ -55,6 +55,7 @@ const IPC = {
   factoryCommand: "kripl:factory-command",
   factoryChanges: "kripl:factory-changes",
   factoryFileDiff: "kripl:factory-file-diff",
+  factoryControl: "kripl:factory-control",
   appInfo: "kripl:app-info",
   pickWorkspace: "kripl:pick-workspace",
   desktopBootstrap: "kripl:desktop-bootstrap",
@@ -1105,6 +1106,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.factoryReadDocument, async (_event, runId: unknown, documentId: unknown) => (await requireFactoryService()).read(runId, documentId));
   ipcMain.handle(IPC.factoryChanges, async (_event, runId: unknown) => (await requireFactoryService()).listChanges(runId));
   ipcMain.handle(IPC.factoryFileDiff, async (_event, runId: unknown, attemptId: unknown, path: unknown) => (await requireFactoryService()).fileDiff(runId, attemptId, path));
+  ipcMain.handle(IPC.factoryControl, async (_event, runId: unknown, executionId: unknown, control: unknown) => (await requireFactoryService()).requestControl(runId, executionId, control));
   ipcMain.handle(IPC.factoryCommand, async (_event, runId: unknown, command: unknown) => (await requireFactoryService()).command(runId, command));
 
   // Actions from the themed tray menu window.

@@ -235,10 +235,27 @@ export interface FactoryRunSummary {
   recoveryRequired: boolean;
 }
 
+export interface FactoryAgentActivity {
+  agentId: string;
+  role: FactoryRole;
+  modelId: string;
+  phase: "starting" | "running" | "disposing";
+  startedAt: number;
+}
+
+export interface FactoryExecutionState {
+  id: string;
+  kind: "plan" | "step" | "run";
+  startedAt: number;
+  control?: "pause" | "stop";
+  activity?: FactoryAgentActivity;
+}
+
 export interface FactoryRunView {
   run: FactoryStoredRun;
   configuration: Omit<FactoryRunConfiguration, "workspaceRoot"> | null;
   workers: FactoryWorkerProfile[];
+  execution?: FactoryExecutionState;
   recoveryRequired: boolean;
 }
 
@@ -252,10 +269,11 @@ export interface FactoryDesktopApi {
   commandFactoryRun(runId: string, command: FactoryDesktopCommand): Promise<FactoryDesktopCommandResult>;
   listFactoryChanges(runId: string): Promise<FactoryChangedFile[]>;
   getFactoryFileDiff(runId: string, attemptId: string, path: string): Promise<string>;
+  requestFactoryControl(runId: string, executionId: string, control: "pause" | "stop"): Promise<FactoryRunView>;
 }
 
 export type FactoryDesktopCommand =
-  | { kind: "plan" | "approve" | "step" | "pause" | "resume" | "stop"; expectedSequence: number }
+  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop"; expectedSequence: number }
   | { kind: "owner-plan"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
   | { kind: "save-worker"; expectedSequence: number; workerId?: string; worker: FactoryWorkerInput }

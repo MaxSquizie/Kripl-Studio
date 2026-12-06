@@ -90,7 +90,10 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(state.phase === "running" || state.phase === "paused", "Factory is not recoverable");
       state.phase = "paused";
       for (const task of state.tasks) {
-        if (["running", "submitted", "review"].includes(task.status)) {
+        if (task.status === "verified") {
+          task.status = "held";
+          task.reason = "Verified candidate requires worktree reconciliation";
+        } else if (["running", "submitted", "review"].includes(task.status)) {
           task.status = "failed";
           task.reason = "Interrupted before durable completion";
         }
@@ -147,6 +150,11 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       validateJudge(task, event.evidence, task.candidateRevision);
       task.judge = event.evidence;
       task.status = event.evidence.verdict === "accept" ? "verified" : event.evidence.verdict === "reject" ? "rejected" : "held";
+      return;
+    case "task.held":
+      ensure(["running", "submitted", "review", "verified"].includes(task.status) && nonempty(event.reason), "Invalid hold");
+      task.status = "held";
+      task.reason = event.reason;
       return;
     case "task.failed":
       ensure(["running", "submitted", "review"].includes(task.status) && nonempty(event.reason), "Invalid failure");

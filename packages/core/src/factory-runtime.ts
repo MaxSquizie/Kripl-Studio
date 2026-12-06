@@ -84,6 +84,7 @@ export type FactoryEvent =
   | ({ type: "task.gated"; evidence: FactoryGateEvidence } & Attempt)
   | ({ type: "task.judged"; evidence: FactoryJudgeEvidence } & Attempt)
   | ({ type: "task.failed"; reason: string } & Attempt)
+  | ({ type: "task.held"; reason: string } & Attempt)
   | { type: "task.retried"; taskId: string }
   | { type: "task.cancelled"; taskId: string }
   | ({ type: "task.integrated"; revision: string; gate: FactoryGateEvidence; judge: FactoryJudgeEvidence } & Attempt);
@@ -150,4 +151,9 @@ export interface FactoryStoredRun {
 export interface FactoryReservationRecord extends FactoryTokenReservation {
   state: "open" | "uncertain" | "settled";
   actualTokens?: number;
+}
+
+export interface FactoryIntegrationIntent {
+  previousRevision: string;
+  event: Extract<FactoryEvent, { type: "task.integrated" }>;
 }

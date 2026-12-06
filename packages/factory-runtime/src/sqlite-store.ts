@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
-import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord } from "@kripl/core";
-import { FactoryTaskJournal } from "./task-journal.js";
+import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent } from "@kripl/core";
+import { FactoryTaskJournal, assertIntegrationEvidence } from "./task-journal.js";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const CACHE_LIMIT = 16;
 const MAX_TOKENS = 1_000_000_000_000;
 
@@ -70,6 +70,15 @@ export class FactorySqliteStore {
             PRAGMA user_version = 1;
           `);
         }
+        if (version < 2) {
+          this.db.exec(`
+            CREATE TABLE factory_integration_intents (
+              run_id TEXT PRIMARY KEY NOT NULL REFERENCES factory_runs(id),
+              intent TEXT NOT NULL
+            ) STRICT;
+            PRAGMA user_version = 2;
+          `);
+        }
       });
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
@@ -130,9 +139,11 @@ export class FactorySqliteStore {
 
   append(runId: string, expectedSequence: number, event: FactoryEvent, timestamp = Date.now()): FactoryStoredRun {
     ensure(event.type !== "run.recovered", "Use recoverInterrupted");
+    ensure(event.type !== "task.integrated", "Use durable integration intent");
     return this.transaction(() => {
       const journal = this.checkedJournal(runId, expectedSequence);
-      if (event.type === "run.resumed" || event.type === "task.started") {
+      this.ensureNoIntegration(runId);
+      if (event.type === "run.started" || event.type === "run.resumed" || event.type === "task.started") {
         ensure(this.readBudget(runId).uncertain === 0, "Unreconciled token reservations");
       }
       if (event.type === "run.completed") {
@@ -146,6 +157,7 @@ export class FactorySqliteStore {
   recoverInterrupted(runId: string, expectedSequence: number, timestamp = Date.now()): FactoryStoredRun {
     return this.transaction(() => {
       const journal = this.checkedJournal(runId, expectedSequence);
+      this.ensureNoIntegration(runId);
       const phase = journal.snapshot().phase;
       if (phase === "running" || phase === "paused") {
         this.appendRecord(runId, journal, { type: "run.recovered" }, timestamp);
@@ -159,7 +171,8 @@ export class FactorySqliteStore {
     ensure(validId(reservation.id) && tokens(reservation.tokens), "Invalid reservation");
     return this.transaction(() => {
       const run = this.readRun(runId);
-      ensure(run.snapshot.phase === "running", "Factory is not running");
+      this.ensureNoIntegration(runId);
+      ensure(run.snapshot.phase === "running" || (run.snapshot.phase === "draft" && !reservation.attempt), "Factory is not running");
       ensure(run.budget.uncertain === 0, "Unreconciled token reservations");
       const attempt = reservation.attempt;
       if (attempt) {
@@ -190,6 +203,67 @@ export class FactorySqliteStore {
       }
       return this.readBudget(runId);
     });
+  }
+
+  markUncertain(runId: string, reservationId: string): FactoryBudgetSnapshot {
+    return this.transaction(() => {
+      const row = this.db.prepare("SELECT state FROM token_reservations WHERE run_id = ? AND id = ?").get(runId, reservationId);
+      ensure(row && row.state !== "settled", "Reservation cannot be marked uncertain");
+      this.db.prepare("UPDATE token_reservations SET state = 'uncertain' WHERE run_id = ? AND id = ?").run(runId, reservationId);
+      return this.readBudget(runId);
+    });
+  }
+
+  pendingIntegration(runId: string): FactoryIntegrationIntent | null {
+    return this.transaction(() => {
+      this.runRow(runId);
+      return this.readIntent(runId);
+    }, false);
+  }
+
+  prepareIntegration(runId: string, expectedSequence: number, intent: FactoryIntegrationIntent): void {
+    this.transaction(() => {
+      const journal = this.checkedJournal(runId, expectedSequence);
+      this.ensureNoIntegration(runId);
+      const snapshot = journal.snapshot();
+      ensure(snapshot.phase === "running", "Factory is not running");
+      const latest = journal.events().filter(record => record.event.type === "task.integrated").at(-1)?.event;
+      const previous = latest?.type === "task.integrated" ? latest.revision : snapshot.definition.baseRevision;
+      ensure(intent.previousRevision === previous && intent.event.revision !== previous, "Integration base mismatch");
+      const event = intent.event;
+      ensure(event.type === "task.integrated", "Invalid integration event");
+      const task = snapshot.tasks.find(item => item.definition.id === event.taskId);
+      ensure(task && task.attemptId === event.attemptId, "Integration attempt mismatch");
+      assertIntegrationEvidence(task, event.revision, event.gate, event.judge);
+      ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");
+      this.db.prepare("INSERT INTO factory_integration_intents(run_id, intent) VALUES (?, ?)").run(runId, JSON.stringify(intent));
+    });
+  }
+
+  reconcileIntegration(runId: string, observedRevision: string, timestamp = Date.now()): FactoryStoredRun {
+    return this.transaction(() => {
+      const intent = this.readIntent(runId);
+      ensure(intent, "No pending integration");
+      const journal = this.loadJournal(runId, this.runRow(runId));
+      if (observedRevision === intent.event.revision) {
+        this.appendRecord(runId, journal, intent.event, timestamp);
+      } else if (observedRevision === intent.previousRevision) {
+        this.appendRecord(runId, journal, { type: "task.held", taskId: intent.event.taskId, attemptId: intent.event.attemptId, reason: "Integration did not advance; retry after reconciliation" }, timestamp);
+      } else {
+        throw new Error("Unexpected integration head; manual reconciliation required");
+      }
+      this.db.prepare("DELETE FROM factory_integration_intents WHERE run_id = ?").run(runId);
+      return this.readRun(runId);
+    });
+  }
+
+  private readIntent(runId: string): FactoryIntegrationIntent | null {
+    const row = this.db.prepare("SELECT intent FROM factory_integration_intents WHERE run_id = ?").get(runId);
+    return row ? decode<FactoryIntegrationIntent>(row.intent) : null;
+  }
+
+  private ensureNoIntegration(runId: string): void {
+    ensure(!this.readIntent(runId), "Pending Git integration requires reconciliation");
   }
 
   private readRun(runId: string): FactoryStoredRun {

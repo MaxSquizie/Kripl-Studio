@@ -122,6 +122,10 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(state.phase === "running" && state.tasks.length > 0 && state.tasks.every(task => task.status === "integrated"), "Unfinished tasks");
       state.phase = "completed";
       return;
+    case "run.auto-confirm":
+      ensure(typeof event.enabled === "boolean" && !state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Cannot change confirmation policy during an active attempt");
+      state.autoConfirmRequests = event.enabled;
+      return;
     case "worker.saved": {
       ensure(!state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Cannot change workers during an active attempt");
       validateWorker(event.worker);

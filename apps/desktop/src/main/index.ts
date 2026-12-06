@@ -11,7 +11,7 @@ import {
 } from "@kripl/pi-adapter";
 import { PtyTerminalRuntime } from "@kripl/terminal";
 import { LocalWorkspaceRuntime } from "@kripl/workspace";
-import { app, BrowserWindow, crashReporter, dialog, ipcMain, nativeImage, safeStorage, screen, Tray } from "electron";
+import { app, BrowserWindow, crashReporter, dialog, ipcMain, nativeImage, powerSaveBlocker, safeStorage, screen, Tray } from "electron";
 import { autoUpdater } from "electron-updater";
 import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -56,6 +56,7 @@ const IPC = {
   factoryChanges: "kripl:factory-changes",
   factoryFileDiff: "kripl:factory-file-diff",
   factoryControl: "kripl:factory-control",
+  factoryInteraction: "kripl:factory-interaction",
   appInfo: "kripl:app-info",
   pickWorkspace: "kripl:pick-workspace",
   desktopBootstrap: "kripl:desktop-bootstrap",
@@ -167,7 +168,7 @@ function factoryInferenceUnavailable(): boolean {
   return factoryInferenceBusy || factoryInferenceQuarantined;
 }
 
-async function withFactoryInference<T>(operation: () => Promise<T>): Promise<T> {
+async function withFactoryInference<T>(operation: () => Promise<T>, keepAwake = false): Promise<T> {
   await agentOperations.run(async () => {
     const statusBusy = (status: AgentStatus) => status !== "ready" && status !== "idle" && status !== "stopped";
     if (factoryInferenceUnavailable() || isQuitting || titleInferenceCount || ordinaryTurns.size || disposingAgents.size ||
@@ -176,10 +177,12 @@ async function withFactoryInference<T>(operation: () => Promise<T>): Promise<T> 
     }
     factoryInferenceBusy = true;
   });
+  let blocker: number | undefined;
   try {
+    if (keepAwake) blocker = powerSaveBlocker.start("prevent-app-suspension");
     return await operation();
   } finally {
-    factoryInferenceBusy = false;
+    try { if (blocker !== undefined) powerSaveBlocker.stop(blocker); } finally { factoryInferenceBusy = false; }
   }
 }
 function agentIdOf(agent: PiAgentRuntime): number {
@@ -221,7 +224,8 @@ function requireFactoryService(): Promise<FactoryDesktopService> {
         await resolveLocalModel(model.connection, model.connection.modelId, requireLocalModelCredentials());
         return true;
       },
-      createHost: runId => new PiFactoryAgentHost({
+      createHost: (runId, autoConfirmRequests) => new PiFactoryAgentHost({
+        autoConfirmRequests,
         storageRoot: join(app.getPath("userData"), "factory", "sessions", runId),
         permissionPolicy: effectivePermissionPolicy(requireDesktopStateStore().snapshot().runtime.permissions, "offline"),
         resolveApiKey: connection => requireLocalModelCredentials().get(connection)
@@ -1106,6 +1110,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.factoryReadDocument, async (_event, runId: unknown, documentId: unknown) => (await requireFactoryService()).read(runId, documentId));
   ipcMain.handle(IPC.factoryChanges, async (_event, runId: unknown) => (await requireFactoryService()).listChanges(runId));
   ipcMain.handle(IPC.factoryFileDiff, async (_event, runId: unknown, attemptId: unknown, path: unknown) => (await requireFactoryService()).fileDiff(runId, attemptId, path));
+  ipcMain.handle(IPC.factoryInteraction, async (_event, runId: unknown, executionId: unknown, requestId: unknown, confirmed: unknown) => (await requireFactoryService()).respondInteraction(runId, executionId, requestId, confirmed));
   ipcMain.handle(IPC.factoryControl, async (_event, runId: unknown, executionId: unknown, control: unknown) => (await requireFactoryService()).requestControl(runId, executionId, control));
   ipcMain.handle(IPC.factoryCommand, async (_event, runId: unknown, command: unknown) => (await requireFactoryService()).command(runId, command));
 

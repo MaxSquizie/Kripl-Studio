@@ -1,3 +1,4 @@
+import type { AgentInteractionRequest } from "./events.js";
 import type { AgentRuntime } from "./agent-runtime.js";
 import type { LocalModelSelection } from "./model-provider.js";
 
@@ -83,6 +84,7 @@ export interface FactorySnapshot {
   sequence: number;
   tasks: FactoryTaskState[];
   workers?: FactoryWorkerProfile[];
+  autoConfirmRequests?: boolean;
 }
 
 type Attempt = { taskId: string; attemptId: string };
@@ -95,6 +97,7 @@ export type FactoryEvent =
   | { type: "run.recovered" }
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
   | { type: "worker.saved"; worker: FactoryWorkerProfile }
+  | { type: "run.auto-confirm"; enabled: boolean }
   | { type: "task.assigned"; taskId: string; workerId: string | null }
   | ({ type: "task.started"; workerId: string } & Attempt)
   | ({ type: "task.submitted"; revision: string } & Attempt)
@@ -249,6 +252,7 @@ export interface FactoryExecutionState {
   startedAt: number;
   control?: "pause" | "stop";
   activity?: FactoryAgentActivity;
+  interaction?: AgentInteractionRequest;
 }
 
 export interface FactoryRunView {
@@ -269,6 +273,7 @@ export interface FactoryDesktopApi {
   commandFactoryRun(runId: string, command: FactoryDesktopCommand): Promise<FactoryDesktopCommandResult>;
   listFactoryChanges(runId: string): Promise<FactoryChangedFile[]>;
   getFactoryFileDiff(runId: string, attemptId: string, path: string): Promise<string>;
+  respondFactoryInteraction(runId: string, executionId: string, requestId: string, confirmed: boolean): Promise<FactoryRunView>;
   requestFactoryControl(runId: string, executionId: string, control: "pause" | "stop"): Promise<FactoryRunView>;
 }
 
@@ -276,6 +281,7 @@ export type FactoryDesktopCommand =
   | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop"; expectedSequence: number }
   | { kind: "owner-plan"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
+  | { kind: "auto-confirm"; expectedSequence: number; enabled: boolean }
   | { kind: "save-worker"; expectedSequence: number; workerId?: string; worker: FactoryWorkerInput }
   | { kind: "assign-worker"; expectedSequence: number; taskId: string; workerId: string | null };
 

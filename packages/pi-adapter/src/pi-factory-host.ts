@@ -1,4 +1,5 @@
 import type { AgentRuntime, FactoryAgentHost, FactoryAgentLaunch, LocalModelSelection, PermissionPolicy } from "@kripl/core";
+import { factoryPermissionPolicy } from "@kripl/permissions";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { PiAgentRuntime } from "./pi-agent-runtime.js";
@@ -6,6 +7,7 @@ import { PiAgentRuntime } from "./pi-agent-runtime.js";
 export interface PiFactoryHostOptions {
   storageRoot: string;
   permissionPolicy: PermissionPolicy;
+  autoConfirmRequests?: boolean;
   resolveApiKey?(connection: LocalModelSelection): Promise<string | undefined>;
 }
 
@@ -32,7 +34,7 @@ export class PiFactoryAgentHost implements FactoryAgentHost {
       },
       modelSystemPrompt: launch.systemInstruction,
       networkMode: "offline",
-      permissionPolicy: structuredClone(this.options.permissionPolicy),
+      permissionPolicy: factoryPermissionPolicy(this.options.permissionPolicy, this.options.autoConfirmRequests === true),
       factoryAccess: { access: launch.access, allowedPaths: launch.access === "worker" ? [...launch.allowedPaths!] : [] }
     });
   }

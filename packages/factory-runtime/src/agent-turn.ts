@@ -1,4 +1,4 @@
-import type { AgentEvent, FactoryAgentHost, FactoryModelProfile, FactoryRole, FactoryAgentActivity } from "@kripl/core";
+import type { AgentEvent, AgentInteractionRequest, FactoryAgentHost, FactoryModelProfile, FactoryRole, FactoryAgentActivity } from "@kripl/core";
 import { roleInstruction } from "./role-contracts.js";
 
 export interface FactoryTurnRequest {
@@ -27,7 +27,7 @@ const MAX_TEXT = 512 * 1024;
 export class FactoryAgentTurnExecutor {
   private terminationUnconfirmed = false;
 
-  constructor(private readonly host: FactoryAgentHost, private readonly observe?: (activity: FactoryAgentActivity | null) => void) {}
+  constructor(private readonly host: FactoryAgentHost, private readonly observe?: (activity: FactoryAgentActivity | null) => void, private readonly confirm?: (request: AgentInteractionRequest, signal: AbortSignal) => Promise<boolean | null>) {}
 
   get hasUnconfirmedTermination(): boolean {
     return this.terminationUnconfirmed;
@@ -44,6 +44,8 @@ export class FactoryAgentTurnExecutor {
       access: request.role === "worker" ? "worker" : "read-only",
       ...(request.allowedPaths ? { allowedPaths: [...request.allowedPaths] } : {})
     }).catch(error => { this.observe?.(null); throw error; });
+    const interactions = new AbortController();
+    let pendingInteraction = false;
     let started = false;
     let settled = false;
     let tokens = 0;
@@ -65,8 +67,24 @@ export class FactoryAgentTurnExecutor {
           finish("failed");
         }
       } else if (event.type === "agent.interaction") {
-        reason = "Agent requires owner interaction";
-        finish("blocked");
+        if (!this.confirm || event.request.kind !== "confirm" || pendingInteraction) {
+          reason = "Agent requires owner interaction";
+          finish("blocked");
+          return;
+        }
+        pendingInteraction = true;
+        const request = event.request;
+        void this.confirm(request, interactions.signal).then(async confirmed => {
+          if (settled || interactions.signal.aborted) return;
+          if (confirmed === null) {
+            reason = "Owner interaction expired or cancelled";
+            finish("blocked");
+            return;
+          }
+          await runtime.respondToInteraction({ id: request.id, confirmed });
+        }).catch(() => {
+          if (!settled) { reason = "Owner interaction failed"; finish("blocked"); }
+        }).finally(() => { pendingInteraction = false; });
       } else if (event.type === "agent.usage") {
         if (typeof event.totalTokens !== "number" || !Number.isSafeInteger(event.totalTokens) || event.totalTokens <= 0 ||
             !Number.isSafeInteger(tokens + event.totalTokens)) invalidUsage = true;
@@ -105,6 +123,7 @@ export class FactoryAgentTurnExecutor {
       status = "failed";
     } finally {
       settled = true;
+      interactions.abort();
       if (timer !== undefined) clearTimeout(timer);
       unsubscribe();
       activity("disposing");

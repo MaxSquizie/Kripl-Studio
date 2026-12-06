@@ -1,4 +1,4 @@
-import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState } from "@kripl/core";
+import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState, AgentInteractionRequest } from "@kripl/core";
 import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, unlink } from "node:fs/promises";
@@ -11,8 +11,8 @@ export interface FactoryDesktopServiceOptions {
   pickDocuments(): Promise<string[]>;
   execution?: {
     probeModel(model: FactoryModelProfile): Promise<boolean>;
-    createHost(runId: string): FactoryAgentHost;
-    withInference<T>(operation: () => Promise<T>): Promise<T>;
+    createHost(runId: string, autoConfirmRequests: boolean): FactoryAgentHost;
+    withInference<T>(operation: () => Promise<T>, keepAwake?: boolean): Promise<T>;
     onUnconfirmedTermination(): void;
   };
 }
@@ -57,6 +57,9 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
       return { kind: item.kind, expectedSequence, text: item.text };
     case "retry":
       return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId) };
+    case "auto-confirm":
+      ensure(typeof item.enabled === "boolean", "Invalid confirmation policy");
+      return { kind: item.kind, expectedSequence, enabled: item.enabled };
     case "save-worker":
       return { kind: item.kind, expectedSequence, worker: parseWorker(item.worker), ...(item.workerId === undefined ? {} : { workerId: identifier(item.workerId) }) };
     case "assign-worker":
@@ -72,6 +75,7 @@ export class FactoryDesktopService {
   private readonly issued = new Map<string, FactoryDocument>();
   private readonly operations = new AgentOperationQueue();
   private readonly executions = new Map<string, FactoryExecutionState>();
+  private readonly confirmations = new Map<string, { executionId: string; requestId: string; resolve(value: boolean | null): void }>();
 
   private constructor(private readonly options: FactoryDesktopServiceOptions, private readonly store: FactorySqliteStore) {
     this.documents = new FactoryDocumentStore(join(options.storageRoot, "documents"));
@@ -145,12 +149,40 @@ export class FactoryDesktopService {
     return this.catalog.fileDiff(identifier(runId), identifier(attemptId), path);
   }
 
+  respondInteraction(runId: unknown, executionId: unknown, requestId: unknown, value: unknown): FactoryRunView {
+    const id = identifier(runId);
+    const pending = this.confirmations.get(id);
+    ensure(pending && pending.executionId === identifier(executionId) && typeof requestId === "string" && pending.requestId === requestId, "No matching owner confirmation");
+    ensure(typeof value === "boolean", "Invalid confirmation response");
+    pending.resolve(value);
+    return this.get(id);
+  }
+
+  private waitForConfirmation(id: string, request: AgentInteractionRequest, signal: AbortSignal): Promise<boolean | null> {
+    const live = this.executions.get(id);
+    if (!live || live.control || signal.aborted || this.confirmations.has(id) || request.kind !== "confirm") return Promise.resolve(null);
+    live.interaction = structuredClone(request);
+    return new Promise(resolve => {
+      const finish = (value: boolean | null) => {
+        if (this.confirmations.get(id)?.resolve !== finish) return;
+        this.confirmations.delete(id);
+        delete live.interaction;
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      };
+      const abort = () => finish(null);
+      this.confirmations.set(id, { executionId: live.id, requestId: request.id, resolve: finish });
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+
   requestControl(runId: unknown, executionId: unknown, value: unknown): FactoryRunView {
     const id = identifier(runId);
     const execution = this.executions.get(id);
     ensure(execution && execution.id === identifier(executionId) && execution.kind === "run", "No matching continuous execution");
     ensure(value === "pause" || value === "stop", "Invalid execution control");
     if (execution.control !== "stop") execution.control = value;
+    this.confirmations.get(id)?.resolve(false);
     return this.get(id);
   }
 
@@ -174,6 +206,10 @@ export class FactoryDesktopService {
         ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
+        if (command.kind === "auto-confirm") {
+          this.store.append(id, command.expectedSequence, { type: "run.auto-confirm", enabled: command.enabled });
+          return { view: this.catalog.get(id) };
+        }
         if (command.kind === "save-worker") {
           ensure(command.workerId === undefined || snapshot.workers?.some(worker => worker.id === command.workerId), "Unknown editable worker");
           this.store.append(id, command.expectedSequence, { type: "worker.saved", worker: { ...command.worker, id: command.workerId ?? randomUUID() } });
@@ -190,13 +226,13 @@ export class FactoryDesktopService {
           return { view: this.catalog.get(id) };
         }
         const models = new FactoryModelPool(configuration.models, configuration.resourceGroups);
-        const turns = new FactoryAgentTurnExecutor(execution.createHost(id), activity => {
+        const turns = new FactoryAgentTurnExecutor(execution.createHost(id, snapshot.autoConfirmRequests === true), activity => {
           const live = this.executions.get(id);
           if (live) {
             if (activity) live.activity = activity;
             else delete live.activity;
           }
-        });
+        }, (request, signal) => this.waitForConfirmation(id, request, signal));
         const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner([]), models, turns, configuration.coordinator, this.documents);
         if (command.kind === "owner-plan") {
           await coordinator.submitOwnerPlan(command.text);
@@ -214,6 +250,11 @@ export class FactoryDesktopService {
                 if (live.control) break;
                 models.setAvailable(model.id, await execution.probeModel(model).catch(() => false));
               }
+              if (kind === "run" && snapshot.phase === "draft" && snapshot.definition.autonomy === "autonomous") {
+                const planned = snapshot.tasks.length ? { kind: "progress" } : await coordinator.proposePlan();
+                if (planned.kind !== "progress") return { view: this.catalog.get(id), reason: "Automatic planning did not complete" };
+                if (this.store.get(id).snapshot.phase === "draft" && !live.control) await coordinator.start();
+              }
               const result = kind === "plan" ? await coordinator.proposePlan() : kind === "step" ? await coordinator.step() : await coordinator.runUntilBlocked(100, () => Boolean(live.control));
               if (live.control && !turns.hasUnconfirmedTermination && !this.store.pendingIntegration(id)) {
                 const state = this.store.get(id);
@@ -224,13 +265,14 @@ export class FactoryDesktopService {
               }
               return { view: this.catalog.get(id), ...(result.reason ? { reason: result.reason } : {}) };
             } finally {
+              this.confirmations.get(id)?.resolve(null);
               this.executions.delete(id);
               if (turns.hasUnconfirmedTermination) {
                 unsafe = true;
                 execution.onUnconfirmedTermination();
               }
             }
-          });
+          }, snapshot.autoConfirmRequests === true);
         }
         return { view: this.catalog.get(id) };
       } finally {

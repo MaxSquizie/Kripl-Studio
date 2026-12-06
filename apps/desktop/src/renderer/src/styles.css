@@ -2535,3 +2535,8 @@ button.factory-row:hover, .factory-row.selected { background: var(--bg-tinted); 
 .factory-assignment { padding: 10px 14px; border-bottom: 1px solid var(--bg-overlay); font-size: 12px; }
 .factory-assignment label { justify-content: flex-start; }
 .factory-assignment select { max-width: 230px; }
+
+.factory-auto-confirm { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; cursor: pointer; }
+.factory-auto-confirm input { accent-color: var(--kripl-accent); }
+.factory-confirmation { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--bg-overlay); font-size: 12px; color: var(--warning, #d6aa63); }
+.factory-confirmation p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }

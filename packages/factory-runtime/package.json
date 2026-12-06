@@ -20,6 +20,7 @@
     "@kripl/core": "0.0.1"
   },
   "devDependencies": {
+    "@types/node": "22.20.3",
     "typescript": "5.9.3"
   }
 }

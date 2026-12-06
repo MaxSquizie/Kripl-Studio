@@ -77,6 +77,7 @@ export type FactoryEvent =
   | { type: "run.resumed" }
   | { type: "run.stopped" }
   | { type: "run.completed" }
+  | { type: "run.recovered" }
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
   | ({ type: "task.started"; workerId: string } & Attempt)
   | ({ type: "task.submitted"; revision: string } & Attempt)
@@ -119,4 +120,29 @@ export interface FactoryModelRequest {
 export interface FactoryModelLease {
   id: string;
   model: FactoryModelProfile;
+}
+
+export interface FactoryBudgetLimits {
+  totalTokens: number;
+  perTaskTokens?: number;
+}
+
+export interface FactoryTokenReservation {
+  id: string;
+  tokens: number;
+  attempt?: { taskId: string; attemptId: string };
+}
+
+export interface FactoryBudgetSnapshot {
+  limit: number;
+  spent: number;
+  reserved: number;
+  uncertain: number;
+  remaining: number;
+}
+
+export interface FactoryStoredRun {
+  snapshot: FactorySnapshot;
+  limits: FactoryBudgetLimits;
+  budget: FactoryBudgetSnapshot;
 }

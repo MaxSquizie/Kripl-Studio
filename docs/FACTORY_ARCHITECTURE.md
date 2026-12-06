@@ -12,7 +12,7 @@ Use existing design tokens, thin separators, compact rows and text/icon actions.
 
 ## Runtime boundaries
 
-The new @kripl/factory-runtime package depends only on @kripl/core and does not import Electron, React or Pi. The journal validates task graph additions and lifecycle events, fences stale attempts, binds evidence to revisions and refuses incomplete or unavailable checks. A task becomes dispatchable only after its dependencies are integrated. The journal is an in-memory replayable domain component; durable storage is not yet implemented. Its inputs are trusted runtime events, not unvalidated model output. Evidence must eventually be generated and authenticated by trusted check/review adapters, not accepted from a worker.
+The new @kripl/factory-runtime package depends only on @kripl/core and does not import Electron, React or Pi. The journal validates task graph additions and lifecycle events, fences stale attempts, binds evidence to revisions and refuses incomplete or unavailable checks. A task becomes dispatchable only after its dependencies are integrated. The journal remains a pure replayable domain component. FactorySqliteStore adds durable transactional storage using the built-in Node SQLite module, with schema version 1, WAL and FULL synchronization, parameterized statements and optimistic sequence checks. A bounded cache avoids replaying the complete journal on each command; a rollback invalidates the cache. Only trusted main-process services may use the store. Its inputs are trusted runtime events, not unvalidated model output. Evidence must eventually be generated and authenticated by trusted check/review adapters, not accepted from a worker.
 
 The pool allocates capacity across explicitly configured model roles, capabilities and shared resource groups. Model availability must be established by the host. A pinned assignment waits rather than silently switching. Only existing loopback endpoints are allowed until explicit LAN policy and credential handling are implemented. The pool is not yet wired to actual inference requests. No cloud fallback.
 
@@ -21,7 +21,9 @@ Separate task worktrees, verified candidate revisions, independently generated p
 ## Implementation stages
 
 - [x] Domain contracts; event journal, graph validation, attempt fencing, candidate and integration evidence checks; basic capacity allocator.
-- [ ] Durable SQLite journal, schema migration, recovery/reconciliation, token reservation and accounting.
+- [x] Durable SQLite journal, initial schema migration, stale-writer rejection and token reservation/accounting.
+- [x] Explicit interrupted-run recovery: pause, fail interrupted attempts, preserve uncertain reservations and prevent dispatch until reconciled.
+- [ ] Host reconciliation: confirm process termination, inspect worktrees and integration intents, obtain authoritative usage or explicit owner reconciliation; wire recovery and storage into Electron.
 - [ ] Worktree/snapshot host, permissions, trusted gate executor, manual approval evidence and integration transactions.
 - [ ] Director planning adapter, role templates, validated structured output, bounded repair and actual worker/judge orchestration.
 - [ ] Model registry, shared inference admission with Agent, explicit LAN policy and provider capability verification.
@@ -29,7 +31,7 @@ Separate task worktrees, verified candidate revisions, independently generated p
 - [ ] Typed IPC and separate Factory workspace, shared shell, creation and configuration menus.
 - [ ] Mocked end-to-end flows, Windows UI validation, real local model evaluation and regression testing.
 
-Manual proof criteria currently remain held; the owner approval flow is intentionally not simulated. Draft approval, strict-plan revisions, cancellation of active processes and crash recovery require host services.
+Manual proof criteria currently remain held; the owner approval flow is intentionally not simulated. Draft approval, strict-plan revisions, cancellation of active processes and crash recovery orchestration require host services. The store's recovery entrypoint must only be invoked after the exclusive host has ensured previous workers are no longer executing. It does not kill processes, verify filesystem state or guess usage. Known overrun is recorded rather than discarded; new reservations stop when the budget is exhausted. An uncertain reservation blocks new work until settled from authoritative evidence. Reservation is a pre-dispatch accounting control, not a hard inference cutoff.
 
 ## References
 
@@ -37,3 +39,6 @@ Manual proof criteria currently remain held; the owner approval flow is intentio
 - [Hivemill runner](https://github.com/volekerb/hivemill/blob/main/docs/option-b-runner.md): executor, deterministic gate and independent judge instead of a long agent hierarchy.
 - [Rex](https://www.superlogical.com/updates/rex-available-to-everyone): session management and observability.
 - [Git worktree](https://git-scm.com/docs/git-worktree): distinct working tree and index.
+
+- [Node SQLite API](https://nodejs.org/download/release/v22.13.0/docs/api/sqlite.html): built-in database without another native dependency (experimental in Node 22).
+- [SQLite transactions](https://www.sqlite.org/lang_transaction.html) and [WAL synchronization](https://www.sqlite.org/pragma.html#pragma_synchronous): transactional writer admission and durable commits.

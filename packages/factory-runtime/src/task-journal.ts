@@ -79,6 +79,16 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(state.phase === "paused", "Factory is not paused");
       state.phase = "running";
       return;
+    case "run.recovered":
+      ensure(state.phase === "running" || state.phase === "paused", "Factory is not recoverable");
+      state.phase = "paused";
+      for (const task of state.tasks) {
+        if (["running", "submitted", "review"].includes(task.status)) {
+          task.status = "failed";
+          task.reason = "Interrupted before durable completion";
+        }
+      }
+      return;
     case "run.stopped":
       state.phase = "stopped";
       return;
@@ -162,6 +172,10 @@ export class FactoryTaskJournal {
       ensure(nonempty(doc.name) && /^[a-f0-9]{64}$/.test(doc.digest) && ["requirement", "reference", "artifact"].includes(doc.purpose), "Invalid document");
     }
     this.state = { definition: structuredClone(definition), phase: "draft", sequence: 0, tasks: [] };
+  }
+
+  get sequence(): number {
+    return this.state.sequence;
   }
 
   snapshot(): FactorySnapshot {

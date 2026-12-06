@@ -1,0 +1,272 @@
+import { DatabaseSync } from "node:sqlite";
+import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation } from "@kripl/core";
+import { FactoryTaskJournal } from "./task-journal.js";
+
+const SCHEMA_VERSION = 1;
+const CACHE_LIMIT = 16;
+const MAX_TOKENS = 1_000_000_000_000;
+
+function ensure(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function tokens(value: number, allowZero = false): boolean {
+  return Number.isSafeInteger(value) && value >= (allowZero ? 0 : 1) && value <= MAX_TOKENS;
+}
+
+function validId(value: string): boolean {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 512;
+}
+
+function decode<T>(value: unknown): T {
+  ensure(typeof value === "string", "Invalid stored JSON");
+  return JSON.parse(value) as T;
+}
+
+function integer(value: unknown): number {
+  ensure(typeof value === "number" && Number.isSafeInteger(value) && value >= 0, "Invalid stored integer");
+  return value;
+}
+
+export class FactorySqliteStore {
+  private readonly db: DatabaseSync;
+  private readonly cache = new Map<string, FactoryTaskJournal>();
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    try {
+      this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+      this.transaction(() => {
+        const version = integer(this.db.prepare("PRAGMA user_version").get()?.user_version);
+        ensure(version <= SCHEMA_VERSION, "Unsupported factory database schema");
+        if (version === 0) {
+          this.db.exec(`
+            CREATE TABLE factory_runs (
+              id TEXT PRIMARY KEY NOT NULL,
+              definition TEXT NOT NULL,
+              head INTEGER NOT NULL DEFAULT 0 CHECK(head >= 0),
+              total_limit INTEGER NOT NULL CHECK(total_limit > 0),
+              task_limit INTEGER CHECK(task_limit > 0)
+            ) STRICT;
+            CREATE TABLE factory_events (
+              run_id TEXT NOT NULL REFERENCES factory_runs(id),
+              sequence INTEGER NOT NULL CHECK(sequence > 0),
+              record TEXT NOT NULL,
+              PRIMARY KEY(run_id, sequence)
+            ) STRICT;
+            CREATE TABLE token_reservations (
+              run_id TEXT NOT NULL REFERENCES factory_runs(id),
+              id TEXT NOT NULL,
+              task_id TEXT,
+              attempt_id TEXT,
+              reserved INTEGER NOT NULL CHECK(reserved > 0),
+              actual INTEGER CHECK(actual >= 0),
+              state TEXT NOT NULL CHECK(state IN ('open', 'uncertain', 'settled')),
+              CHECK((task_id IS NULL) = (attempt_id IS NULL)),
+              CHECK((state = 'settled') = (actual IS NOT NULL)),
+              PRIMARY KEY(run_id, id)
+            ) STRICT;
+            CREATE INDEX reservation_scope ON token_reservations(run_id, task_id);
+            PRAGMA user_version = 1;
+          `);
+        }
+      });
+      this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  close(): void {
+    this.cache.clear();
+    this.db.close();
+  }
+
+  create(definition: FactoryDefinition, limits: FactoryBudgetLimits): FactoryStoredRun {
+    ensure(tokens(limits.totalTokens) && (limits.perTaskTokens === undefined ||
+      (tokens(limits.perTaskTokens) && limits.perTaskTokens <= limits.totalTokens)), "Invalid token limits");
+    const journal = new FactoryTaskJournal(definition);
+    ensure(validId(definition.id), "Invalid run ID");
+    return this.transaction(() => {
+      this.db.prepare("INSERT INTO factory_runs(id, definition, total_limit, task_limit) VALUES (?, ?, ?, ?)")
+        .run(definition.id, JSON.stringify(journal.snapshot().definition), limits.totalTokens, limits.perTaskTokens ?? null);
+      this.remember(definition.id, journal);
+      return this.readRun(definition.id);
+    });
+  }
+
+  get(runId: string): FactoryStoredRun {
+    return this.transaction(() => this.readRun(runId), false);
+  }
+
+  listIds(): string[] {
+    return this.db.prepare("SELECT id FROM factory_runs ORDER BY rowid").all().map(row => {
+      ensure(typeof row.id === "string", "Invalid stored run ID");
+      return row.id;
+    });
+  }
+
+  append(runId: string, expectedSequence: number, event: FactoryEvent, timestamp = Date.now()): FactoryStoredRun {
+    ensure(event.type !== "run.recovered", "Use recoverInterrupted");
+    return this.transaction(() => {
+      const journal = this.checkedJournal(runId, expectedSequence);
+      if (event.type === "run.resumed" || event.type === "task.started") {
+        ensure(this.readBudget(runId).uncertain === 0, "Unreconciled token reservations");
+      }
+      if (event.type === "run.completed") {
+        ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");
+      }
+      this.appendRecord(runId, journal, event, timestamp);
+      return this.readRun(runId);
+    });
+  }
+
+  recoverInterrupted(runId: string, expectedSequence: number, timestamp = Date.now()): FactoryStoredRun {
+    return this.transaction(() => {
+      const journal = this.checkedJournal(runId, expectedSequence);
+      const phase = journal.snapshot().phase;
+      if (phase === "running" || phase === "paused") {
+        this.appendRecord(runId, journal, { type: "run.recovered" }, timestamp);
+      }
+      this.db.prepare("UPDATE token_reservations SET state = 'uncertain' WHERE run_id = ? AND state = 'open'").run(runId);
+      return this.readRun(runId);
+    });
+  }
+
+  reserve(runId: string, reservation: FactoryTokenReservation): FactoryBudgetSnapshot {
+    ensure(validId(reservation.id) && tokens(reservation.tokens), "Invalid reservation");
+    return this.transaction(() => {
+      const run = this.readRun(runId);
+      ensure(run.snapshot.phase === "running", "Factory is not running");
+      ensure(run.budget.uncertain === 0, "Unreconciled token reservations");
+      const attempt = reservation.attempt;
+      if (attempt) {
+        const task = run.snapshot.tasks.find(t => t.definition.id === attempt.taskId);
+        ensure(task && task.attemptId === attempt.attemptId && ["running", "submitted", "review", "verified"].includes(task.status), "Reservation does not match an active attempt");
+        if (run.limits.perTaskTokens !== undefined) {
+          const totals = this.readBudget(runId, attempt.taskId);
+          ensure(reservation.tokens <= totals.remaining, "Task token budget exhausted");
+        }
+      }
+      ensure(reservation.tokens <= run.budget.remaining, "Factory token budget exhausted");
+      this.db.prepare("INSERT INTO token_reservations(run_id, id, task_id, attempt_id, reserved, state) VALUES (?, ?, ?, ?, ?, 'open')")
+        .run(runId, reservation.id, attempt?.taskId ?? null, attempt?.attemptId ?? null, reservation.tokens);
+      return this.readBudget(runId);
+    });
+  }
+
+  settle(runId: string, reservationId: string, actualTokens: number): FactoryBudgetSnapshot {
+    ensure(tokens(actualTokens, true), "Invalid actual token usage");
+    return this.transaction(() => {
+      const row = this.db.prepare("SELECT state, actual FROM token_reservations WHERE run_id = ? AND id = ?").get(runId, reservationId);
+      ensure(row, "Unknown reservation");
+      if (row.state === "settled") {
+        ensure(row.actual === actualTokens, "Conflicting settlement");
+      } else {
+        this.db.prepare("UPDATE token_reservations SET state = 'settled', actual = ? WHERE run_id = ? AND id = ?")
+          .run(actualTokens, runId, reservationId);
+      }
+      return this.readBudget(runId);
+    });
+  }
+
+  private readRun(runId: string): FactoryStoredRun {
+    const row = this.runRow(runId);
+    const journal = this.loadJournal(runId, row);
+    const limits = this.limits(row);
+    return { snapshot: journal.snapshot(), limits, budget: this.readBudget(runId) };
+  }
+
+  private runRow(runId: string) {
+    const row = this.db.prepare("SELECT definition, head, total_limit, task_limit FROM factory_runs WHERE id = ?").get(runId);
+    ensure(row, "Unknown factory");
+    return row;
+  }
+
+  private limits(row: ReturnType<FactorySqliteStore["runRow"]>): FactoryBudgetLimits {
+    const totalTokens = integer(row.total_limit);
+    const perTaskTokens = row.task_limit === null ? undefined : integer(row.task_limit);
+    return { totalTokens, ...(perTaskTokens === undefined ? {} : { perTaskTokens }) };
+  }
+
+  private readBudget(runId: string, taskId?: string): FactoryBudgetSnapshot {
+    const limits = this.limits(this.runRow(runId));
+    const limit = taskId === undefined ? limits.totalTokens : limits.perTaskTokens ?? limits.totalTokens;
+    const sql = `SELECT
+      COALESCE(SUM(CASE WHEN state = 'settled' THEN actual ELSE 0 END), 0) AS spent,
+      COALESCE(SUM(CASE WHEN state <> 'settled' THEN reserved ELSE 0 END), 0) AS reserved,
+      COUNT(CASE WHEN state = 'uncertain' THEN 1 END) AS uncertain
+      FROM token_reservations WHERE run_id = ?`;
+    const row = taskId === undefined
+      ? this.db.prepare(sql).get(runId)
+      : this.db.prepare(sql + " AND task_id = ?").get(runId, taskId);
+    ensure(row, "Missing budget aggregate");
+    const spent = integer(row.spent);
+    const reserved = integer(row.reserved);
+    ensure(Number.isSafeInteger(spent + reserved), "Token accounting overflow");
+    return { limit, spent, reserved, uncertain: integer(row.uncertain), remaining: Math.max(0, limit - spent - reserved) };
+  }
+
+  private checkedJournal(runId: string, expectedSequence: number): FactoryTaskJournal {
+    const row = this.runRow(runId);
+    ensure(integer(row.head) === expectedSequence, "Stale factory sequence");
+    return this.loadJournal(runId, row);
+  }
+
+  private loadJournal(runId: string, row: ReturnType<FactorySqliteStore["runRow"]>): FactoryTaskJournal {
+    const head = integer(row.head);
+    const cached = this.cache.get(runId);
+    if (cached?.sequence === head) {
+      this.remember(runId, cached);
+      return cached;
+    }
+    const definition = decode<FactoryDefinition>(row.definition);
+    ensure(definition.id === runId, "Stored factory identity mismatch");
+    const records = this.db.prepare("SELECT sequence, record FROM factory_events WHERE run_id = ? ORDER BY sequence")
+      .all(runId).map(item => {
+        const record = decode<FactoryEventRecord>(item.record);
+        ensure(record.sequence === item.sequence, "Stored sequence mismatch");
+        return record;
+      });
+    const journal = FactoryTaskJournal.replay(definition, records);
+    ensure(journal.sequence === head, "Stored journal head mismatch");
+    this.remember(runId, journal);
+    return journal;
+  }
+
+  private appendRecord(runId: string, journal: FactoryTaskJournal, event: FactoryEvent, timestamp: number): void {
+    const record = journal.append(event, timestamp);
+    this.db.prepare("INSERT INTO factory_events(run_id, sequence, record) VALUES (?, ?, ?)")
+      .run(runId, record.sequence, JSON.stringify(record));
+    const result = this.db.prepare("UPDATE factory_runs SET head = ? WHERE id = ? AND head = ?")
+      .run(record.sequence, runId, record.sequence - 1);
+    ensure(result.changes === 1, "Stale factory sequence");
+  }
+
+  private remember(runId: string, journal: FactoryTaskJournal): void {
+    this.cache.delete(runId);
+    this.cache.set(runId, journal);
+    if (this.cache.size > CACHE_LIMIT) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
+  }
+
+  private transaction<T>(operation: () => T, write = true): T {
+    this.db.exec(write ? "BEGIN IMMEDIATE" : "BEGIN");
+    try {
+      const result = operation();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.cache.clear();
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        this.db.close();
+      }
+      throw error;
+    }
+  }
+}

@@ -134,6 +134,21 @@ export class FactorySqliteStore {
     });
   }
 
+  deleteRun(runId: string, expectedSequence: number): void {
+    this.transaction(() => {
+      const journal = this.checkedJournal(runId, expectedSequence);
+      this.ensureNoIntegration(runId);
+      ensure(!journal.snapshot().tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Active attempt requires reconciliation");
+      const budget = this.readBudget(runId);
+      ensure(budget.reserved === 0 && budget.uncertain === 0, "Unsettled token reservations");
+      for (const table of ["factory_events", "token_reservations", "factory_run_configurations"]) {
+        this.db.prepare("DELETE FROM " + table + " WHERE run_id = ?").run(runId);
+      }
+      ensure(this.db.prepare("DELETE FROM factory_runs WHERE id = ?").run(runId).changes === 1, "Unknown factory run");
+      this.cache.delete(runId);
+    });
+  }
+
   listReservations(runId: string): FactoryReservationRecord[] {
     return this.transaction(() => {
       this.runRow(runId);
@@ -167,7 +182,8 @@ export class FactorySqliteStore {
         ensure(config?.models.some(model => model.id === event.worker.modelId && model.roles.includes("worker") && model.capabilities.includes("tools")), "Model is not eligible for worker");
       }
       if (event.type === "run.started" || event.type === "run.resumed" || event.type === "task.started" || event.type === "task.manual-approved") {
-        ensure(this.readBudget(runId).uncertain === 0, "Unreconciled token reservations");
+        const budget = this.readBudget(runId);
+        ensure(budget.uncertain === 0 && (event.type === "task.started" || budget.reserved === 0), "Unreconciled token reservations");
       }
       if (event.type === "plan.revision-proposed" || event.type === "plan.revision-accepted" || event.type === "plan.reset") {
         const budget = this.readBudget(runId);

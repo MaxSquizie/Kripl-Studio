@@ -2599,3 +2599,5 @@ button.factory-row:hover, .factory-row.selected { background: var(--bg-tinted); 
 .factory-criterion-editor > input, .factory-criterion-editor > select { width: 100%; box-sizing: border-box; }
 
 .factory-activity-label { margin-left: auto; color: var(--text-muted); font-size: 9px; max-width: 56%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.factory-run-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 8px; }

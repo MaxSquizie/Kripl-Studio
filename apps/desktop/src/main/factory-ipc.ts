@@ -10,6 +10,7 @@ export interface FactoryDesktopServiceOptions {
   isKnownProject(path: string): boolean;
   pickDocuments(): Promise<string[]>;
   pickCheckExecutable?(): Promise<string | null>;
+  approveDelete?(name: string): Promise<boolean>;
   approveCheck?(check: FactoryCheckInput, repositoryPath: string): Promise<boolean>;
   execution?: {
     probeModel(model: FactoryModelProfile): Promise<boolean>;
@@ -63,7 +64,7 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(typeof item.expectedSequence === "number" && Number.isSafeInteger(item.expectedSequence) && item.expectedSequence >= 0, "Invalid factory sequence");
   const expectedSequence = item.expectedSequence;
   switch (item.kind) {
-    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning":
+    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning": case "delete":
       return { kind: item.kind, expectedSequence };
     case "replan":
       ensure(typeof item.text === "string" && item.text.trim().length > 0 && item.text.length <= 32768, "Invalid Director request");
@@ -229,7 +230,7 @@ export class FactoryDesktopService {
     const command = parseCommand(value);
     return this.operations.run(async () => {
       const current = this.catalog.get(id);
-      ensure(!current.recoveryRequired, "Factory requires explicit host recovery");
+      ensure(command.kind === "delete" || !current.recoveryRequired, "Factory requires explicit host recovery");
       ensure(current.run.snapshot.sequence === command.expectedSequence, "Stale factory sequence");
       const configuration = this.store.configuration(id);
       ensure(configuration, "Factory configuration missing");
@@ -242,6 +243,13 @@ export class FactoryDesktopService {
         await lock.writeFile(JSON.stringify({ runId: id, pid: process.pid }));
         await lock.sync();
         ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
+        if (command.kind === "delete") {
+          ensure(this.options.approveDelete, "Factory deletion confirmation unavailable");
+          ensure(!this.executions.has(id), "Factory execution is active");
+          if (!await this.options.approveDelete(current.run.snapshot.definition.name)) return { view: current, reason: "Deletion cancelled" };
+          const reason = await this.catalog.delete(id, command.expectedSequence);
+          return { view: current, deleted: true, ...(reason ? { reason } : {}) };
+        }
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
         if (command.kind === "approve-candidate") {

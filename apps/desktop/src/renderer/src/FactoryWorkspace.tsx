@@ -16,7 +16,7 @@ interface FactoryWorkspaceProps {
 
 function canApproveCandidate(task: import("@kripl/core").FactoryTaskState): boolean {
   const ids = task.definition.criteria.filter(c => c.proof.kind === "manual").map(c => c.id);
-  return task.status === "held" && Boolean(task.candidateRevision && task.attemptId && task.gate?.revision === task.candidateRevision && ids.length && task.gate.results.every(r => r.status === "passed" || (r.status === "unavailable" && ids.includes(r.criterionId))));
+  return task.status === "held" && Boolean(task.candidateRevision && task.attemptId && task.gate?.revision === task.candidateRevision && ids.length && task.gate?.results.every(r => r.status === "passed" || (r.status === "unavailable" && ids.includes(r.criterionId))));
 }
 
 type Detail = { title: string; kind: "diff" | "text" | "activity"; text: string; taskId?: string; agentId?: string };
@@ -48,6 +48,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const [workerFilter, setWorkerFilter] = useState("");
   const [detail, setDetail] = useState<Detail | null>(null);
   const [creating, setCreating] = useState(false);
+  const [fabricMenu, setFabricMenu] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [ownerPlan, setOwnerPlan] = useState("");
   const [directorRequest, setDirectorRequest] = useState("");
@@ -92,6 +93,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     setTaskEditor(null);
     setDetail(null);
     setCreating(false);
+    setFabricMenu(null);
     setReason("");
     setError("");
     if (id) void loadRun(id).catch(error => { if (selectedRef.current === id) setError(message(error)); });
@@ -168,6 +170,12 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     const request = { kind, expectedSequence, ...extra } as FactoryDesktopCommand;
     void execute(kind, async () => {
       const result = await window.kripl.commandFactoryRun(id, request);
+      if (result.deleted) {
+        const list = await refreshList();
+        if (selectedRef.current === id) selectRun(list[0]?.id ?? "");
+        if (result.reason) setError(result.reason);
+        return;
+      }
       if (selectedRef.current === id) {
         setView(result.view);
         setReason(result.reason ?? "");
@@ -338,8 +346,8 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             {phase === "draft" && snapshot.tasks.length === 0 && snapshot.definition.autonomy !== "strict-plan" && <button disabled={disabled || Boolean(checkEditor)} onClick={() => command(snapshot.definition.autonomy === "autonomous" ? "run" : "plan")}>{snapshot.definition.autonomy === "autonomous" ? "Run" : "Plan"}</button>}
             {phase === "draft" && snapshot.tasks.length > 0 && <button disabled={disabled || Boolean(pendingRevision)} onClick={() => command("approve")}>Approve plan</button>}
             {(phase === "running" || execution?.kind === "run") && <>{execution?.kind !== "run" && <button disabled={disabled || Boolean(pendingRevision)} onClick={() => command("run")}>Run</button>}<button disabled={execution?.kind === "run" ? Boolean(execution.control) : disabled} title="Pause after current task" onClick={() => execution?.kind === "run" ? controlExecution("pause") : command("pause")}>Ⅱ</button></>}
-            {phase === "paused" && <button disabled={disabled || Boolean(pendingRevision)} onClick={() => command("resume")}>Resume</button>}
-            {phase && !["completed", "stopped"].includes(phase) && <button disabled={execution?.kind === "run" ? execution.control === "stop" : disabled} title="Stop fabric after current task" onClick={() => { if (window.confirm("Stop this fabric?")) { if (execution?.kind === "run") controlExecution("stop"); else command("stop"); } }}>■</button>}
+            {(phase === "paused" || phase === "stopped") && <button disabled={disabled || Boolean(pendingRevision && phase !== "stopped")} onClick={() => command("resume")}>Resume</button>}
+            {phase && !["completed", "stopped"].includes(phase) && <button disabled={execution?.kind === "run" ? execution.control === "stop" : disabled} title="Stop fabric after current task; resume is available" onClick={() => { if (window.confirm("Stop this fabric?")) { if (execution?.kind === "run") controlExecution("stop"); else command("stop"); } }}>■</button>}
           </div>}
         </header>
         {error && <div className="factory-warning" role="alert">{error}</div>}
@@ -412,7 +420,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         <section className="factory-fabrics">
           <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || execution || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setWorkerEditor(null); setCheckEditor(null); setTaskEditor(null); setCreating(true); setError(""); }}>+</button></div>
           {runs.length === 0 && <p className="sidebar-note">No fabrics for this project.</p>}
-          <div className="factory-scroll">{runs.map(run => <button key={run.id} className={"factory-row factory-run-row" + (selectedId === run.id && !creating ? " selected" : "")} disabled={Boolean(busy || execution)} onClick={() => selectRun(run.id)} title={run.name + " · " + run.phase + (run.recoveryRequired ? " · Recovery required" : "")}><Status value={run.phase}/><span>{run.name}</span></button>)}</div>
+          <div className="factory-scroll">{runs.map(run => <div key={run.id}><button className={"factory-row factory-run-row" + (selectedId === run.id && !creating ? " selected" : "")} disabled={Boolean(busy || execution)} onClick={() => selectRun(run.id)} onContextMenu={event => { event.preventDefault(); if (busy || execution) return; if (selectedRef.current !== run.id) selectRun(run.id); setFabricMenu(run.id); }} title={run.name + " · " + run.phase + (run.recoveryRequired ? " · Recovery required" : "")}><Status value={run.phase}/><span>{run.name}</span></button>{selectedId === run.id && !creating && <div className="factory-run-actions"><button type="button" className="factory-text-action" disabled={Boolean(busy || execution)} onClick={() => setFabricMenu(fabricMenu === run.id ? null : run.id)} title="Fabric actions">…</button>{fabricMenu === run.id && <button type="button" className="factory-text-action" disabled={!view || Boolean(busy || execution)} onClick={() => { setFabricMenu(null); command("delete"); }}>Delete fabric</button>}</div>}</div>)}</div>
         </section>
         {projects}
       </aside>

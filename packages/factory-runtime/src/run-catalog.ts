@@ -1,7 +1,8 @@
 import type { FactoryAutonomy, FactoryCreateRequest, FactoryDocument, FactoryModelProfile, FactoryResourceGroup, FactoryRole, FactoryRoleSettings, FactoryRunConfiguration, FactoryRunSummary, FactoryRunView } from "@kripl/core";
 import { randomUUID } from "node:crypto";
 import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
-import { isAbsolute } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
+import { realpath, rm } from "node:fs/promises";
 import { FactoryDocumentStore } from "./document-store.js";
 import { FactoryGitWorkspace } from "./git-workspace.js";
 import { FactoryModelPool } from "./model-pool.js";
@@ -142,11 +143,12 @@ export class FactoryRunCatalog {
   get(id: string): FactoryRunView {
     const run = this.store.get(id);
     const config = this.store.configuration(id);
+    const idleHeld = run.snapshot.tasks.some(task => task.status === "held" && task.candidateRevision) && !run.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)) && run.budget.reserved === 0 && run.budget.uncertain === 0 && !this.store.pendingIntegration(id);
     return {
       run,
       workers: factoryWorkers(run.snapshot),
       configuration: config ? { models: config.models, resourceGroups: config.resourceGroups, coordinator: config.coordinator } : null,
-      recoveryRequired: !config || (!this.recovered.has(id) && (run.snapshot.phase === "running" || run.snapshot.phase === "paused" || run.budget.reserved > 0 || Boolean(this.store.pendingIntegration(id))))
+      recoveryRequired: !config || (!this.recovered.has(id) && !idleHeld && (run.snapshot.phase === "running" || run.snapshot.phase === "paused" || run.budget.reserved > 0 || Boolean(this.store.pendingIntegration(id))))
     };
   }
 
@@ -165,7 +167,22 @@ export class FactoryRunCatalog {
     ensure(config, "Factory configuration missing");
     const workspace = await FactoryGitWorkspace.reopen(config.workspaceRoot, this.storageRoot, view.run.snapshot.definition.baseRevision);
     ensure(await workspace.resultRevision() === this.store.expectedResultRevision(id), "Factory Git head requires reconciliation");
+    this.recovered.add(id);
     return workspace;
+  }
+
+  async delete(id: string, expectedSequence: number): Promise<string | undefined> {
+    const view = this.get(id);
+    const workspace = await this.openReadWorkspace(id);
+    const source = await realpath(view.run.snapshot.definition.repositoryPath).catch(() => view.run.snapshot.definition.repositoryPath);
+    const rel = relative(workspace.root, source);
+    ensure(rel && (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)), "Source project overlaps factory storage");
+    ensure(await workspace.resultRevision() === this.store.expectedResultRevision(id), "Factory Git head requires reconciliation");
+    this.store.deleteRun(id, expectedSequence);
+    this.recovered.delete(id);
+    try { await rm(workspace.root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
+    catch { return "Factory removed; private workspace cleanup failed: " + workspace.root; }
+    return undefined;
   }
 
   private async openReadWorkspace(id: string): Promise<FactoryGitWorkspace> {

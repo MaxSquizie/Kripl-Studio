@@ -78,14 +78,24 @@ test("attempt IDs fence late events and retry limits", () => {
   j.append({ type: "task.failed", taskId: "a", attemptId: "attempt-2", reason: "Timeout" });
   assert.throws(() => j.append({ type: "task.retried", taskId: "a" }), /cannot be retried/);
 });
-test("pause blocks dispatch; stopped journal rejects mutations", () => {
+test("pause and stop block dispatch; resume preserves tasks and draft approval", () => {
   const j = journal();
   j.append({ type: "run.paused" });
   assert.deepEqual(j.dispatchable(), []);
   assert.throws(() => start(j), /cannot be dispatched/);
   j.append({ type: "run.resumed" });
   j.append({ type: "run.stopped" });
-  assert.throws(() => j.append({ type: "run.resumed" }), /terminal/);
+  assert.throws(() => start(j), /terminal/);
+  const before = j.snapshot().tasks;
+  j.append({ type: "run.resumed" });
+  assert.deepEqual(j.snapshot().tasks, before);
+  assert.deepEqual(j.dispatchable().map(task => task.id), ["a"]);
+  const draft = new FactoryTaskJournal(definition);
+  draft.append({ type: "tasks.added", tasks: [task("a")] });
+  draft.append({ type: "run.stopped" });
+  draft.append({ type: "run.resumed" });
+  assert.equal(draft.snapshot().phase, "draft");
+  assert.deepEqual(draft.dispatchable(), []);
 });
 test("replay reconstructs state and rejects missing and foreign records", () => {
   const j = journal();

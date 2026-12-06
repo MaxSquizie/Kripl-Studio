@@ -106,7 +106,7 @@ function ready(task: FactoryTaskState, tasks: FactoryTaskState[]): boolean {
 }
 
 function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<string>): void {
-  ensure(state.phase !== "stopped" && state.phase !== "completed", "Factory is terminal");
+  ensure(state.phase !== "completed" && (state.phase !== "stopped" || event.type === "run.resumed"), "Factory is terminal");
   switch (event.type) {
     case "run.started":
       ensure(state.phase === "draft", "Factory already started");
@@ -118,9 +118,14 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       state.phase = "paused";
       return;
     case "run.resumed":
-      ensure(state.phase === "paused", "Factory is not paused");
-      ensure(!state.pendingPlanRevision, "Pending plan revision requires owner decision");
-      state.phase = "running";
+      ensure(state.phase === "paused" || state.phase === "stopped", "Factory is not paused or stopped");
+      ensure(!state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Active attempt requires reconciliation");
+      if (state.phase === "stopped" && state.stoppedFrom === "draft") state.phase = "draft";
+      else {
+        ensure(!state.pendingPlanRevision, "Pending plan revision requires owner decision");
+        state.phase = "running";
+      }
+      delete state.stoppedFrom;
       return;
     case "run.recovered":
       ensure(state.phase === "running" || state.phase === "paused", "Factory is not recoverable");
@@ -136,6 +141,8 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       }
       return;
     case "run.stopped":
+      ensure(state.phase === "draft" || state.phase === "running" || state.phase === "paused", "Factory cannot stop");
+      state.stoppedFrom = state.phase;
       state.phase = "stopped";
       return;
     case "run.completed":

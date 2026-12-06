@@ -224,6 +224,10 @@ function requireFactoryService(): Promise<FactoryDesktopService> {
       const result = await dialog.showOpenDialog({ title: "Select a verification executable", properties: ["openFile"], ...(process.platform === "win32" ? { filters: [{ name: "Executables", extensions: ["exe"] }] } : {}) });
       return result.canceled ? null : result.filePaths[0] ?? null;
     },
+    approveDelete: async name => {
+      const result = await dialog.showMessageBox({ type: "warning", title: "Delete fabric", message: "Delete " + name + "?", detail: "This permanently removes the fabric journal, candidates and private result repository. The original project is not changed. Export any needed results first.", buttons: ["Cancel", "Delete"], defaultId: 0, cancelId: 0, noLink: true });
+      return result.response === 1;
+    },
     approveCheck: async (check, repositoryPath) => {
       const result = await dialog.showMessageBox({
         type: "warning", title: "Approve factory verification command", message: check.description,

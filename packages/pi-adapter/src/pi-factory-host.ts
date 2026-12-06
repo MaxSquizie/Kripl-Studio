@@ -15,7 +15,7 @@ export class PiFactoryAgentHost implements FactoryAgentHost {
   constructor(private readonly options: PiFactoryHostOptions) {}
 
   async create(launch: FactoryAgentLaunch): Promise<AgentRuntime> {
-    if (launch.access !== (launch.role === "worker" ? "worker" : "read-only") ||
+    if ((launch.access !== (launch.role === "worker" ? "worker" : "read-only") && !(launch.role === "director" && launch.access === "no-tools")) ||
         !launch.model.roles.includes(launch.role) || !launch.model.capabilities.includes("tools") ||
         (launch.access === "worker" && !Array.isArray(launch.allowedPaths))) throw new Error("Invalid factory agent launch");
     const storage = resolve(this.options.storageRoot);

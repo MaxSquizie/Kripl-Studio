@@ -3,7 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export interface PiFactoryAccess {
-  access: "read-only" | "worker";
+  access: "read-only" | "worker" | "no-tools";
   allowedPaths: string[];
 }
 
@@ -54,7 +54,8 @@ export default function(pi: ExtensionAPI) {
     try {
       const config = JSON.parse(readFileSync(configPath, "utf8"));
       if (config?.version !== 1 || !Array.isArray(config.allowedPaths) ||
-          (config.access !== "read-only" && config.access !== "worker")) return deny("Invalid factory policy");
+          (!["read-only", "worker", "no-tools"].includes(config.access))) return deny("Invalid factory policy");
+      if (config.access === "no-tools") return deny("Tools disabled for plan repair");
       const reading = event.toolName === "read" || event.toolName === "ls";
       const writing = event.toolName === "write" || event.toolName === "edit";
       if (!reading && !(writing && config.access === "worker")) return deny("Tool unavailable in factory role");
@@ -78,7 +79,7 @@ export default function(pi: ExtensionAPI) {
 `;
 
 export async function writePiFactoryGate(agentDir: string, access: PiFactoryAccess, policy: PermissionPolicy): Promise<void> {
-  if (!["read-only", "worker"].includes(access.access) ||
+  if (!["read-only", "worker", "no-tools"].includes(access.access) ||
       !Array.isArray(access.allowedPaths) ||
       !access.allowedPaths.every(path => typeof path === "string" && path.length > 0)) throw new Error("Invalid factory access");
   const directory = join(agentDir, "extensions");

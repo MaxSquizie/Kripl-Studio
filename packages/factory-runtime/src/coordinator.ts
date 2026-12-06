@@ -75,7 +75,7 @@ export class FactoryCoordinator {
         let diagnostic = run.snapshot.lastPlanDiagnostic?.kind === "plan" && run.snapshot.lastPlanDiagnostic.revision === revision ? run.snapshot.lastPlanDiagnostic : undefined;
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
           const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds) : directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, undefined, documentContext, (run.snapshot.checks ?? []).map(({ id, description }) => ({ id, description })));
-          const outcome = await this.inspectTurn("director", revision, prompt);
+          const outcome = await this.inspectTurn("director", revision, prompt, undefined, undefined, Boolean(diagnostic));
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];
           try {
@@ -108,7 +108,7 @@ export class FactoryCoordinator {
         let diagnostic: ReturnType<FactoryCoordinator["recordPlanFailure"]> | undefined;
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
           const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds) : directorRevisionPrompt(run.snapshot, request, revision, this.settings.approvedCheckIds, documentContext);
-          const outcome = await this.inspectTurn("director", revision, prompt);
+          const outcome = await this.inspectTurn("director", revision, prompt, undefined, undefined, Boolean(diagnostic));
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];
           try {
@@ -377,7 +377,7 @@ export class FactoryCoordinator {
     }
   }
 
-  private async inspectTurn(role: "director" | "judge", revision: string, prompt: string, attempt?: Attempt, agentId = role + "-" + randomUUID()): Promise<TurnOutcome> {
+  private async inspectTurn(role: "director" | "judge", revision: string, prompt: string, attempt?: Attempt, agentId = role + "-" + randomUUID(), noTools = false): Promise<TurnOutcome> {
     const inspection = await this.workspace.createInspection(revision);
     await this.workspace.assertInspectionClean(inspection.id);
     const lease = this.acquire(role);
@@ -385,7 +385,7 @@ export class FactoryCoordinator {
       await this.workspace.removeInspection(inspection.id);
       throw new Blocked("No available " + role + " model");
     }
-    const outcome = await this.turn(role, agentId, inspection.path, prompt, attempt, lease);
+    const outcome = await this.turn(role, agentId, inspection.path, prompt, attempt, lease, undefined, this.settings.roles[role], noTools);
     if (outcome.result.terminated) {
       try {
         await this.workspace.assertInspectionClean(inspection.id);
@@ -425,7 +425,7 @@ export class FactoryCoordinator {
     return this.models.acquire({ role, requiredCapabilities: ["tools"], ...(modelId ? { preferredModelId: modelId } : {}) });
   }
 
-  private async turn(role: Role, agentId: string, path: string, prompt: string, attempt: Attempt | undefined, lease: FactoryModelLease, allowedPaths?: string[], config = this.settings.roles[role]): Promise<TurnOutcome> {
+  private async turn(role: Role, agentId: string, path: string, prompt: string, attempt: Attempt | undefined, lease: FactoryModelLease, allowedPaths?: string[], config = this.settings.roles[role], noTools = false): Promise<TurnOutcome> {
     const reservationId = randomUUID();
     try {
       this.store.reserve(this.runId, { id: reservationId, tokens: config.reservationTokens, ...(attempt ? { attempt } : {}) });
@@ -437,6 +437,7 @@ export class FactoryCoordinator {
     try {
       result = await this.turns.run({
         agentId, role, model: lease.model, workspacePath: path, prompt, timeoutMs: config.timeoutMs,
+        ...(noTools ? { noTools: true } : {}),
         ...(allowedPaths ? { allowedPaths } : {}),
         ...(config.additionalInstructions ? { additionalInstructions: config.additionalInstructions } : {})
       });

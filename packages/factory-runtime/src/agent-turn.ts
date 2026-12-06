@@ -10,6 +10,7 @@ export interface FactoryTurnRequest {
   additionalInstructions?: string;
   allowedPaths?: string[];
   timeoutMs: number;
+  noTools?: boolean;
 }
 
 export interface FactoryTurnResult {
@@ -36,12 +37,33 @@ export class FactoryAgentTurnExecutor {
   async run(request: FactoryTurnRequest): Promise<FactoryTurnResult> {
     if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 30 * 60 * 1000) throw new Error("Invalid turn timeout");
     const startedAt = Date.now();
-    const activity = (phase: FactoryAgentActivity["phase"]) => this.observe?.({ agentId: request.agentId, role: request.role, modelId: request.model.id, phase, startedAt }, request.agentId);
+    let phase: FactoryAgentActivity["phase"] = "starting";
+    let stage: NonNullable<FactoryAgentActivity["stage"]> = "waiting";
+    let lastProgressAt = startedAt;
+    let generatedChars = 0;
+    let reportedTokens = 0;
+    let responseTail = "";
+    let lastPublished = 0;
+    const tools = new Map<string, string>();
+    const activity = (nextPhase: FactoryAgentActivity["phase"] = phase, force = true) => {
+      phase = nextPhase;
+      const now = Date.now();
+      if (!force && now - lastPublished < 200) return;
+      lastPublished = now;
+      const currentTool = [...tools.values()].at(-1);
+      this.observe?.({ agentId: request.agentId, role: request.role, modelId: request.model.id, phase, startedAt,
+        lastProgressAt, stage, generatedChars, reportedTokens, responseTail, ...(currentTool ? { currentTool } : {}) }, request.agentId);
+    };
+    const progress = (nextStage: NonNullable<FactoryAgentActivity["stage"]>, force = false) => {
+      stage = nextStage;
+      lastProgressAt = Date.now();
+      activity(phase, force);
+    };
     activity("starting");
     const runtime = await this.host.create({
       agentId: request.agentId, role: request.role, model: structuredClone(request.model),
       systemInstruction: roleInstruction(request.role, request.additionalInstructions),
-      access: request.role === "worker" ? "worker" : "read-only",
+      access: request.noTools && request.role === "director" ? "no-tools" : request.role === "worker" ? "worker" : "read-only",
       ...(request.allowedPaths ? { allowedPaths: [...request.allowedPaths] } : {})
     }).catch(error => { this.observe?.(null, request.agentId); throw error; });
     const interactions = new AbortController();
@@ -60,13 +82,26 @@ export class FactoryAgentTurnExecutor {
     const onEvent = (event: AgentEvent) => {
       if (settled) return;
       if (event.type === "agent.status") {
-        if (event.status === "running") { started = true; activity("running"); }
+        if (event.status === "running") { started = true; lastProgressAt = Date.now(); activity("running"); }
         if (event.status === "ready" && started) finish("completed");
         if (event.status === "error" || event.status === "stopped") {
           reason = "Agent stopped before completion";
           finish("failed");
         }
+      } else if (event.type === "agent.stream" && event.phase === "delta" && event.delta.length) {
+        generatedChars += event.delta.length;
+        if (event.channel === "text") responseTail = (responseTail + event.delta).slice(-16384);
+        progress(event.channel === "thinking" ? "thinking" : "generating");
+      } else if (event.type === "agent.tool") {
+        if (event.phase === "started" || event.phase === "updated") {
+          tools.set(event.callId, event.name.slice(0, 128));
+          progress("tool", true);
+        } else {
+          tools.delete(event.callId);
+          progress(tools.size ? "tool" : "waiting", true);
+        }
       } else if (event.type === "agent.interaction") {
+        progress("confirmation", true);
         if (!this.confirm || event.request.kind !== "confirm" || pendingInteraction) {
           reason = "Agent requires owner interaction";
           finish("blocked");
@@ -83,6 +118,7 @@ export class FactoryAgentTurnExecutor {
             return;
           }
           pendingInteraction = false;
+          progress("waiting", true);
           await runtime.respondToInteraction({ id: request.id, confirmed });
         }).catch(() => {
           if (!settled) { reason = "Owner interaction failed"; finish("blocked"); }
@@ -90,7 +126,8 @@ export class FactoryAgentTurnExecutor {
       } else if (event.type === "agent.usage") {
         if (typeof event.totalTokens !== "number" || !Number.isSafeInteger(event.totalTokens) || event.totalTokens <= 0 ||
             !Number.isSafeInteger(tokens + event.totalTokens)) invalidUsage = true;
-        else { usageSeen = true; tokens += event.totalTokens; }
+        else { usageSeen = true; tokens += event.totalTokens; reportedTokens = tokens; }
+        progress("waiting", true);
       }
     };
     const unsubscribe = runtime.subscribe(onEvent);

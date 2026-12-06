@@ -221,7 +221,7 @@ export interface FactoryAgentLaunch {
   role: FactoryRole;
   model: FactoryModelProfile;
   systemInstruction: string;
-  access: "read-only" | "worker";
+  access: "read-only" | "worker" | "no-tools";
   allowedPaths?: string[];
 }
 
@@ -283,6 +283,12 @@ export interface FactoryAgentActivity {
   modelId: string;
   phase: "starting" | "running" | "disposing";
   startedAt: number;
+  lastProgressAt?: number;
+  stage?: "waiting" | "thinking" | "generating" | "tool" | "confirmation";
+  currentTool?: string;
+  generatedChars?: number;
+  reportedTokens?: number;
+  responseTail?: string;
 }
 
 export interface FactoryExecutionState {

@@ -1,4 +1,4 @@
-import type { FactoryAutonomy, FactoryCheckInput, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryTaskDefinition, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
+import type { FactoryAgentActivity, FactoryAutonomy, FactoryCheckInput, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryTaskDefinition, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExplorerHeader } from "./ExplorerHeader";
 import { DiffContent } from "./WorkspaceContent";
@@ -14,15 +14,21 @@ interface FactoryWorkspaceProps {
   onShowShortcuts(): void;
 }
 
-type Detail = { title: string; kind: "diff" | "text"; text: string; taskId?: string };
+type Detail = { title: string; kind: "diff" | "text" | "activity"; text: string; taskId?: string; agentId?: string };
 type CheckEditor = { description: string; executable: string; args: string; timeout: string };
 type WorkerEditor = { id?: string; name: string; assignment: FactoryWorkerInput["assignment"]; modelId: string; instructions: string };
-type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; reservation: string; slots: string; documents: FactoryDocument[] };
-const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", reservation: "8000", slots: "1", documents: [] });
+type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; reservation: string; slots: string; timeout: string; documents: FactoryDocument[] };
+const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", reservation: "8000", slots: "1", timeout: "20", documents: [] });
 const statusSymbols: Record<string, string> = { integrated: "✓", verified: "✓", running: "●", submitted: "◉", review: "◉", held: "!", failed: "!", rejected: "!", cancelled: "×", queued: "○", draft: "○", paused: "Ⅱ", completed: "✓", stopped: "×" };
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function activityLabel(activity: FactoryAgentActivity): string {
+  const age = Math.max(0, Math.floor((Date.now() - (activity.lastProgressAt ?? activity.startedAt)) / 1000));
+  const label = activity.phase !== "running" ? activity.phase : activity.stage === "tool" ? activity.currentTool ?? "Tool" : activity.stage ?? "Waiting";
+  return label + " · " + age + "s" + (age >= 60 ? " without progress" : " since event");
 }
 
 function Status({ value }: { value: string }) {
@@ -134,7 +140,9 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       const baseRevision = await window.kripl.getFactoryBaseRevision(workspace.path);
       const slots = Number(draft.slots);
       if (!Number.isSafeInteger(slots) || slots < 1 || slots > 8) throw new Error("Parallel slots must be between 1 and 8");
-      const role = { modelId: "local", reservationTokens, timeoutMs: 300000 };
+      const timeoutMs = Number(draft.timeout) * 60000;
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 60000 || timeoutMs > 1800000) throw new Error("Turn timeout must be between 1 and 30 minutes");
+      const role = { modelId: "local", reservationTokens, timeoutMs };
       const next = await window.kripl.createFactoryRun({
         name: draft.name.trim(), objective: draft.objective.trim(), repositoryPath: workspace.path, baseRevision, autonomy: draft.autonomy, documents: draft.documents,
         limits: { totalTokens },
@@ -252,6 +260,12 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const execution = view?.execution;
   const activities = execution?.activities ?? (execution?.activity ? [execution.activity] : []);
   const activity = activities.find(item => item.role !== "worker");
+  const detailActivity = activities.find(item => item.agentId === detail?.agentId);
+  function openActivity(item: FactoryAgentActivity, name: string) {
+    detailVersion.current++;
+    setTaskEditor(null);
+    setDetail({ title: name, kind: "activity", text: item.responseTail ?? "", agentId: item.agentId });
+  }
   const disabled = Boolean(busy || execution || view?.recoveryRequired);
   const pendingRevision = snapshot?.pendingPlanRevision;
   const editableChecks = Boolean(snapshot && phase === "draft" && !snapshot.tasks.length && !disabled);
@@ -261,7 +275,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const editableTasks = editableWorkers && !pendingRevision && view?.run.budget.reserved === 0 && view?.run.budget.uncertain === 0;
   const workerName = (id: string) => roster.find(worker => worker.id === id)?.name ?? "Worker " + id.slice(-6);
   const detailTask = snapshot?.tasks.find(task => task.definition.id === detail?.taskId);
-  const roleTooltip = (role: "director" | "judge") => [config?.models.find(item => item.id === (activity?.role === role ? activity.modelId : config?.coordinator.roles[role].modelId))?.connection.modelId ?? "Automatic", activity?.role === role ? activity.phase : ""].filter(Boolean).join(" · ");
+  const roleTooltip = (role: "director" | "judge") => [config?.models.find(item => item.id === (activity?.role === role ? activity.modelId : config?.coordinator.roles[role].modelId))?.connection.modelId ?? "Automatic", activity?.role === role ? activityLabel(activity) : ""].filter(Boolean).join(" · ");
   const visibleChanges = changes.filter(change => !workerFilter || change.workerId === workerFilter);
   const config = view?.configuration;
   const taskName = (id: string) => snapshot?.tasks.find(task => task.definition.id === id)?.definition.title ?? id;
@@ -274,17 +288,17 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
           <div className="factory-heading"><span>Agents</span><button className="icon-button" title="Add agent" disabled={!editableWorkers} onClick={() => workerEditor ? setWorkerEditor(null) : editWorker()}>+</button></div>
           <div className="factory-scroll">
             {config ? <>
-              <div className="factory-row" title={roleTooltip("director")}><span className={"factory-role-mark" + (activity?.role === "director" ? " factory-agent-working" : "")}>D</span><span>Director</span></div>
+              <button type="button" className="factory-row" title={roleTooltip("director")} disabled={activity?.role !== "director"} onClick={() => { if (activity?.role === "director") openActivity(activity, "Director"); }}><span className={"factory-role-mark" + (activity?.role === "director" ? " factory-agent-working" : "")}>D</span><span>Director</span>{activity?.role === "director" && <span className="factory-activity-label">{activityLabel(activity)}</span>}</button>
               {roster.map(worker => {
                 const isDefault = worker.id === "worker-default";
                 const workerActivity = activities.find(item => item.agentId === worker.id);
                 const modelId = workerActivity ? workerActivity.modelId : isDefault ? config.coordinator.roles.worker.modelId : worker.modelId;
                 const assigned = config.models.find(item => item.id === modelId);
                 const running = Boolean(workerActivity);
-                const tooltip = [assigned?.connection.modelId ?? "Automatic model", worker.assignment === "manual" ? "Manual assignment only" : "Automatic assignment", workerActivity?.phase ?? "", worker.additionalInstructions ?? ""].filter(Boolean).join("\n");
-                return <button key={worker.id} type="button" className="factory-row" title={tooltip} disabled={isDefault || !editableWorkers} onClick={() => editWorker(worker)}><span className={"factory-role-mark" + (running ? " factory-agent-working" : "")}>W</span><span>{worker.name}</span>{worker.assignment === "manual" && <span className="factory-worker-id" title="Manual assignment">M</span>}</button>;
+                const tooltip = [assigned?.connection.modelId ?? "Automatic model", worker.assignment === "manual" ? "Manual assignment only" : "Automatic assignment", workerActivity ? activityLabel(workerActivity) : "", worker.additionalInstructions ?? ""].filter(Boolean).join("\n");
+                return <button key={worker.id} type="button" className="factory-row" title={tooltip} disabled={!workerActivity && (isDefault || !editableWorkers)} onClick={() => workerActivity ? openActivity(workerActivity, worker.name) : editWorker(worker)}><span className={"factory-role-mark" + (running ? " factory-agent-working" : "")}>W</span><span>{worker.name}</span>{workerActivity && <span className="factory-activity-label">{activityLabel(workerActivity)}</span>}{worker.assignment === "manual" && <span className="factory-worker-id" title="Manual assignment">M</span>}</button>;
               })}
-              <div className="factory-row" title={roleTooltip("judge")}><span className={"factory-role-mark" + (activity?.role === "judge" ? " factory-agent-working" : "")}>J</span><span>Judge</span></div>
+              <button type="button" className="factory-row" title={roleTooltip("judge")} disabled={activity?.role !== "judge"} onClick={() => { if (activity?.role === "judge") openActivity(activity, "Judge"); }}><span className={"factory-role-mark" + (activity?.role === "judge" ? " factory-agent-working" : "")}>J</span><span>Judge</span>{activity?.role === "judge" && <span className="factory-activity-label">{activityLabel(activity)}</span>}</button>
               {workerEditor && <form className="factory-worker-editor" onSubmit={event => { event.preventDefault(); saveWorker(); }}>
                 <label>Name<input autoFocus required maxLength={80} value={workerEditor.name} onChange={event => setWorkerEditor(current => current && ({ ...current, name: event.target.value }))}/></label>
                 <label>Role<span>Worker</span></label>
@@ -319,12 +333,13 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         </header>
         {error && <div className="factory-warning" role="alert">{error}</div>}
         {execution?.interaction && <section className="factory-confirmation" role="alert"><div><strong>{execution.interaction.title}</strong><p>{execution.interaction.message}</p></div><div className="factory-actions"><button onClick={() => respondConfirmation(false)}>Deny</button><button className="factory-accent" onClick={() => respondConfirmation(true)}>Allow</button></div></section>}
-        {detail ? <div className="factory-scroll factory-detail">{detailTask?.status === "queued" && <div className="factory-assignment"><label>Assignee<select disabled={!editableWorkers} value={detailTask.assignedWorkerId ?? ""} onChange={event => command("assign-worker", { taskId: detailTask.definition.id, workerId: event.target.value || null })}><option value="">Automatic</option>{roster.map(worker => <option key={worker.id} value={worker.id}>{worker.name}</option>)}</select></label></div>}{detail.kind === "diff" ? <DiffContent patch={detail.text} /> : <pre className="code-view">{detail.text}</pre>}</div> : creating ? (
+        {detail ? <div className="factory-scroll factory-detail">{detailTask?.status === "queued" && <div className="factory-assignment"><label>Assignee<select disabled={!editableWorkers} value={detailTask.assignedWorkerId ?? ""} onChange={event => command("assign-worker", { taskId: detailTask.definition.id, workerId: event.target.value || null })}><option value="">Automatic</option>{roster.map(worker => <option key={worker.id} value={worker.id}>{worker.name}</option>)}</select></label></div>}{detail.kind === "activity" ? <><div className="file-metadata"><span>{detailActivity ? activityLabel(detailActivity) : "Turn ended"}</span>{detailActivity && <><span>{(detailActivity.generatedChars ?? 0).toLocaleString()} generated chars</span><span>{(detailActivity.reportedTokens ?? 0).toLocaleString()} reported tokens</span></>}</div><pre className="code-view">{detailActivity?.responseTail || detail.text || (detailActivity ? "Waiting for response text…" : "No response captured in this view.")}</pre></> : detail.kind === "diff" ? <DiffContent patch={detail.text} /> : <pre className="code-view">{detail.text}</pre>}</div> : creating ? (
           <form className="factory-create" onSubmit={event => { event.preventDefault(); void create(); }}>
             <label>Name<input autoFocus required value={draft.name} onChange={event => setDraft(current => ({ ...current, name: event.target.value }))} /></label>
             <label>Objective<textarea required rows={7} value={draft.objective} onChange={event => setDraft(current => ({ ...current, objective: event.target.value }))} /></label>
             <label>Mode<select value={draft.autonomy} onChange={event => setDraft(current => ({ ...current, autonomy: event.target.value as FactoryAutonomy }))}><option value="plan-first">Plan first</option><option value="autonomous">Autonomous</option><option value="strict-plan">Strict plan</option></select></label>
             <div className="factory-form-row"><label>Token budget<input type="number" min="1" value={draft.budget} onChange={event => setDraft(current => ({ ...current, budget: event.target.value }))} /></label><label>Reservation / turn<input type="number" min="1" value={draft.reservation} onChange={event => setDraft(current => ({ ...current, reservation: event.target.value }))} /></label></div>
+            <label>Turn timeout (minutes)<input type="number" min="1" max="30" value={draft.timeout} onChange={event => setDraft(current => ({ ...current, timeout: event.target.value }))}/></label>
             <label title="Set only if your server supports concurrent inference; parallel workers require Auto-confirm and additional automatic workers.">Parallel slots<input type="number" min="1" max="8" value={draft.slots} onChange={event => setDraft(current => ({ ...current, slots: event.target.value }))}/></label>
             <label>Model<span className="factory-model-text">{model?.modelId ?? "Connect a local model in Settings"}</span></label>
             <div className="factory-heading"><span>Documents</span><button type="button" disabled={Boolean(busy)} onClick={() => void execute("Importing", async () => { const docs = await window.kripl.pickFactoryDocuments("requirement"); setDraft(current => ({ ...current, documents: [...current.documents, ...docs] })); })}>+ Requirement</button><button type="button" disabled={Boolean(busy)} onClick={() => void execute("Importing", async () => { const docs = await window.kripl.pickFactoryDocuments("reference"); setDraft(current => ({ ...current, documents: [...current.documents, ...docs] })); })}>+ Reference</button></div>

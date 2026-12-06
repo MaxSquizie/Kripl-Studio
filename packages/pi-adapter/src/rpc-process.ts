@@ -19,7 +19,7 @@ export interface PiRpcStartOptions {
   toolBridge?: ToolBridgeConnection;
   localModelServer?: LocalModelServer;
   localModelApiKey?: string;
-  factoryAccess?: "read-only" | "worker";
+  factoryAccess?: "read-only" | "worker" | "no-tools";
 }
 
 const rpcEntryPath = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"));
@@ -111,7 +111,7 @@ export function piRpcArguments(options: PiRpcStartOptions): string[] {
   const tools = options.factoryAccess === "worker" ? "read,ls,write,edit" : "read,ls";
   const extensions = ["kripl-local-compat.ts", "kripl-model-tuning.ts", "kripl-factory-access.ts"];
   return [rpcEntryPath, "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
-    "--offline", "--tools", tools, ...extensions.flatMap(name => ["-e", resolve(options.agentDir, "extensions", name)])];
+    "--offline", ...(options.factoryAccess === "no-tools" ? ["--no-tools"] : ["--tools", tools]), ...extensions.flatMap(name => ["-e", resolve(options.agentDir, "extensions", name)])];
 }
 
 export class PiRpcProcess {

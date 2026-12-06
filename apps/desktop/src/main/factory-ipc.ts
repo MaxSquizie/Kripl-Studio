@@ -313,8 +313,10 @@ export class FactoryDesktopService {
                 models.setAvailable(model.id, await execution.probeModel(model).catch(() => false));
               }
               if (kind === "run" && snapshot.phase === "draft" && snapshot.definition.autonomy === "autonomous" && !live.control) {
-                const planned = snapshot.tasks.length ? { kind: "progress" } : await coordinator.proposePlan();
-                if (planned.kind !== "progress") return { view: this.catalog.get(id), reason: "Automatic planning did not complete" };
+                if (!snapshot.tasks.length) {
+                  const planned = await coordinator.proposePlan();
+                  if (planned.kind !== "progress") return { view: this.catalog.get(id), reason: planned.reason ?? "Automatic planning did not complete" };
+                }
                 if (this.store.get(id).snapshot.phase === "draft" && !live.control) await coordinator.start();
               }
               const result = command.kind === "replan" ? await coordinator.proposeRevision(command.text) : kind === "plan" ? await coordinator.proposePlan() : kind === "step" ? await coordinator.step() : await coordinator.runUntilBlocked(100, () => Boolean(live.control));

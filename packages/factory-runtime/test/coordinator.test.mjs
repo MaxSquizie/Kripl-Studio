@@ -65,7 +65,11 @@ async function fixture(t, options = {}) {
         emit({ type: "agent.status", status: "running" });
         if (launch.role === "director") {
           directorCalls++;
-          response = options.invalidFirstPlan && directorCalls === 1 ? "invalid" : JSON.stringify(options.independent ? { tasks: plan.tasks.map(task => ({ ...task, dependencies: [], ...(options.overlap ? { allowedPaths: ["a.txt", "b.txt"] } : {}) })) } : plan);
+          if (options.revision && directorCalls > 1) {
+            assert.match(message, /Revise the existing plan/);
+            assert.match(message, /Use a more precise instruction/);
+            response = JSON.stringify({ tasks: [{ ...plan.tasks[1], instruction: "Create second file precisely" }] });
+          } else response = options.invalidFirstPlan && directorCalls === 1 ? "invalid" : JSON.stringify(options.independent ? { tasks: plan.tasks.map(task => ({ ...task, dependencies: [], ...(options.overlap ? { allowedPaths: ["a.txt", "b.txt"] } : {}) })) } : plan);
         } else if (launch.role === "worker") {
           const data = JSON.parse(message.slice(message.indexOf("\n") + 1));
           const id = data.task.id;
@@ -276,4 +280,40 @@ test("uncertain parallel usage waits for every worker and blocks all integration
   assert.deepEqual(result.snapshot.snapshot.tasks.map(task => task.status), ["held", "held"]);
   assert.equal(await f.workspace.resultRevision(), f.base);
   assert.equal(f.launches.filter(launch => launch.role === "judge").length, 0);
+});
+
+test("Director revision is a durable proposal and cannot modify already integrated contracts", async t => {
+  const f = await fixture(t, { revision: true });
+  await f.coordinator.proposePlan();
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.step()).kind, "progress");
+  const original = f.store.get("run").snapshot.tasks[0];
+  const proposed = await f.coordinator.proposeRevision("Use a more precise instruction");
+  assert.equal(proposed.kind, "progress");
+  assert.equal(proposed.snapshot.snapshot.pendingPlanRevision.tasks[0].id, "b");
+  assert.equal(proposed.snapshot.snapshot.tasks[1].definition.instruction, "Create second file");
+  assert.equal((await f.coordinator.step()).kind, "blocked");
+  const reopened = new FactorySqliteStore(join(f.workspace.root, "..", "..", "factory.sqlite"));
+  try {
+    assert.equal(reopened.get("run").snapshot.pendingPlanRevision.request, "Use a more precise instruction");
+    reopened.append("run", reopened.get("run").snapshot.sequence, { type: "plan.revision-accepted" });
+  } finally { reopened.close(); }
+  assert.deepEqual(f.store.get("run").snapshot.tasks[0], original);
+  assert.equal(f.store.get("run").snapshot.tasks[1].definition.instruction, "Create second file precisely");
+  await assert.rejects(f.coordinator.proposeOwnerRevision(JSON.stringify({ tasks: [{ ...plan.tasks[0], instruction: "Rewrite history" }] })), /attempted or finished/);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+});
+
+test("owner revision validates full graph and discard leaves original plan intact", async t => {
+  const f = await fixture(t);
+  await f.coordinator.proposePlan();
+  const original = f.store.get("run").snapshot.tasks;
+  await assert.rejects(f.coordinator.proposeOwnerRevision(JSON.stringify({ tasks: [{ ...plan.tasks[0], dependencies: ["b"] }] })), /cycle/);
+  await assert.rejects(f.coordinator.proposeOwnerRevision(JSON.stringify({ tasks: [{ ...plan.tasks[0], criteria: [{ id: "c", description: "Test", proof: { kind: "check", checkId: "unknown" } }] }] })), /Unknown approved/);
+  await f.coordinator.proposeOwnerRevision(JSON.stringify({ tasks: [{ ...plan.tasks[1], instruction: "Changed" }] }));
+  await assert.rejects(f.coordinator.start(true), /Pending plan revision/);
+  f.store.append("run", f.store.get("run").snapshot.sequence, { type: "plan.revision-discarded" });
+  assert.deepEqual(f.store.get("run").snapshot.tasks, original);
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
 });

@@ -33,7 +33,9 @@ The Git workspace host clones committed source into a private repository without
 - [x] Sequential coordinator: autonomous/plan-first/strict-plan initiation, bounded JSON repairs, worker dispatch, independent gate and judge, re-verification of integration, retry feedback, shared model lease and token reservation lifecycle.
 - [x] Restricted Pi host: fresh private sessions, explicit extension allowlist, role-specific tools and task write scopes.
 - [x] Persistent named Worker profiles and explicit queued-task assignment, stable worker attribution and deterministic automatic rotation.
-- [ ] Dynamic plan edits, additional non-Worker roles, parallel execution, interactive owner decisions and desktop host integration.
+- [x] Opt-in parallel Worker waves with independent scope admission, resource leases, joined completion and serialized verification/integration.
+- [x] Owner-approved Director plan revisions and strict-plan JSON changes to never-started tasks.
+- [ ] Automatic replanning after exhausted attempts, additional non-Worker roles, pipelined verification and global resource scheduling.
 - [ ] Model registry, shared inference admission with Agent, explicit LAN policy and provider capability verification.
 - [ ] Document import, immutable content references, extraction and retrieval.
 - [x] Typed catalog IPC and native UTF-8 document picker; create/list/read independent drafts without exposing arbitrary command execution.

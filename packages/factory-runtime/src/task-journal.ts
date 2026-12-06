@@ -139,7 +139,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       state.phase = "stopped";
       return;
     case "run.completed":
-      ensure(state.phase === "running" && state.tasks.length > 0 && state.tasks.every(task => task.status === "integrated"), "Unfinished tasks");
+      ensure(!state.pendingPlanRevision && state.phase === "running" && state.tasks.length > 0 && state.tasks.every(task => task.status === "integrated"), "Unfinished tasks or pending revision");
       state.phase = "completed";
       return;
     case "check.approved": {

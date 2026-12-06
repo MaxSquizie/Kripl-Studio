@@ -349,6 +349,12 @@ test("invalid plans retain actual rejected JSON and field error across reopen an
   assert.deepEqual(f.launches.map(launch => launch.access), ["read-only", "no-tools", "no-tools", "no-tools"]);
   assert.ok(f.directorPrompts[2].includes(diagnostic.response));
   assert.equal(f.store.get("run").snapshot.tasks.length, 0);
+  const spent = f.store.get("run").budget.spent;
+  f.store.append("run", f.store.get("run").snapshot.sequence, { type: "plan.reset" });
+  assert.equal(f.store.get("run").snapshot.lastPlanDiagnostic, undefined);
+  assert.equal(f.store.get("run").budget.spent, spent);
+  await f.coordinator.proposePlan();
+  assert.equal(f.launches[4].access, "read-only");
 });
 
 test("staged planning preserves discovery and synthesizes the complete plan without tools", async t => {

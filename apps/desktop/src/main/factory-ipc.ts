@@ -63,7 +63,7 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(typeof item.expectedSequence === "number" && Number.isSafeInteger(item.expectedSequence) && item.expectedSequence >= 0, "Invalid factory sequence");
   const expectedSequence = item.expectedSequence;
   switch (item.kind) {
-    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision":
+    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning":
       return { kind: item.kind, expectedSequence };
     case "replan":
       ensure(typeof item.text === "string" && item.text.trim().length > 0 && item.text.length <= 32768, "Invalid Director request");
@@ -241,6 +241,10 @@ export class FactoryDesktopService {
         ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
+        if (command.kind === "reset-planning") {
+          this.store.append(id, command.expectedSequence, { type: "plan.reset" });
+          return { view: this.catalog.get(id) };
+        }
         if (command.kind === "apply-revision" || command.kind === "discard-revision") {
           this.store.append(id, command.expectedSequence, { type: command.kind === "apply-revision" ? "plan.revision-accepted" : "plan.revision-discarded" });
           return { view: this.catalog.get(id) };
@@ -291,7 +295,7 @@ export class FactoryDesktopService {
         }, (request, signal) => this.waitForConfirmation(id, request, signal));
         const checks = snapshot.checks ?? [];
         const allowed = execution.checkExecutionAllowed?.() === true;
-        const coordinatorSettings = { ...configuration.coordinator, approvedCheckIds: checks.map(check => check.id), maxParallelWorkers: snapshot.autoConfirmRequests === true ? configuration.coordinator.maxParallelWorkers ?? 1 : 1 };
+        const coordinatorSettings = { ...configuration.coordinator, stagedPlanning: configuration.coordinator.stagedPlanning ?? true, approvedCheckIds: checks.map(check => check.id), maxParallelWorkers: snapshot.autoConfirmRequests === true ? configuration.coordinator.maxParallelWorkers ?? 1 : 1 };
         const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner(allowed ? checks : [], () => execution.checkExecutionAllowed?.() === true), models, turns, coordinatorSettings, this.documents);
         if (command.kind === "owner-revision") {
           await coordinator.proposeOwnerRevision(command.text);

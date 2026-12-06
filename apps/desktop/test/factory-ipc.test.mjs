@@ -42,7 +42,7 @@ test("desktop factory catalog only creates drafts for known projects and picker-
     limits: { totalTokens: 1000 },
     models: [{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
     resourceGroups: [{ id: "gpu", maxConcurrent: 1 }],
-    coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, roles: { director: role, worker: role, judge: role } }
+    coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, stagedPlanning: false, roles: { director: role, worker: role, judge: role } }
   };
   await assert.rejects(service.create({ ...request, repositoryPath: root }), /known project/);
   await assert.rejects(service.create({ ...request, documents: [{ ...documents[0], id: "forged" }] }), /native file picker/);
@@ -156,7 +156,7 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
     limits: { totalTokens: 1000 },
     models: [{ id: "local", connection: { endpoint: "http://localhost:1234", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
     resourceGroups: [{ id: "gpu", maxConcurrent: 1 }],
-    coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, roles: { director: role, worker: role, judge: role } }
+    coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, stagedPlanning: false, roles: { director: role, worker: role, judge: role } }
   });
   const id = created.run.snapshot.definition.id;
   const command = (kind, extra = {}) => service.command(id, { kind, expectedSequence: service.get(id).run.snapshot.sequence, ...extra });
@@ -267,7 +267,7 @@ test("owner-approved check enables autonomous integration without auto-accepting
     limits: { totalTokens: 1000 },
     models: [{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
     resourceGroups: [{ id: "gpu", maxConcurrent: 1 }],
-    coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, roles: { director: role, worker: role, judge: role } }
+    coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, stagedPlanning: false, roles: { director: role, worker: role, judge: role } }
   });
   const id = created.run.snapshot.definition.id;
   const command = (kind, extra = {}) => service.command(id, { kind, expectedSequence: service.get(id).run.snapshot.sequence, ...extra });

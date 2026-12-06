@@ -169,8 +169,9 @@ export class FactorySqliteStore {
       if (event.type === "run.started" || event.type === "run.resumed" || event.type === "task.started") {
         ensure(this.readBudget(runId).uncertain === 0, "Unreconciled token reservations");
       }
-      if (event.type === "plan.revision-proposed" || event.type === "plan.revision-accepted") {
-        ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");
+      if (event.type === "plan.revision-proposed" || event.type === "plan.revision-accepted" || event.type === "plan.reset") {
+        const budget = this.readBudget(runId);
+        ensure(budget.reserved === 0 && budget.uncertain === 0, "Unsettled token reservations");
       }
       if (event.type === "run.completed") {
         ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");

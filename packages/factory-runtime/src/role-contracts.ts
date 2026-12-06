@@ -1,9 +1,9 @@
 import type { FactoryDefinition, FactoryRole, FactoryTaskDefinition, FactoryJudgeEvidence, FactoryGateEvidence, FactoryDocumentText, FactoryConfiguredCheck, FactorySnapshot } from "@kripl/core";
 import { FactoryTaskJournal, revisedTaskStates } from "./task-journal.js";
 
-export const FACTORY_ROLE_TEMPLATE_VERSION = 1;
+export const FACTORY_ROLE_TEMPLATE_VERSION = 2;
 export const FACTORY_ROLE_TEMPLATES: Readonly<Record<FactoryRole, string>> = Object.freeze({
-  director: "Decompose the owner's objective into bounded tasks, explicit dependencies, repository-relative write scopes and measurable acceptance criteria. Use only host-approved check IDs. Mark criteria without a check as manual. Do not edit the project or grant permissions. Return only the requested JSON.",
+  director: "Decompose the owner's objective into bounded tasks, explicit dependencies, repository-relative write scopes and measurable acceptance criteria. Use only host-approved check IDs. Mark criteria without a check as manual. Do not edit the project or grant permissions. In the designated discovery stage return concise factual findings; in synthesis, initial planning and repair stages return only the requested JSON.",
   worker: "Implement only the assigned task within its write scope. Inspect the repository, preserve existing behavior and verify your work. Do not commit, change branches, publish, modify Git metadata or claim final acceptance. Report concrete changes and limitations.",
   judge: "Independently review the exact supplied revision against the task and original objective. Inspect actual code and gate evidence. Never modify files or execute commands. Reject defects and hold when evidence is insufficient. Return only the requested JSON verdict and findings.",
   researcher: "Investigate the assigned question using available read-only tools. Distinguish evidence from assumptions. Never edit the repository or grant permissions. Report findings with references."

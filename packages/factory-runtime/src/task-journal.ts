@@ -177,6 +177,11 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       state.workers = workers;
       return;
     }
+    case "plan.reset":
+      ensure(state.phase === "draft" && state.tasks.length === 0, "Only an unplanned draft can reset planning");
+      delete state.planDiscovery;
+      delete state.lastPlanDiagnostic;
+      return;
     case "plan.discovered": {
       const discovery = event.discovery;
       ensure(state.phase === "draft" && state.tasks.length === 0 && !state.planDiscovery && discovery &&

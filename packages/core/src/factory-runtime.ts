@@ -136,6 +136,7 @@ export type FactoryEvent =
   | { type: "run.completed" }
   | { type: "run.recovered" }
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
+  | { type: "plan.reset" }
   | { type: "plan.discovered"; discovery: FactoryPlanDiscovery }
   | { type: "plan.invalid"; diagnostic: FactoryPlanDiagnostic }
   | { type: "plan.revision-proposed"; proposal: FactoryPlanRevision }
@@ -335,7 +336,7 @@ export interface FactoryDesktopApi {
 }
 
 export type FactoryDesktopCommand =
-  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision"; expectedSequence: number }
+  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning"; expectedSequence: number }
   | { kind: "owner-plan" | "replan" | "owner-revision"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
   | { kind: "approve-check"; expectedSequence: number; check: FactoryCheckInput }

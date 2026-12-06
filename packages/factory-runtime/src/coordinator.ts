@@ -73,11 +73,15 @@ export class FactoryCoordinator {
         const revision = await this.assertHead();
         const documentContext = await this.loadDocumentContext();
         let diagnostic = run.snapshot.lastPlanDiagnostic?.kind === "plan" && run.snapshot.lastPlanDiagnostic.revision === revision ? run.snapshot.lastPlanDiagnostic : undefined;
+        if (diagnostic?.error === "Director discovery exceeded 32768 characters") return this.result("blocked", "Director discovery too long; reset planning first");
         let discovery = run.snapshot.planDiscovery;
         if (this.settings.stagedPlanning && !discovery && !diagnostic) {
           const outcome = await this.inspectTurn("director", revision, directorDiscoveryPrompt(run.snapshot.definition, documentContext));
           this.requireCompleted(outcome);
-          ensure(outcome.result.text.length <= 32768, "Director discovery exceeded 32768 characters");
+          if (outcome.result.text.length > 32768) {
+            this.recordPlanFailure("plan", 1, revision, outcome.result, new Error("Director discovery exceeded 32768 characters"));
+            return this.result("blocked", "Director discovery too long; reset planning and request a more focused discovery");
+          }
           discovery = { revision, summary: outcome.result.text, timestamp: Date.now(), tokens: outcome.result.totalTokens };
           this.append({ type: "plan.discovered", discovery });
         }

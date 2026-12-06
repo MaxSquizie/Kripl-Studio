@@ -1,4 +1,5 @@
 import type { FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryGateEvidence, FactoryJudgeEvidence, FactorySnapshot, FactoryTaskDefinition, FactoryTaskState, FactoryWorkerProfile } from "@kripl/core";
+import { factoryTaskAttemptLimit } from "@kripl/core";
 
 function ensure(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -103,8 +104,17 @@ export function assertIntegrationEvidence(task: FactoryTaskState, revision: stri
   ensure(judge.verdict === "accept", "Integration is not approved");
 }
 
+function retryFeedback(task: FactoryTaskState): string | undefined {
+  const criteria = (task.gate?.results ?? []).filter(result => result.status !== "passed").filter(result => {
+    const criterion = task.definition.criteria.find(item => item.id === result.criterionId);
+    return criterion?.proof.kind !== "manual";
+  }).map(result => "Gate: " + (task.definition.criteria.find(item => item.id === result.criterionId)?.description ?? result.criterionId) + " — " + result.status);
+  const feedback = [task.reason, ...(task.judge?.findings ?? []), task.reviewDiagnostic?.error, task.recoveryDiagnostic, ...criteria].filter(Boolean).join("\n");
+  return (feedback || task.retryFeedback)?.slice(0, 32768);
+}
+
 function ready(task: FactoryTaskState, tasks: FactoryTaskState[]): boolean {
-  return task.status === "queued" && task.attempts < task.definition.maxAttempts &&
+  return task.status === "queued" && task.attempts < factoryTaskAttemptLimit(task) &&
     task.definition.dependencies.every(id => tasks.some(dep => dep.definition.id === id && dep.status === "integrated"));
 }
 
@@ -261,14 +271,34 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     return;
   }
   if (event.type === "task.retried") {
-    ensure(state.phase === "running" && ["rejected", "failed", "held"].includes(task.status) && task.attempts < task.definition.maxAttempts, "Task cannot be retried");
-    const feedback = task.judge?.findings.join("\n") || task.reason || task.retryFeedback;
-    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts, ...(task.assignedWorkerId ? { assignedWorkerId: task.assignedWorkerId } : {}), ...(feedback ? { retryFeedback: feedback.slice(0, 32768) } : {}) };
+    ensure(state.phase === "running" && ["rejected", "failed", "held"].includes(task.status) && task.attempts < factoryTaskAttemptLimit(task), "Task cannot be retried");
+    const feedback = retryFeedback(task);
+    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts, ...(task.assignedWorkerId ? { assignedWorkerId: task.assignedWorkerId } : {}), ...(task.extraAttempts ? { extraAttempts: task.extraAttempts } : {}), ...(task.replanAttempts ? { replanAttempts: task.replanAttempts } : {}), ...(feedback ? { retryFeedback: feedback } : {}) };
     return;
   }
   if (event.type === "task.cancelled") {
     ensure(["queued", "held", "failed", "rejected"].includes(task.status), "Task cannot be cancelled by journal");
     task.status = "cancelled";
+    return;
+  }
+  if (event.type === "task.replan-attempted" || event.type === "task.replanned" || event.type === "task.replan-failed") {
+    ensure(state.phase === "running" && state.definition.autonomy !== "strict-plan" && state.autoConfirmRequests === true && state.autonomousAcceptance === true && !state.pendingPlanRevision, "Automatic recovery is not authorized");
+    ensure(!state.tasks.some(item => ["running", "submitted", "review", "verified"].includes(item.status)) && ["held", "failed", "rejected"].includes(task.status) && task.attempts >= factoryTaskAttemptLimit(task) && !task.extraAttempts, "Task is not eligible for replanning");
+    ensure(task.definition.dependencies.every(id => state.tasks.some(item => item.definition.id === id && item.status === "integrated")), "Task dependencies are not integrated");
+    if (event.type === "task.replan-attempted") {
+      ensure((task.replanAttempts ?? 0) < 2, "Recovery replan limit reached");
+      task.replanAttempts = (task.replanAttempts ?? 0) + 1;
+    } else {
+      ensure((task.replanAttempts ?? 0) > 0, "Recovery replan was not requested");
+      if (event.type === "task.replan-failed") {
+        ensure(nonempty(event.reason) && event.reason.length <= 2048, "Invalid recovery diagnostic");
+        task.recoveryDiagnostic = event.reason;
+      } else {
+        ensure(nonempty(event.instruction) && event.instruction.length <= 32768 && event.instruction !== task.definition.instruction, "Invalid or unchanged recovery instruction");
+        const feedback = retryFeedback(task);
+        state.tasks[state.tasks.indexOf(task)] = { definition: { ...task.definition, instruction: event.instruction }, status: "queued", attempts: task.attempts, extraAttempts: 2, replanAttempts: task.replanAttempts!, ...(task.assignedWorkerId ? { assignedWorkerId: task.assignedWorkerId } : {}), ...(feedback ? { retryFeedback: feedback } : {}) };
+      }
+    }
     return;
   }
   ensure(task.attemptId === event.attemptId, "Stale attempt");
@@ -290,6 +320,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     case "task.recheck":
       ensure(state.phase === "running" && !state.pendingPlanRevision && task.status === "held" && task.candidateRevision && !state.tasks.some(t => ["running", "submitted", "review", "verified"].includes(t.status)), "Candidate cannot be rechecked");
       task.status = "submitted";
+      task.rechecks = (task.rechecks ?? 0) + 1;
       delete task.reason;
       return;
     case "task.review-invalid":

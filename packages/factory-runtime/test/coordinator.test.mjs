@@ -34,6 +34,10 @@ async function fixture(t, options = {}) {
   }
   const definition = { id: "run", name: "Run", repositoryPath: source, baseRevision: base, objective: "Create two files", autonomy: options.autonomy ?? "plan-first", documents: attached };
   store.create(definition, { totalTokens: options.totalTokens ?? 1000, perTaskTokens: 500 });
+  if (options.recover) {
+    store.append("run", 0, { type: "run.auto-confirm", enabled: true });
+    store.append("run", 1, { type: "run.autonomous-acceptance", enabled: true });
+  }
   const checks = ["a", "b"].map(id => ({
     id, executable: process.execPath, timeoutMs: 10000,
     args: ["-e", "if(require('node:fs').readFileSync('" + id + ".txt','utf8')!=='" + id + "\\n')process.exit(2)"]
@@ -57,6 +61,7 @@ async function fixture(t, options = {}) {
     let path;
     let message;
     let response;
+    let resolveInteraction;
     const emit = event => listener(event);
     return {
       id: launch.agentId,
@@ -68,7 +73,9 @@ async function fixture(t, options = {}) {
         if (launch.role === "director") {
           directorCalls++;
           directorPrompts.push(message);
-          if (options.staged && directorCalls === 1) {
+          if (options.recoverExhausted && message.includes("Recover this exhausted task")) {
+            response = JSON.stringify({ instruction: "Create the file using the exact expected bytes" });
+          } else if (options.staged && directorCalls === 1) {
             assert.match(message, /Discovery stage only/);
             response = "Repository discovery: a.txt and b.txt; second task depends on first.";
           } else if (options.invalidAllPlans || (options.invalidFirstPlan && directorCalls === 1)) {
@@ -82,6 +89,14 @@ async function fixture(t, options = {}) {
         } else if (launch.role === "worker") {
           const data = JSON.parse(message.slice(message.indexOf("\n") + 1));
           const id = data.task.id;
+          if (options.interaction) {
+            for (const kind of ["confirm", "select"]) {
+              const answered = new Promise(resolve => { resolveInteraction = resolve; });
+              emit({ type: "agent.interaction", request: { id: kind, kind, title: "Test interaction" } });
+              const decision = await answered;
+              assert.deepEqual(decision, kind === "confirm" ? { id: kind, confirmed: false } : { id: kind, cancelled: true });
+            }
+          }
           if (id === "b" && !options.independent) assert.equal(await readFile(join(path, "a.txt"), "utf8"), "a\n");
           if (options.rejectFirst && launches.filter(item => item.role === "worker").length === 2) assert.match(data.feedback, /Improve implementation/);
           activeWorkers++;
@@ -94,7 +109,7 @@ async function fixture(t, options = {}) {
                 await Promise.race([workersReady, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Workers did not overlap")), 5000); })]);
               } finally { clearTimeout(timer); }
             }
-            await writeFile(join(path, id + ".txt"), options.badWorker ? "incorrect\n" : id + "\n");
+            await writeFile(join(path, id + ".txt"), (options.badWorker || (options.recoverExhausted && launches.filter(item => item.role === "worker").length <= 2)) ? "incorrect\n" : id + "\n");
           } finally { activeWorkers--; }
           response = "Implemented " + id;
         } else {
@@ -113,11 +128,12 @@ async function fixture(t, options = {}) {
         emit({ type: "agent.status", status: "ready" });
       },
       async getSessionSnapshot() { return { sessionId: launch.agentId, messageCount: message ? 2 : 0, messages: message ? [{ role: "user", text: message }, { role: "assistant", text: response }] : [] }; },
+      async respondToInteraction(response) { resolveInteraction?.(response); },
       async dispose() {},
       subscribe(fn) { listener = fn; return () => { listener = () => {}; }; }
     };
   }};
-  const turns = new FactoryAgentTurnExecutor(host);
+  const turns = new FactoryAgentTurnExecutor(host, undefined, undefined, options.recover === true);
   const config = { reservationTokens: 50, timeoutMs: 10000 };
   const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: options.staged === true, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
   return { store, workspace, coordinator, launches, directorPrompts, judgePrompts, git, base, peak: () => peakWorkers };
@@ -458,4 +474,31 @@ test("semantic acceptance never overrides a failed executable check", async t =>
   assert.equal(result.snapshot.snapshot.tasks[0].status, "held");
   assert.equal(await f.workspace.resultRevision(), f.base);
   assert.equal(f.launches.filter(launch => launch.role === "judge").length, 0);
+});
+
+
+test("unattended recovery preserves the failed gate, replans exhausted work and verifies the repaired candidate", async t => {
+  const f = await fixture(t, { recover: true, recoverExhausted: true, autonomy: "autonomous" });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed");
+  const task = result.snapshot.snapshot.tasks[0];
+  assert.equal(task.attempts, 3);
+  assert.equal(task.extraAttempts, 2);
+  assert.equal(task.replanAttempts, 1);
+  assert.deepEqual(task.definition.criteria, plan.tasks[0].criteria);
+  assert.deepEqual(task.definition.allowedPaths, plan.tasks[0].allowedPaths);
+  assert.equal(f.launches.filter(item => item.role === "director").length, 2);
+});
+
+test("unattended interactions resolve without owner input and missing usage is explicitly estimated", async t => {
+  const f = await fixture(t, { recover: true, interaction: true, unknownWorkerUsage: true, autonomy: "autonomous" });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed");
+  assert.equal(result.snapshot.budget.uncertain, 0);
+  assert.equal(result.snapshot.budget.estimated, 100);
+  const reservations = f.store.listReservations("run").filter(item => item.estimatedTokens !== undefined);
+  assert.equal(reservations.length, 2);
+  assert.ok(reservations.every(item => item.actualTokens === undefined && item.estimatedTokens === 50));
 });

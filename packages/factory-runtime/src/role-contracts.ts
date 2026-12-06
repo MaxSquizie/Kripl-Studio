@@ -94,6 +94,12 @@ export function directorPrompt(definition: FactoryDefinition, approvedCheckIds: 
   ].join("\n\n");
 }
 
+export function parseRecoveryInstruction(text: string): string {
+  const root = parse(text);
+  fields(root, ["instruction"]);
+  return string(root.instruction);
+}
+
 export function parseFactoryPlan(text: string, definition: FactoryDefinition, approvedCheckIds: readonly string[], current?: FactorySnapshot): FactoryTaskDefinition[] {
   const root = parse(text);
   fields(root, ["tasks"]);

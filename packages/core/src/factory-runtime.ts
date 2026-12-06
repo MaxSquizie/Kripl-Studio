@@ -81,6 +81,10 @@ export interface FactoryTaskState {
   definition: FactoryTaskDefinition;
   status: FactoryTaskStatus;
   attempts: number;
+  rechecks?: number;
+  replanAttempts?: number;
+  extraAttempts?: number;
+  recoveryDiagnostic?: string;
   attemptId?: string;
   workerId?: string;
   assignedWorkerId?: string;
@@ -93,6 +97,10 @@ export interface FactoryTaskState {
   manualApproval?: { revision: string; criterionIds: string[] };
   semanticReview?: boolean;
   reviewDiagnostic?: { revision: string; response: string; error: string };
+}
+
+export function factoryTaskAttemptLimit(task: FactoryTaskState): number {
+  return task.definition.maxAttempts + (task.extraAttempts ?? 0);
 }
 
 export interface FactoryPlanRevision {
@@ -164,6 +172,9 @@ export type FactoryEvent =
   | ({ type: "task.failed"; reason: string } & Attempt)
   | ({ type: "task.held"; reason: string } & Attempt)
   | { type: "task.retried"; taskId: string }
+  | { type: "task.replan-attempted"; taskId: string }
+  | { type: "task.replan-failed"; taskId: string; reason: string }
+  | { type: "task.replanned"; taskId: string; instruction: string }
   | { type: "task.cancelled"; taskId: string }
   | ({ type: "task.integrated"; revision: string; gate: FactoryGateEvidence; judge: FactoryJudgeEvidence } & Attempt);
 

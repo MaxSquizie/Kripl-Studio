@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath } from "node:fs/promises";
-import { devNull } from "node:os";
+
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { FactoryGateEvidence, FactoryJudgeEvidence, FactoryTaskState } from "@kripl/core";
@@ -123,7 +123,7 @@ function parseChanges(output: Buffer, paths: readonly string[]): FactoryFileChan
 
 function gitEnv(): NodeJS.ProcessEnv {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
-  return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
+  return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
 }
 
 async function git(cwd: string, args: string[], hooks: string): Promise<Buffer> {
@@ -143,7 +143,14 @@ async function git(cwd: string, args: string[], hooks: string): Promise<Buffer> 
     return Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout, "utf8");
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-    throw new GitError(code, args[0] ?? "command");
+    const stderr = error && typeof error === "object" && "stderr" in error ? String(error.stderr) : "";
+    const category = /dubious ownership/i.test(stderr) ? "dubious ownership"
+      : /unable to access|bad config|invalid config/i.test(stderr) ? "configuration inaccessible"
+      : /not a git repository/i.test(stderr) ? "not a repository"
+      : /permission denied|access is denied/i.test(stderr) ? "permission denied"
+      : /invalid argument/i.test(stderr) ? "invalid argument"
+      : "";
+    throw new GitError(code, (args[0] ?? "command") + (category ? " [" + category + "]" : ""));
   }
 }
 
@@ -168,7 +175,7 @@ export class FactoryGitWorkspace {
     const source = await realpath(sourcePath);
     const plannedStorage = await prospectivePath(storageRoot);
     ensure(!within(source, plannedStorage), "Factory storage must be outside the source checkout");
-    const noHooks = devNull;
+    const noHooks = "/dev/null";
     const sourceRoot = (await git(source, ["rev-parse", "--show-toplevel"], noHooks)).toString("utf8").trim();
     ensure(relative(source, await realpath(sourceRoot)) === "", "Expected source repository root");
     const common = (await git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], noHooks)).toString("utf8").trim();

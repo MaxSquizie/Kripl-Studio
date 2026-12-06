@@ -1,5 +1,7 @@
 import type { FactoryModelLease, FactoryModelProfile, FactoryModelRequest, FactoryResourceGroup } from "@kripl/core";
 
+import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
+
 const positive = (v: number) => Number.isSafeInteger(v) && v > 0;
 
 export class FactoryModelPool {
@@ -18,9 +20,7 @@ export class FactoryModelPool {
       if (!model.id.trim() || ids.has(model.id) || !this.groups.has(model.resourceGroup) ||
           !positive(model.maxConcurrent) || !model.connection.modelId.trim() || !model.roles.length) throw new Error("Invalid model profile");
       ids.add(model.id);
-      const url = new URL(model.connection.endpoint);
-      if (!["http:", "https:"].includes(url.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
-          url.username || url.password || url.search || url.hash) throw new Error("Only explicit loopback model endpoints are supported");
+      model.connection.endpoint = normalizeLocalOpenAIBaseUrl(model.connection.endpoint);
     }
   }
 

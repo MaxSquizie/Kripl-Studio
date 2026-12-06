@@ -50,8 +50,9 @@ test("configuration validation strips credentials and refuses unsupported model 
   const f = await fixture(t);
   const request = parseFactoryCreateRequest(f.request);
   assert.equal(JSON.stringify(request).includes("must-not-persist"), false);
+  assert.equal(parseFactoryCreateRequest({ ...f.request, models: [{ ...f.request.models[0], connection: { endpoint: "http://localhost:1234", modelId: "local" } }] }).models[0].connection.endpoint, "http://127.0.0.1:1234/v1");
   assert.throws(() => parseFactoryCreateRequest({ ...f.request, models: [{ ...f.request.models[0], roles: ["director"] }] }), /eligible model/);
-  assert.throws(() => parseFactoryCreateRequest({ ...f.request, models: [{ ...f.request.models[0], connection: { endpoint: "http://example.org/v1", modelId: "x" } }] }), /local OpenAI/);
+  assert.throws(() => parseFactoryCreateRequest({ ...f.request, models: [{ ...f.request.models[0], connection: { endpoint: "http://example.org/v1", modelId: "x" } }] }), /not loopback/);
 });
 
 test("catalog keeps independent runs and document references, hides internal root and refuses interrupted reopen", async t => {

@@ -1,5 +1,6 @@
 import type { FactoryAutonomy, FactoryCreateRequest, FactoryDocument, FactoryModelProfile, FactoryResourceGroup, FactoryRole, FactoryRoleSettings, FactoryRunConfiguration, FactoryRunSummary, FactoryRunView } from "@kripl/core";
 import { randomUUID } from "node:crypto";
+import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
 import { isAbsolute } from "node:path";
 import { FactoryDocumentStore } from "./document-store.js";
 import { FactoryGitWorkspace } from "./git-workspace.js";
@@ -72,10 +73,7 @@ export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest 
     const model = record(value);
     const connection = record(model.connection);
     ensure(connection.server === undefined || connection.server === "lm-studio" || connection.server === "unsloth", "Invalid model server");
-    const endpoint = str(connection.endpoint, 2048);
-    const url = new URL(endpoint);
-    ensure(["http:", "https:"].includes(url.protocol) && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
-      !url.username && !url.password && !url.search && !url.hash && /\/v1\/?$/.test(url.pathname), "Expected explicit local OpenAI-compatible endpoint");
+    const endpoint = normalizeLocalOpenAIBaseUrl(str(connection.endpoint, 2048));
     const roles = list(model.roles, ROLES.length).map(role => {
       ensure(ROLES.includes(role as typeof ROLES[number]), "Invalid model role");
       return role as typeof ROLES[number];

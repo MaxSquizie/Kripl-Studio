@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseFactoryPlan, parseJudgeVerdict, roleInstruction, directorPrompt, FactoryAgentTurnExecutor } from "../dist/index.js";
+
+const definition = { id: "run", name: "Run", repositoryPath: "C:/project", baseRevision: "a".repeat(40), objective: "Implement feature", autonomy: "plan-first", documents: [] };
+const task = (id, dependencies = []) => ({ id, title: id, instruction: "Implement " + id, dependencies, allowedPaths: ["src/"], criteria: [{ id: "c", description: "Test", proof: { kind: "check", checkId: "test" } }], maxAttempts: 2 });
+const plan = tasks => JSON.stringify({ tasks });
+
+test("structured plan validates dependencies and approved checks", () => {
+  const tasks = [task("a"), task("b", ["a"])];
+  assert.deepEqual(parseFactoryPlan(plan(tasks), definition, ["test"]), tasks);
+  assert.throws(() => parseFactoryPlan(plan(tasks), definition, []), /Unknown approved/);
+  assert.throws(() => parseFactoryPlan(plan([task("a", ["b"]), task("b", ["a"])]), definition, ["test"]), /cycle/);
+  assert.throws(() => parseFactoryPlan(plan([task("a", ["x"])]), definition, ["test"]), /Unknown dependency/);
+});
+
+test("plan rejects unsafe scope and unrecognized fields", () => {
+  for (const path of ["../out", "/root", "src/.git/config", "C:/path", "src\\file", "src/NUL"]) {
+    assert.throws(() => parseFactoryPlan(plan([{ ...task("a"), allowedPaths: [path] }]), definition, ["test"]), /write scope/);
+  }
+  assert.throws(() => parseFactoryPlan(plan([{ ...task("a"), command: "something" }]), definition, ["test"]), /fields/);
+  assert.throws(() => parseFactoryPlan(plan([{ ...task("a"), maxAttempts: 50 }]), definition, ["test"]), /attempt count/);
+  assert.throws(() => parseFactoryPlan("Here is a plan: " + plan([task("a")]), definition, ["test"]));
+});
+
+test("judge verdict is bound to host identity and revision", () => {
+  const revision = "b".repeat(40);
+  assert.deepEqual(parseJudgeVerdict('{"verdict":"reject","findings":["Defect"]}', revision, "judge"), { revision, judgeId: "judge", verdict: "reject", findings: ["Defect"] });
+  assert.throws(() => parseJudgeVerdict('{"verdict":"accept","findings":["Defect"]}', revision, "judge"), /unresolved/);
+  assert.throws(() => parseJudgeVerdict('{"verdict":"hold","findings":[]}', revision, "judge"), /explain/);
+  assert.throws(() => parseJudgeVerdict('{"verdict":"accept","findings":[],"revision":"other"}', revision, "judge"), /fields/);
+  assert.match(roleInstruction("judge", "Check API behavior"), /Never modify files/);
+  assert.match(directorPrompt(definition, ["test"]), /Implement feature/);
+});
+
+function runtime(mode = "normal") {
+  let listener = () => {};
+  let sent = false;
+  let disposed = false;
+  const emit = event => listener(event);
+  return {
+    id: "mock",
+    async start() { emit({ type: "agent.status", status: "ready" }); },
+    async send() {
+      sent = true;
+      if (mode === "hang") return;
+      emit({ type: "agent.status", status: "running" });
+      if (mode === "interaction") {
+        emit({ type: "agent.interaction", request: { id: "i", kind: "confirm", title: "Permission" } });
+        return;
+      }
+      emit({ type: "agent.usage", totalTokens: 10 });
+      emit({ type: "agent.usage", ...(mode === "unknown" ? {} : { totalTokens: 5 }) });
+      emit({ type: "agent.status", status: "ready" });
+    },
+    async getSessionSnapshot() { return { sessionId: "s", messageCount: sent ? 2 : 0, messages: sent ? [{ role: "user", text: "prompt" }, { role: "assistant", text: "result" }] : [] }; },
+    async dispose() { disposed = true; if (mode === "dispose-fail") throw Error("not terminated"); },
+    subscribe(fn) { listener = fn; return () => { listener = () => {}; }; },
+    get disposed() { return disposed; }
+  };
+}
+const request = { agentId: "judge", role: "judge", model: { id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["judge"], capabilities: ["tools"] }, workspacePath: "C:/workspace", prompt: "review", timeoutMs: 1000 };
+
+test("turn waits for settled status and collects per-message usage", async () => {
+  const agent = runtime();
+  const runner = new FactoryAgentTurnExecutor({ async create(launch) {
+    assert.equal(launch.access, "read-only");
+    assert.match(launch.systemInstruction, /Never modify files/);
+    return agent;
+  } });
+  assert.deepEqual(await runner.run(request), { status: "completed", text: "result", totalTokens: 15, terminated: true });
+  assert.equal(agent.disposed, true);
+});
+
+test("unknown usage, permission requests, timeout and unconfirmed termination fail closed", async () => {
+  for (const mode of ["unknown", "interaction", "hang", "dispose-fail"]) {
+    const agent = runtime(mode);
+    const runner = new FactoryAgentTurnExecutor({ async create() { return agent; } });
+    const result = await runner.run({ ...request, timeoutMs: mode === "hang" ? 20 : 1000 });
+    assert.equal(result.totalTokens, null);
+    assert.equal(result.status, mode === "unknown" ? "completed" : mode === "interaction" ? "blocked" : "failed");
+    assert.equal(result.terminated, mode !== "dispose-fail");
+  }
+});

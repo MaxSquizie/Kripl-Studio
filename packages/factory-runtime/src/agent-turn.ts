@@ -1,0 +1,122 @@
+import type { AgentEvent, AgentRuntime, FactoryModelProfile, FactoryRole } from "@kripl/core";
+import { roleInstruction } from "./role-contracts.js";
+
+export interface FactoryTurnRequest {
+  agentId: string;
+  role: FactoryRole;
+  model: FactoryModelProfile;
+  workspacePath: string;
+  prompt: string;
+  additionalInstructions?: string;
+  timeoutMs: number;
+}
+
+export interface FactoryTurnResult {
+  status: "completed" | "blocked" | "failed";
+  text: string;
+  totalTokens: number | null;
+  terminated: boolean;
+  reason?: string;
+}
+
+export interface FactoryAgentLaunch {
+  agentId: string;
+  role: FactoryRole;
+  model: FactoryModelProfile;
+  systemInstruction: string;
+  access: "read-only" | "worker";
+}
+
+export interface FactoryAgentHost {
+  create(launch: FactoryAgentLaunch): Promise<AgentRuntime>;
+}
+
+const MAX_TEXT = 512 * 1024;
+
+export class FactoryAgentTurnExecutor {
+  constructor(private readonly host: FactoryAgentHost) {}
+
+  async run(request: FactoryTurnRequest): Promise<FactoryTurnResult> {
+    if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 30 * 60 * 1000) throw new Error("Invalid turn timeout");
+    const runtime = await this.host.create({
+      agentId: request.agentId, role: request.role, model: structuredClone(request.model),
+      systemInstruction: roleInstruction(request.role, request.additionalInstructions),
+      access: request.role === "worker" ? "worker" : "read-only"
+    });
+    let started = false;
+    let settled = false;
+    let tokens = 0;
+    let usageSeen = false;
+    let invalidUsage = false;
+    let finish!: (result: "completed" | "blocked" | "failed") => void;
+    let status: FactoryTurnResult["status"] = "failed";
+    let reason: string | undefined;
+    let terminated = false;
+    let text = "";
+    const completion = new Promise<"completed" | "blocked" | "failed">(resolve => { finish = resolve; });
+    const onEvent = (event: AgentEvent) => {
+      if (settled) return;
+      if (event.type === "agent.status") {
+        if (event.status === "running") started = true;
+        if (event.status === "ready" && started) finish("completed");
+        if (event.status === "error" || event.status === "stopped") {
+          reason = "Agent stopped before completion";
+          finish("failed");
+        }
+      } else if (event.type === "agent.interaction") {
+        reason = "Agent requires owner interaction";
+        finish("blocked");
+      } else if (event.type === "agent.usage") {
+        if (typeof event.totalTokens !== "number" || !Number.isSafeInteger(event.totalTokens) || event.totalTokens <= 0 ||
+            !Number.isSafeInteger(tokens + event.totalTokens)) invalidUsage = true;
+        else { usageSeen = true; tokens += event.totalTokens; }
+      }
+    };
+    const unsubscribe = runtime.subscribe(onEvent);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"failed">(resolve => {
+      timer = setTimeout(() => { reason = "Agent turn timed out"; resolve("failed"); }, request.timeoutMs);
+    });
+    const operation = async (): Promise<"completed" | "blocked" | "failed"> => {
+      await runtime.start({ workspacePath: request.workspacePath });
+      if (settled) return "failed";
+      const before = await runtime.getSessionSnapshot();
+      if (settled) return "failed";
+      if (before.messages.length !== 0) throw new Error("Factory requires a fresh agent session");
+      await runtime.send({ text: request.prompt });
+      if (settled) return "failed";
+      const result = await completion;
+      if (result !== "completed" || settled) return result;
+      const snapshot = await runtime.getSessionSnapshot();
+      if (settled) return "failed";
+      const last = snapshot.messages.at(-1);
+      if (!last || last.role !== "assistant" || last.isError || !last.text.trim() || last.text.length > MAX_TEXT) {
+        reason = "Missing or invalid final assistant response";
+        return "failed";
+      }
+      text = last.text;
+      return "completed";
+    };
+    try {
+      status = await Promise.race([operation(), timeout]);
+    } catch {
+      reason = "Agent runtime operation failed";
+      status = "failed";
+    } finally {
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribe();
+      try {
+        await runtime.dispose();
+        terminated = true;
+      } catch {
+        status = "failed";
+        reason = "Agent termination not confirmed";
+      }
+    }
+    return {
+      status, text, totalTokens: status === "completed" && usageSeen && !invalidUsage ? tokens : null, terminated,
+      ...(reason ? { reason } : {})
+    };
+  }
+}

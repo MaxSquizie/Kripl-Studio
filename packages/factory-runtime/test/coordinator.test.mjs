@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FactoryCoordinator, FactoryAgentTurnExecutor, FactorySqliteStore, FactoryGitWorkspace, FactoryGateRunner, FactoryModelPool } from "../dist/index.js";
+import { FactoryCoordinator, FactoryAgentTurnExecutor, FactorySqliteStore, FactoryGitWorkspace, FactoryGateRunner, FactoryModelPool, FactoryDocumentStore } from "../dist/index.js";
 
 const plan = { tasks: [
   { id: "a", title: "First", instruction: "Create first file", dependencies: [], allowedPaths: ["a.txt"], criteria: [{ id: "c", description: "File content", proof: { kind: "check", checkId: "a" } }], maxAttempts: 2 },
@@ -24,7 +24,15 @@ async function fixture(t, options = {}) {
   const workspace = await FactoryGitWorkspace.create(source, join(root, "store"), base);
   const store = new FactorySqliteStore(join(root, "factory.sqlite"));
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
-  const definition = { id: "run", name: "Run", repositoryPath: source, baseRevision: base, objective: "Create two files", autonomy: options.autonomy ?? "plan-first", documents: [] };
+  const documents = new FactoryDocumentStore(join(root, "docs"));
+  const docPath = join(root, "requirement.md");
+  let attached = [];
+  if (options.document) {
+    await writeFile(docPath, "Preserve the unique invariant ZETA-127.");
+    attached = [await documents.importText(docPath, "requirement")];
+    await writeFile(docPath, "Changed original");
+  }
+  const definition = { id: "run", name: "Run", repositoryPath: source, baseRevision: base, objective: "Create two files", autonomy: options.autonomy ?? "plan-first", documents: attached };
   store.create(definition, { totalTokens: options.totalTokens ?? 1000, perTaskTokens: 500 });
   const checks = ["a", "b"].map(id => ({
     id, executable: process.execPath, timeoutMs: 10000,
@@ -48,6 +56,7 @@ async function fixture(t, options = {}) {
       async start(options) { path = options.workspacePath; emit({ type: "agent.status", status: "ready" }); },
       async send(input) {
         message = input.text;
+        if (options.document) assert.ok(message.includes("Preserve the unique invariant ZETA-127.") && !message.includes("Changed original"));
         emit({ type: "agent.status", status: "running" });
         if (launch.role === "director") {
           directorCalls++;
@@ -73,7 +82,7 @@ async function fixture(t, options = {}) {
   }};
   const turns = new FactoryAgentTurnExecutor(host);
   const config = { reservationTokens: 50, timeoutMs: 10000 };
-  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, roles: { director: config, worker: config, judge: config } });
+  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
   return { store, workspace, coordinator, launches, git, base };
 }
 
@@ -135,4 +144,19 @@ test("strict plan bypasses autonomous decomposition", async t => {
   await f.coordinator.start(true);
   assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
   assert.ok(f.launches.every(launch => launch.role !== "director"));
+});
+
+test("immutable requirements reach Director, Worker and Judge", async t => {
+  const f = await fixture(t, { document: true });
+  assert.equal((await f.coordinator.proposePlan()).kind, "progress");
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+});
+
+test("missing document store blocks before any agent launch", async t => {
+  const f = await fixture(t, { document: true, noDocumentStore: true });
+  const result = await f.coordinator.proposePlan();
+  assert.equal(result.kind, "blocked");
+  assert.match(result.reason, /documents are not connected/);
+  assert.equal(f.launches.length, 0);
 });

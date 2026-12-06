@@ -31,7 +31,7 @@ export class FactoryDesktopService {
   private readonly issued = new Map<string, FactoryDocument>();
   private queue: Promise<void> = Promise.resolve();
 
-  private constructor(private readonly options: FactoryDesktopServiceOptions, store: FactorySqliteStore) {
+  private constructor(private readonly options: FactoryDesktopServiceOptions, private readonly store: FactorySqliteStore) {
     this.documents = new FactoryDocumentStore(join(options.storageRoot, "documents"));
     this.catalog = new FactoryRunCatalog(store, join(options.storageRoot, "workspaces"), this.documents);
   }
@@ -39,6 +39,10 @@ export class FactoryDesktopService {
   static async open(options: FactoryDesktopServiceOptions): Promise<FactoryDesktopService> {
     await mkdir(options.storageRoot, { recursive: true, mode: 0o700 });
     return new FactoryDesktopService(options, new FactorySqliteStore(join(options.storageRoot, "factory.sqlite")));
+  }
+
+  close(): void {
+    this.store.close();
   }
 
   list() {

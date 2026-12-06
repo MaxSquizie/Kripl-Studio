@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { FactoryEvent, FactoryGateEvidence, FactoryJudgeEvidence, FactoryModelLease, FactoryRole, FactoryStoredRun, FactoryTaskDefinition, FactoryTaskState, FactoryCoordinatorSettings } from "@kripl/core";
+import type { FactoryEvent, FactoryGateEvidence, FactoryJudgeEvidence, FactoryModelLease, FactoryRole, FactoryStoredRun, FactoryTaskDefinition, FactoryTaskState, FactoryCoordinatorSettings, FactoryDocumentText } from "@kripl/core";
 import type { FactoryAgentTurnExecutor, FactoryTurnResult } from "./agent-turn.js";
 import type { FactoryGateRunner } from "./gate-runner.js";
 import type { FactoryGitWorkspace } from "./git-workspace.js";
 import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
+import type { FactoryDocumentStore } from "./document-store.js";
 import { directorPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
 
 export type { FactoryRoleSettings, FactoryCoordinatorSettings } from "@kripl/core";
@@ -36,7 +37,8 @@ export class FactoryCoordinator {
     private readonly gate: FactoryGateRunner,
     private readonly models: FactoryModelPool,
     private readonly turns: FactoryAgentTurnExecutor,
-    settings: FactoryCoordinatorSettings
+    settings: FactoryCoordinatorSettings,
+    private readonly documents?: FactoryDocumentStore
   ) {
     ensure(Number.isSafeInteger(settings.maxPlanRepairs) && settings.maxPlanRepairs >= 0 && settings.maxPlanRepairs <= 3, "Invalid plan repair limit");
     ensure(new Set(settings.approvedCheckIds).size === settings.approvedCheckIds.length, "Duplicate approved check ID");
@@ -56,9 +58,10 @@ export class FactoryCoordinator {
         ensure(run.snapshot.phase === "draft" && run.snapshot.tasks.length === 0, "Factory already has a plan");
         ensure(run.snapshot.definition.autonomy !== "strict-plan", "Strict plan requires an owner-supplied plan");
         const revision = await this.assertHead();
+        const documentContext = await this.loadDocumentContext();
         let feedback: string | undefined;
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
-          const outcome = await this.inspectTurn("director", revision, directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, feedback));
+          const outcome = await this.inspectTurn("director", revision, directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, feedback, documentContext));
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];
           try {
@@ -144,6 +147,13 @@ export class FactoryCoordinator {
       }
       return this.result("blocked", "No dispatchable tasks; inspect held, failed or cancelled dependencies");
     }
+    let documentContext: FactoryDocumentText[];
+    try {
+      documentContext = await this.loadDocumentContext();
+    } catch (error) {
+      if (error instanceof Blocked) return this.result("blocked", error.message);
+      throw error;
+    }
     const lease = this.acquire("worker");
     if (!lease) return this.result("blocked", "No available worker model");
     const attempt: Attempt = { taskId: task.definition.id, attemptId: randomUUID() };
@@ -154,7 +164,7 @@ export class FactoryCoordinator {
       const worktree = await this.workspace.createAttempt(attempt.taskId, attempt.attemptId, task.definition.allowedPaths);
       leaseHandedOff = true;
       const worker = await this.turn("worker", workerId, worktree.path,
-        workerPrompt(run.snapshot.definition, task.definition, worktree.baseRevision, task.retryFeedback), attempt, lease, task.definition.allowedPaths);
+        workerPrompt(run.snapshot.definition, task.definition, worktree.baseRevision, task.retryFeedback, documentContext), attempt, lease, task.definition.allowedPaths);
       this.requireCompleted(worker);
       const candidate = await this.workspace.seal(worktree.id);
       this.append({ type: "task.submitted", ...attempt, revision: candidate.revision });
@@ -198,9 +208,20 @@ export class FactoryCoordinator {
     }
   }
 
+  private async loadDocumentContext(): Promise<FactoryDocumentText[]> {
+    const documents = this.state().snapshot.definition.documents;
+    if (documents.length === 0) return [];
+    if (!this.documents) throw new Blocked("Factory documents are not connected to the agent host");
+    try {
+      return await this.documents.context(documents);
+    } catch {
+      throw new Blocked("Factory documents are missing, invalid or exceed the context limit");
+    }
+  }
+
   private async review(task: FactoryTaskDefinition, evidence: FactoryGateEvidence, paths: string[], attempt: Attempt): Promise<FactoryJudgeEvidence> {
     const judgeId = "judge-" + randomUUID();
-    const outcome = await this.inspectTurn("judge", evidence.revision, judgePrompt(this.state().snapshot.definition, task, evidence, paths), attempt, judgeId);
+    const outcome = await this.inspectTurn("judge", evidence.revision, judgePrompt(this.state().snapshot.definition, task, evidence, paths, await this.loadDocumentContext()), attempt, judgeId);
     this.requireCompleted(outcome);
     try {
       return parseJudgeVerdict(outcome.result.text, evidence.revision, judgeId);

@@ -1,5 +1,5 @@
 import type { NetworkMode, ToolBridgeConnection } from "@kripl/core";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -15,6 +15,16 @@ export interface PiRpcStartOptions {
   sessionDir?: string;
   networkMode?: NetworkMode;
   toolBridge?: ToolBridgeConnection;
+}
+
+export class UnconfirmedTerminationError extends Error {
+  readonly pid: number | undefined;
+
+  constructor(message: string, pid?: number) {
+    super(message);
+    this.name = "UnconfirmedTerminationError";
+    this.pid = pid;
+  }
 }
 
 const rpcEntryPath = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"));
@@ -51,10 +61,15 @@ const CLOUD_MODEL_PROVIDER_ENV_KEYS = [
   "QWEN_TOKEN_PLAN_API_KEY",
   "QWEN_TOKEN_PLAN_CN_API_KEY",
   "XIAOMI_API_KEY",
+  "XIAOMI_TOKEN_PLAN_API_KEY",
   "XIAOMI_TOKEN_PLAN_CN_API_KEY",
-  "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
   "XIAOMI_TOKEN_PLAN_SGP_API_KEY"
 ] as const;
+
+const IS_WINDOWS = process.platform === "win32";
+const GRACEFUL_EXIT_TIMEOUT_MS = 3_000;
+const FORCED_EXIT_TIMEOUT_MS = 5_000;
+const TREE_QUERY_TIMEOUT_MS = 5_000;
 
 export function createPiEnvironment(options: PiRpcStartOptions): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = { ...process.env };
@@ -94,6 +109,7 @@ export function createPiEnvironment(options: PiRpcStartOptions): NodeJS.ProcessE
 
 export class PiRpcProcess {
   private child: ChildProcessWithoutNullStreams | undefined;
+  private childPid: number | undefined;
   private stdoutBuffer = "";
   private stderrBuffer = "";
   private readonly pending = new Map<string, PendingRequest>();
@@ -101,6 +117,10 @@ export class PiRpcProcess {
 
   get running(): boolean {
     return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+  }
+
+  get pid(): number | undefined {
+    return this.childPid;
   }
 
   start(cwd: string, options: PiRpcStartOptions): void {
@@ -114,8 +134,11 @@ export class PiRpcProcess {
     this.child = spawn(process.execPath, [rpcEntryPath], {
       cwd,
       env: createPiEnvironment(options),
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: !IS_WINDOWS,
+      windowsHide: true
     });
+    this.childPid = this.child.pid;
 
     this.child.stdout.setEncoding("utf8");
     this.child.stderr.setEncoding("utf8");
@@ -173,29 +196,123 @@ export class PiRpcProcess {
   }
 
   async dispose(): Promise<void> {
+    await this.terminate();
+  }
+
+  async terminate(): Promise<void> {
     const child = this.child;
+    const pid = this.childPid;
     this.child = undefined;
+    this.childPid = undefined;
 
     for (const [id, request] of this.pending) {
       this.pending.delete(id);
-      request.reject(new Error("Pi RPC process was disposed."));
+      request.reject(new Error("Pi RPC process was terminated."));
     }
 
-    if (!child || child.exitCode !== null || child.killed) return;
+    if (!child) return;
+    if (child.exitCode !== null || child.signalCode !== null) return;
 
-    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-    child.kill("SIGTERM");
+    if (pid === undefined) {
+      throw new UnconfirmedTerminationError(
+        "Pi RPC process pid is unavailable; termination cannot be confirmed."
+      );
+    }
 
-    const force = setTimeout(() => {
-      if (child.exitCode === null) child.kill("SIGKILL");
-    }, 3_000);
-    force.unref();
+    const exited = this.observeExit(child);
+
+    this.requestGracefulStop(pid);
+    const graceful = await this.awaitExit(exited, GRACEFUL_EXIT_TIMEOUT_MS);
+
+    if (graceful === "done") return;
+
+    await this.forceTerminateTree(child, pid);
+    const forced = await this.awaitExit(exited, FORCED_EXIT_TIMEOUT_MS);
+
+    if (forced === "timeout") {
+      throw new UnconfirmedTerminationError(
+        `Pi RPC process (pid=${pid}) did not terminate; the process tree may still be running.`,
+        pid
+      );
+    }
+  }
+
+  private observeExit(child: ChildProcessWithoutNullStreams): Promise<void> {
+    return new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      child.once("exit", () => resolve());
+    });
+  }
+
+  private awaitExit(exited: Promise<void>, timeoutMs: number): Promise<"done" | "timeout"> {
+    return new Promise<"done" | "timeout">((resolve) => {
+      const timer = setTimeout(() => resolve("timeout"), timeoutMs);
+      timer.unref();
+      exited.then(
+        () => {
+          clearTimeout(timer);
+          resolve("done");
+        },
+        () => {
+          clearTimeout(timer);
+          resolve("timeout");
+        }
+      );
+    });
+  }
+
+  private requestGracefulStop(pid: number): void {
+    if (IS_WINDOWS) {
+      void this.runTaskKill(pid, false).catch(() => undefined);
+      return;
+    }
 
     try {
-      await exited;
-    } finally {
-      clearTimeout(force);
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      return;
     }
+  }
+
+  private async forceTerminateTree(child: ChildProcessWithoutNullStreams, pid: number): Promise<void> {
+    if (IS_WINDOWS) {
+      try {
+        await this.runTaskKill(pid, true);
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          return;
+        }
+      }
+      return;
+    }
+
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        return;
+      }
+    }
+  }
+
+  private runTaskKill(pid: number, force: boolean): Promise<void> {
+    const args = ["/pid", String(pid), "/t"];
+    if (force) args.push("/f");
+
+    return new Promise<void>((resolve, reject) => {
+      execFile("taskkill", args, { timeout: TREE_QUERY_TIMEOUT_MS, windowsHide: true }, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
   }
 
   private handleStdout(chunk: string): void {

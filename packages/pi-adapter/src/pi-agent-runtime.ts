@@ -227,11 +227,16 @@ export class PiAgentRuntime implements AgentRuntime {
     return () => this.listeners.delete(listener);
   }
 
-  async dispose(): Promise<void> {
+  async terminate(): Promise<void> {
+    this.emit({ type: "agent.status", status: "stopping" });
     this.unsubscribeRpc?.();
     this.unsubscribeRpc = undefined;
-    await this.rpc.dispose();
+    await this.rpc.terminate();
     this.emit({ type: "agent.status", status: "stopped" });
+  }
+
+  async dispose(): Promise<void> {
+    await this.terminate();
   }
 
   private emit(event: AgentEvent): void {

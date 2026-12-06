@@ -26,6 +26,7 @@ export interface AgentRuntime {
   getSessionSnapshot(): Promise<AgentSessionSnapshot>;
   /** Optional: rename the live session (e.g. Pi's set_session_name). */
   setSessionName?(name: string): Promise<void>;
+  terminate?(): Promise<void>;
   dispose(): Promise<void>;
   subscribe(listener: AgentEventListener): Unsubscribe;
 }

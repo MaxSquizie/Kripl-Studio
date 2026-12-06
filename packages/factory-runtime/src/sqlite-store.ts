@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent, FactoryRunConfiguration, FactoryCandidateRecord } from "@kripl/core";
 import { FactoryTaskJournal, assertIntegrationEvidence } from "./task-journal.js";
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const CACHE_LIMIT = 16;
 const MAX_TOKENS = 1_000_000_000_000;
 
@@ -88,6 +88,10 @@ export class FactorySqliteStore {
             PRAGMA user_version = 3;
           `);
         }
+        if (version < 4) {
+          if (!this.db.prepare("PRAGMA table_info(token_reservations)").all().some(row => row.name === "estimated")) this.db.exec("ALTER TABLE token_reservations ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0 CHECK(estimated IN (0, 1))");
+          this.db.exec("PRAGMA user_version = 4");
+        }
       });
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
@@ -152,7 +156,7 @@ export class FactorySqliteStore {
   listReservations(runId: string): FactoryReservationRecord[] {
     return this.transaction(() => {
       this.runRow(runId);
-      return this.db.prepare("SELECT id, task_id, attempt_id, reserved, actual, state FROM token_reservations WHERE run_id = ? ORDER BY rowid")
+      return this.db.prepare("SELECT id, task_id, attempt_id, reserved, actual, state, estimated FROM token_reservations WHERE run_id = ? ORDER BY rowid")
         .all(runId).map(row => {
           const { id, task_id, attempt_id, state } = row;
           ensure(typeof id === "string", "Invalid reservation identity");
@@ -164,7 +168,10 @@ export class FactorySqliteStore {
           if (typeof task_id === "string" && typeof attempt_id === "string") {
             record.attempt = { taskId: task_id, attemptId: attempt_id };
           }
-          if (row.actual !== null) record.actualTokens = integer(row.actual);
+          if (row.actual !== null) {
+            if (row.estimated === 1) record.estimatedTokens = integer(row.actual);
+            else record.actualTokens = integer(row.actual);
+          }
           return record;
         });
     }, false);
@@ -236,14 +243,40 @@ export class FactorySqliteStore {
   settle(runId: string, reservationId: string, actualTokens: number): FactoryBudgetSnapshot {
     ensure(tokens(actualTokens, true), "Invalid actual token usage");
     return this.transaction(() => {
-      const row = this.db.prepare("SELECT state, actual FROM token_reservations WHERE run_id = ? AND id = ?").get(runId, reservationId);
+      const row = this.db.prepare("SELECT state, actual, estimated FROM token_reservations WHERE run_id = ? AND id = ?").get(runId, reservationId);
       ensure(row, "Unknown reservation");
-      if (row.state === "settled") {
+      if (row.state === "settled" && row.estimated !== 1) {
         ensure(row.actual === actualTokens, "Conflicting settlement");
       } else {
-        this.db.prepare("UPDATE token_reservations SET state = 'settled', actual = ? WHERE run_id = ? AND id = ?")
+        this.db.prepare("UPDATE token_reservations SET state = 'settled', actual = ?, estimated = 0 WHERE run_id = ? AND id = ?")
           .run(actualTokens, runId, reservationId);
       }
+      return this.readBudget(runId);
+    });
+  }
+
+  settleEstimated(runId: string, reservationId: string, charge: number): FactoryBudgetSnapshot {
+    ensure(tokens(charge), "Invalid estimated usage");
+    return this.transaction(() => {
+      const row = this.db.prepare("SELECT state, actual, reserved, estimated FROM token_reservations WHERE run_id = ? AND id = ?").get(runId, reservationId);
+      ensure(row && charge >= integer(row.reserved), "Estimated charge is below the reservation");
+      if (row.state === "settled") {
+        ensure(row.estimated === 1 && row.actual === charge, "Conflicting estimated settlement");
+      } else {
+        this.db.prepare("UPDATE token_reservations SET state = 'settled', actual = ?, estimated = 1 WHERE run_id = ? AND id = ?").run(charge, runId, reservationId);
+      }
+      return this.readBudget(runId);
+    });
+  }
+
+  settleIdleUncertainEstimates(runId: string): FactoryBudgetSnapshot {
+    return this.transaction(() => {
+      const run = this.readRun(runId);
+      this.ensureNoIntegration(runId);
+      ensure(run.snapshot.autoConfirmRequests === true && run.snapshot.autonomousAcceptance === true, "Automatic accounting is not authorized");
+      ensure(!run.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Active attempt requires reconciliation");
+      ensure(!this.db.prepare("SELECT 1 FROM token_reservations WHERE run_id = ? AND state = 'open'").get(runId), "Open reservations require host reconciliation");
+      this.db.prepare("UPDATE token_reservations SET state = 'settled', actual = reserved, estimated = 1 WHERE run_id = ? AND state = 'uncertain'").run(runId);
       return this.readBudget(runId);
     });
   }
@@ -363,6 +396,7 @@ export class FactorySqliteStore {
     const limit = taskId === undefined ? limits.totalTokens : limits.perTaskTokens ?? limits.totalTokens;
     const sql = `SELECT
       COALESCE(SUM(CASE WHEN state = 'settled' THEN actual ELSE 0 END), 0) AS spent,
+      COALESCE(SUM(CASE WHEN state = 'settled' AND estimated = 1 THEN actual ELSE 0 END), 0) AS estimated,
       COALESCE(SUM(CASE WHEN state <> 'settled' THEN reserved ELSE 0 END), 0) AS reserved,
       COUNT(CASE WHEN state = 'uncertain' THEN 1 END) AS uncertain
       FROM token_reservations WHERE run_id = ?`;
@@ -373,7 +407,8 @@ export class FactorySqliteStore {
     const spent = integer(row.spent);
     const reserved = integer(row.reserved);
     ensure(Number.isSafeInteger(spent + reserved), "Token accounting overflow");
-    return { limit, spent, reserved, uncertain: integer(row.uncertain), remaining: Math.max(0, limit - spent - reserved) };
+    const estimated = integer(row.estimated);
+    return { limit, spent, ...(estimated ? { estimated } : {}), reserved, uncertain: integer(row.uncertain), remaining: Math.max(0, limit - spent - reserved) };
   }
 
   private checkedJournal(runId: string, expectedSequence: number): FactoryTaskJournal {

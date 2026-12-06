@@ -254,7 +254,7 @@ export class FactoryCoordinator {
     const reservedByTask = new Map<string, number>();
     if (run.limits.perTaskTokens !== undefined) {
       for (const reservation of this.store.listReservations(this.runId)) {
-        if (reservation.attempt) reservedByTask.set(reservation.attempt.taskId, (reservedByTask.get(reservation.attempt.taskId) ?? 0) + (reservation.actualTokens ?? reservation.tokens));
+        if (reservation.attempt) reservedByTask.set(reservation.attempt.taskId, (reservedByTask.get(reservation.attempt.taskId) ?? 0) + (reservation.actualTokens ?? reservation.estimatedTokens ?? reservation.tokens));
       }
     }
     for (const task of ready) {
@@ -485,9 +485,12 @@ export class FactoryCoordinator {
       result = { status: "failed", text: "", totalTokens: null, terminated: false, reason: "Agent host failed" };
     }
     if (result.terminated) this.models.release(lease.id);
-    const accounted = result.terminated && result.totalTokens !== null;
+    let accounted = result.terminated && result.totalTokens !== null;
     if (accounted) this.store.settle(this.runId, reservationId, result.totalTokens!);
-    else this.store.markUncertain(this.runId, reservationId);
+    else if (result.terminated && this.state().snapshot.autoConfirmRequests === true && this.state().snapshot.autonomousAcceptance === true) {
+      this.store.settleEstimated(this.runId, reservationId, Math.max(config.reservationTokens, result.observedTokens ?? 0));
+      accounted = true;
+    } else this.store.markUncertain(this.runId, reservationId);
     return { result, accounted };
   }
 

@@ -138,3 +138,28 @@ test("unknown schema and corrupt journal fail closed", t => {
   future.close();
   assert.throws(() => f.open(), /Unsupported factory database schema/);
 });
+
+
+test("idle uncertain reservations are estimated only in opt-in unattended mode and corrected by authoritative usage", t => {
+  const f = fixture(t);
+  const store = f.open();
+  start(store);
+  store.reserve("run", { id: "unknown", tokens: 20, attempt: { taskId: "a", attemptId: "attempt-a" } });
+  store.markUncertain("run", "unknown");
+  store.append("run", 3, { type: "task.held", taskId: "a", attemptId: "attempt-a", reason: "Unknown usage" });
+  assert.throws(() => store.settleIdleUncertainEstimates("run"), /not authorized/);
+  store.append("run", 4, { type: "run.auto-confirm", enabled: true });
+  store.append("run", 5, { type: "run.autonomous-acceptance", enabled: true });
+  const budget = store.settleIdleUncertainEstimates("run");
+  assert.equal(budget.estimated, 20);
+  assert.equal(budget.uncertain, 0);
+  assert.equal(store.listReservations("run")[0].actualTokens, undefined);
+  assert.equal(store.listReservations("run")[0].estimatedTokens, 20);
+  f.close(store);
+  const reopened = f.open();
+  assert.equal(reopened.get("run").budget.estimated, 20);
+  const corrected = reopened.settle("run", "unknown", 35);
+  assert.equal(corrected.spent, 35);
+  assert.equal(corrected.estimated, undefined);
+  assert.equal(reopened.listReservations("run")[0].actualTokens, 35);
+});

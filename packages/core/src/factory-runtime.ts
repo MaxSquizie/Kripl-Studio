@@ -215,6 +215,7 @@ export interface FactoryTokenReservation {
 export interface FactoryBudgetSnapshot {
   limit: number;
   spent: number;
+  estimated?: number;
   reserved: number;
   uncertain: number;
   remaining: number;
@@ -229,6 +230,7 @@ export interface FactoryStoredRun {
 export interface FactoryReservationRecord extends FactoryTokenReservation {
   state: "open" | "uncertain" | "settled";
   actualTokens?: number;
+  estimatedTokens?: number;
 }
 
 export interface FactoryIntegrationIntent {

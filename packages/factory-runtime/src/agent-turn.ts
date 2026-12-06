@@ -17,6 +17,7 @@ export interface FactoryTurnResult {
   status: "completed" | "blocked" | "failed";
   text: string;
   totalTokens: number | null;
+  observedTokens?: number;
   terminated: boolean;
   reason?: string;
 }
@@ -28,7 +29,7 @@ const MAX_TEXT = 512 * 1024;
 export class FactoryAgentTurnExecutor {
   private terminationUnconfirmed = false;
 
-  constructor(private readonly host: FactoryAgentHost, private readonly observe?: (activity: FactoryAgentActivity | null, agentId: string) => void, private readonly confirm?: (request: AgentInteractionRequest, signal: AbortSignal) => Promise<boolean | null>) {}
+  constructor(private readonly host: FactoryAgentHost, private readonly observe?: (activity: FactoryAgentActivity | null, agentId: string) => void, private readonly confirm?: (request: AgentInteractionRequest, signal: AbortSignal) => Promise<boolean | null>, private readonly unattended = false) {}
 
   get hasUnconfirmedTermination(): boolean {
     return this.terminationUnconfirmed;
@@ -102,6 +103,17 @@ export class FactoryAgentTurnExecutor {
         }
       } else if (event.type === "agent.interaction") {
         progress("confirmation", true);
+        if (this.unattended) {
+          const request = event.request;
+          void Promise.resolve().then(async () => {
+            if (settled || interactions.signal.aborted) return;
+            await runtime.respondToInteraction({ id: request.id, ...(request.kind === "confirm" ? { confirmed: false } : { cancelled: true }) });
+            progress("waiting", true);
+          }).catch(() => {
+            if (!settled) { reason = "Automatic interaction resolution failed"; finish("blocked"); }
+          });
+          return;
+        }
         if (!this.confirm || event.request.kind !== "confirm" || pendingInteraction) {
           reason = "Agent requires owner interaction";
           finish("blocked");
@@ -178,7 +190,7 @@ export class FactoryAgentTurnExecutor {
       }
     }
     return {
-      status, text, totalTokens: status === "completed" && usageSeen && !invalidUsage ? tokens : null, terminated,
+      status, text, totalTokens: status === "completed" && usageSeen && !invalidUsage ? tokens : null, ...(usageSeen ? { observedTokens: tokens } : {}), terminated,
       ...(reason ? { reason } : {})
     };
   }

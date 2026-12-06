@@ -184,3 +184,93 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   await assert.rejects(readFile(join(source, "result.txt")), /ENOENT/);
   assert.equal((await command("stop")).view.run.snapshot.phase, "stopped");
 });
+
+test("owner-approved check enables autonomous integration without auto-accepting missing proof", async t => {
+  const root = await mkdtemp(join(tmpdir(), "kripl-unattended-"));
+  const source = join(root, "source");
+  await mkdir(source);
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgSign=false", ...args], { cwd: source, encoding: "utf8", windowsHide: true }).trim();
+  git("init", "-b", "main");
+  await writeFile(join(source, "base.txt"), "base");
+  git("add", ".");
+  git("commit", "-m", "base");
+  const calls = [];
+  let approved = false;
+  let policyAllowed = true;
+  let checkId;
+  let service;
+  const check = { description: "Verify result content", executable: process.execPath, args: ["-e", "if(require('node:fs').readFileSync('result.txt','utf8')!=='ok')process.exit(2)"], timeoutMs: 10000 };
+  service = await FactoryDesktopService.open({
+    storageRoot: join(root, "factory"),
+    isKnownProject: path => path === source,
+    pickDocuments: async () => [],
+    pickCheckExecutable: async () => process.execPath,
+    approveCheck: async (value, path) => { assert.deepEqual(value, check); assert.equal(path, source); return approved; },
+    execution: {
+      checkExecutionAllowed: () => policyAllowed,
+      probeModel: async () => true,
+      async withInference(operation, keepAwake) { assert.equal(keepAwake, true); return operation(); },
+      onUnconfirmedTermination() { assert.fail("Unexpected unconfirmed termination"); },
+      createHost(_id, autoConfirm) {
+        return { async create(launch) {
+          assert.equal(autoConfirm, true);
+          calls.push(launch.role);
+          let listener = () => {};
+          let workspace;
+          let prompt;
+          let answer;
+          return {
+            id: launch.agentId,
+            async start(options) { workspace = options.workspacePath; listener({ type: "agent.status", status: "ready" }); },
+            async send(input) {
+              prompt = input.text;
+              listener({ type: "agent.status", status: "running" });
+              if (launch.role === "director") {
+                assert.match(prompt, /Verify result content/);
+                answer = JSON.stringify({ tasks: [{ id: "task", title: "Implement", instruction: "Create result.txt", dependencies: [], allowedPaths: ["result.txt"], criteria: [{ id: "proof", description: "Result is ok", proof: { kind: "check", checkId } }], maxAttempts: 1 }] });
+              } else if (launch.role === "worker") {
+                await writeFile(join(workspace, "result.txt"), "ok");
+                answer = "Done";
+              } else answer = '{"verdict":"accept","findings":[]}';
+              listener({ type: "agent.usage", totalTokens: 10 });
+              listener({ type: "agent.status", status: "ready" });
+            },
+            async getSessionSnapshot() { return { sessionId: launch.agentId, messageCount: prompt ? 2 : 0, messages: prompt ? [{ role: "user", text: prompt }, { role: "assistant", text: answer }] : [] }; },
+            async dispose() {},
+            subscribe(fn) { listener = fn; return () => { listener = () => {}; }; }
+          };
+        } };
+      }
+    }
+  });
+  t.after(async () => { service.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  const role = { reservationTokens: 100, timeoutMs: 10000 };
+  const created = await service.create({
+    name: "Night", repositoryPath: source, baseRevision: git("rev-parse", "HEAD"), objective: "Implement", autonomy: "autonomous", documents: [],
+    limits: { totalTokens: 1000 },
+    models: [{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
+    resourceGroups: [{ id: "gpu", maxConcurrent: 1 }],
+    coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, roles: { director: role, worker: role, judge: role } }
+  });
+  const id = created.run.snapshot.definition.id;
+  const command = (kind, extra = {}) => service.command(id, { kind, expectedSequence: service.get(id).run.snapshot.sequence, ...extra });
+  await assert.rejects(command("approve-check", { check }), /native picker/);
+  assert.equal(await service.pickCheckExecutable(), process.execPath);
+  assert.equal((await command("approve-check", { check })).reason, "Check approval cancelled");
+  assert.equal(service.get(id).run.snapshot.checks, undefined);
+  approved = true;
+  const result = await command("approve-check", { check });
+  checkId = result.view.run.snapshot.checks[0].id;
+  await command("auto-confirm", { enabled: true });
+  policyAllowed = false;
+  assert.match((await command("run")).reason, /disabled by owner policy/);
+  assert.deepEqual(calls, []);
+  policyAllowed = true;
+  const completed = await command("run");
+  assert.equal(completed.view.run.snapshot.phase, "completed");
+  assert.equal(completed.view.run.snapshot.tasks[0].status, "integrated");
+  assert.deepEqual(calls, ["director", "worker", "judge", "judge"]);
+  await assert.rejects(command("remove-check", { checkId }), /terminal/);
+  assert.equal(git("status", "--porcelain"), "");
+  await assert.rejects(readFile(join(source, "result.txt")), /ENOENT/);
+});

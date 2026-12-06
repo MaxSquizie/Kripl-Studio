@@ -281,7 +281,7 @@ export class FactoryDesktopService {
         const checks = snapshot.checks ?? [];
         const allowed = execution.checkExecutionAllowed?.() === true;
         const coordinatorSettings = { ...configuration.coordinator, approvedCheckIds: checks.map(check => check.id) };
-        const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner(allowed ? checks : []), models, turns, coordinatorSettings, this.documents);
+        const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner(allowed ? checks : [], () => execution.checkExecutionAllowed?.() === true), models, turns, coordinatorSettings, this.documents);
         if (command.kind === "owner-plan") {
           await coordinator.submitOwnerPlan(command.text);
         } else if (command.kind === "approve") {

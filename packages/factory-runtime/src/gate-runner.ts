@@ -16,7 +16,7 @@ export interface FactoryCheckResult {
   status: "passed" | "failed" | "unavailable";
   durationMs: number;
   exitCode?: number;
-  reason?: "not-approved" | "inspection-unavailable" | "process-error" | "inspection-changed" | "cleanup-failed";
+  reason?: "not-approved" | "policy-denied" | "inspection-unavailable" | "process-error" | "inspection-changed" | "cleanup-failed";
   inspectionId?: string;
 }
 
@@ -40,7 +40,7 @@ function checkEnvironment(): NodeJS.ProcessEnv {
 export class FactoryGateRunner {
   private readonly approved = new Map<string, FactoryApprovedCheck>();
 
-  constructor(checks: readonly FactoryApprovedCheck[]) {
+  constructor(checks: readonly FactoryApprovedCheck[], private readonly canExecute: () => boolean = () => true) {
     for (const check of checks) {
       validate(check);
       if (this.approved.has(check.id)) throw new Error("Duplicate approved check ID");
@@ -65,7 +65,7 @@ export class FactoryGateRunner {
       let result = results.get(checkId);
       if (!result) {
         const check = this.approved.get(checkId);
-        result = check ? await this.execute(workspace, revision, check)
+        result = check ? (this.canExecute() ? await this.execute(workspace, revision, check) : { checkId, status: "unavailable", durationMs: 0, reason: "policy-denied" })
           : { checkId, status: "unavailable", durationMs: 0, reason: "not-approved" };
         results.set(checkId, result);
       }
@@ -86,6 +86,7 @@ export class FactoryGateRunner {
         result.reason = "inspection-unavailable";
         return result;
       }
+      if (!this.canExecute()) { result.reason = "policy-denied"; return result; }
       try {
         await exec(check.executable, check.args, {
           cwd: inspection.path,

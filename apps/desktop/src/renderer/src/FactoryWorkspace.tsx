@@ -1,4 +1,4 @@
-import type { FactoryAutonomy, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
+import type { FactoryAutonomy, FactoryCheckInput, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExplorerHeader } from "./ExplorerHeader";
 import { DiffContent } from "./WorkspaceContent";
@@ -14,6 +14,7 @@ interface FactoryWorkspaceProps {
 }
 
 type Detail = { title: string; kind: "diff" | "text"; text: string; taskId?: string };
+type CheckEditor = { description: string; executable: string; args: string; timeout: string };
 type WorkerEditor = { id?: string; name: string; assignment: FactoryWorkerInput["assignment"]; modelId: string; instructions: string };
 type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; reservation: string; documents: FactoryDocument[] };
 const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", reservation: "8000", documents: [] });
@@ -38,6 +39,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [ownerPlan, setOwnerPlan] = useState("");
   const [workerEditor, setWorkerEditor] = useState<WorkerEditor | null>(null);
+  const [checkEditor, setCheckEditor] = useState<CheckEditor | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [reason, setReason] = useState("");
@@ -71,6 +73,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     setChanges([]);
     setWorkerFilter("");
     setWorkerEditor(null);
+    setCheckEditor(null);
     setDetail(null);
     setCreating(false);
     setReason("");
@@ -138,7 +141,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     });
   }
 
-  function command(kind: FactoryDesktopCommand["kind"], extra?: { enabled: boolean } | { taskId: string; workerId?: string | null } | { text: string } | { workerId?: string; worker: FactoryWorkerInput }) {
+  function command(kind: FactoryDesktopCommand["kind"], extra?: { check: FactoryCheckInput } | { checkId: string } | { enabled: boolean } | { taskId: string; workerId?: string | null } | { text: string } | { workerId?: string; worker: FactoryWorkerInput }) {
     if (!view) return;
     const id = view.run.snapshot.definition.id;
     const expectedSequence = view.run.snapshot.sequence;
@@ -150,10 +153,22 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         setReason(result.reason ?? "");
         if (kind === "owner-plan") setOwnerPlan("");
         if (kind === "save-worker") setWorkerEditor(null);
+        if (kind === "approve-check" && !result.reason) setCheckEditor(null);
       }
       await refreshList();
       if (selectedRef.current === id) await loadRun(id);
     });
+  }
+
+  function saveCheck() {
+    if (!checkEditor) return;
+    const timeoutMs = Number(checkEditor.timeout) * 1000;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 1800000 || !checkEditor.description.trim() || !checkEditor.executable) {
+      setError("Enter a description, executable and valid timeout.");
+      return;
+    }
+    const args = checkEditor.args.length ? checkEditor.args.split(/\r?\n/).filter(line => line.length > 0) : [];
+    command("approve-check", { check: { description: checkEditor.description.trim(), executable: checkEditor.executable, args, timeoutMs } });
   }
 
   function respondConfirmation(confirmed: boolean) {
@@ -213,6 +228,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const phase = snapshot?.phase;
   const execution = view?.execution;
   const activity = execution?.activity;
+  const editableChecks = Boolean(snapshot && phase === "draft" && !snapshot.tasks.length && !disabled);
   const disabled = Boolean(busy || execution || view?.recoveryRequired);
   const workers = [...new Set(changes.map(change => change.workerId))];
   const roster = view?.workers ?? [];
@@ -292,6 +308,18 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             <section className="factory-objective"><p>{snapshot.definition.objective}</p>
               <div className="factory-documents">{snapshot.definition.documents.map(doc => <button key={doc.id} title={doc.purpose + " · " + doc.digest} onClick={() => openDocument(doc)}>{doc.name}</button>)}</div>
             </section>
+            <section className="factory-checks">
+              <div className="factory-heading"><span>Checks</span>{phase === "draft" && snapshot.tasks.length === 0 && <button className="icon-button" disabled={!editableChecks} title="Approve a verification command" onClick={() => setCheckEditor(current => current ? null : { description: "", executable: "", args: "", timeout: "120" })}>+</button>}</div>
+              {!(snapshot.checks ?? []).length && <p className="sidebar-note">No approved checks. Manual acceptance will require attention.</p>}
+              {(snapshot.checks ?? []).map(check => <div className="factory-row factory-check-row" key={check.id} title={check.executable + "\n" + JSON.stringify(check.args) + "\n" + check.timeoutMs / 1000 + " s"}><span>{check.description}</span>{phase === "draft" && snapshot.tasks.length === 0 && <button className="icon-button" title="Remove approved check" disabled={!editableChecks} onClick={() => command("remove-check", { checkId: check.id })}>×</button>}</div>)}
+              {checkEditor && editableChecks && <form className="factory-check-editor" onSubmit={event => { event.preventDefault(); saveCheck(); }}>
+                <label>Description<input required maxLength={512} value={checkEditor.description} onChange={event => setCheckEditor(current => current && ({ ...current, description: event.target.value }))}/></label>
+                <label>Executable<div className="factory-check-path"><span title={checkEditor.executable}>{checkEditor.executable || "Not selected"}</span><button type="button" className="factory-text-action" onClick={() => void execute("Selecting executable", async () => { const executable = await window.kripl.pickFactoryCheckExecutable(); if (executable) setCheckEditor(current => current && ({ ...current, executable })); })}>Browse…</button></div></label>
+                <label>Arguments (one per line)<textarea rows={3} value={checkEditor.args} onChange={event => setCheckEditor(current => current && ({ ...current, args: event.target.value }))}/></label>
+                <label>Timeout (seconds)<input type="number" min="1" max="1800" value={checkEditor.timeout} onChange={event => setCheckEditor(current => current && ({ ...current, timeout: event.target.value }))}/></label>
+                <div className="factory-actions factory-form-actions"><button type="button" onClick={() => setCheckEditor(null)}>Cancel</button><button type="submit" className="factory-accent" disabled={!checkEditor.description.trim() || !checkEditor.executable}>Approve</button></div>
+              </form>}
+            </section>
             {view.recoveryRequired && <p className="factory-warning">Interrupted fabric. Recovery required before execution.</p>}
             {reason && <p className="factory-warning" role="status">{reason}</p>}
             <section>
@@ -310,7 +338,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
 
       <aside className="session-rail factory-right">
         <section className="factory-fabrics">
-          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || execution || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setWorkerEditor(null); setCreating(true); setError(""); }}>+</button></div>
+          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || execution || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setWorkerEditor(null); setCheckEditor(null); setCreating(true); setError(""); }}>+</button></div>
           {runs.length === 0 && <p className="sidebar-note">No fabrics for this project.</p>}
           <div className="factory-scroll">{runs.map(run => <button key={run.id} className={"factory-row factory-run-row" + (selectedId === run.id && !creating ? " selected" : "")} disabled={Boolean(busy || execution)} onClick={() => selectRun(run.id)} title={run.name + " · " + run.phase + (run.recoveryRequired ? " · Recovery required" : "")}><Status value={run.phase}/><span>{run.name}</span></button>)}</div>
         </section>

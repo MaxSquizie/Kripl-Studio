@@ -89,6 +89,7 @@ test("unknown usage, permission requests, timeout and unconfirmed termination fa
     const runner = new FactoryAgentTurnExecutor({ async create() { return agent; } });
     const result = await runner.run({ ...request, timeoutMs: mode === "hang" ? 20 : 1000 });
     assert.equal(result.totalTokens, null);
+    assert.equal(result.observedTokens, mode === "unknown" ? 10 : mode === "dispose-fail" ? 15 : undefined);
     assert.equal(result.status, mode === "unknown" ? "completed" : mode === "interaction" ? "blocked" : "failed");
     assert.equal(result.terminated, mode !== "dispose-fail");
   }

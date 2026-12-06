@@ -189,8 +189,9 @@ export class FactoryAgentTurnExecutor {
         this.observe?.(null, request.agentId);
       }
     }
+    const totalTokens = status === "completed" && usageSeen && !invalidUsage ? tokens : null;
     return {
-      status, text, totalTokens: status === "completed" && usageSeen && !invalidUsage ? tokens : null, ...(usageSeen ? { observedTokens: tokens } : {}), terminated,
+      status, text, totalTokens, ...(totalTokens === null && usageSeen ? { observedTokens: tokens } : {}), terminated,
       ...(reason ? { reason } : {})
     };
   }

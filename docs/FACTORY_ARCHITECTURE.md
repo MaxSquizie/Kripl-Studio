@@ -37,7 +37,8 @@ The Git workspace host clones committed source into a private repository without
 - [ ] Document import, immutable content references, extraction and retrieval.
 - [x] Typed catalog IPC and native UTF-8 document picker; create/list/read independent drafts without exposing arbitrary command execution.
 - [x] Typed execution commands with coarse shared inference admission and per-profile execution lock.
-- [ ] Separate Factory workspace, shared shell, creation and configuration menus.
+- [x] Initial Factory workspace, shared mode switch, creation, immutable per-file diffs, compact Worker editor and assignment UI.
+- [ ] Full role and model configuration, Director composer, task editing, session history and owner acceptance UI.
 - [ ] Mocked end-to-end flows, Windows UI validation, real local model evaluation and regression testing.
 
 Manual proof criteria currently remain held; the owner approval flow is intentionally not simulated. Draft approval, strict-plan revisions, cancellation of active processes and crash recovery orchestration require host services. The store's recovery entrypoint must only be invoked after the exclusive host has ensured previous workers are no longer executing. It does not kill processes, verify filesystem state or guess usage. Known overrun is recorded rather than discarded; new reservations stop when the budget is exhausted. An uncertain reservation blocks new work until settled from authoritative evidence. Reservation is a pre-dispatch accounting control, not a hard inference cutoff.
@@ -87,3 +88,5 @@ Named Worker profiles and task assignments are journal events rather than a seco
 The renderer now exposes the AGENTS plus action as an inline compact Worker editor (name, role, model, assignment toggle, optional specialization). Existing custom Worker rows open the same editor. Task details expose a single assignee selector for queued tasks; Changes filters and file tooltips use stable worker names. Default Worker, Director and Judge remain configured by the base role settings. No fake live status for Director or Judge is shown.
 
 Continuous execution is exposed by the same typed desktop command with a 100-step bound, using the existing sequential coordinator. A host-issued execution ID fences pause/stop requests to the matching active run; control is checked at task boundaries, not in the middle of generation. The host appends the requested phase transition only after active attempts are resolved and no integration intent or unconfirmed termination remains. A transient execution projection reports actual Pi turn role, model, phase and start time, never private messages or reasoning. It is intentionally not a durable session history; crash recovery remains explicit.
+
+The renderer consumes the transient execution projection via its existing bounded polling loop, highlights the actual active role and shows the resolved model and phase on hover. The main Run action starts continuous sequential execution; pause and stop request the next safe task boundary. A run can still be inspected after switching mode or project. No raw inter-agent messages are included in this projection.

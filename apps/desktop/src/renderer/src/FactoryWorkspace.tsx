@@ -93,18 +93,21 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   }, [active, workspacePath]);
 
   useEffect(() => {
-    if (!active || !busy || !selectedId) return;
+    if (!active || (!busy && !view?.execution) || !selectedId) return;
     let cancelled = false;
     let pending = false;
     const timer = window.setInterval(() => {
       if (pending) return;
       pending = true;
       void window.kripl.getFactoryRun(selectedId).then(next => {
-        if (!cancelled && selectedRef.current === selectedId) setView(current => current && current.run.snapshot.sequence > next.run.snapshot.sequence ? current : next);
+        if (!cancelled && selectedRef.current === selectedId) {
+          setView(current => current && current.run.snapshot.sequence > next.run.snapshot.sequence ? current : next);
+          setRuns(current => current.map(item => item.id === selectedId && item.sequence <= next.run.snapshot.sequence ? { ...item, phase: next.run.snapshot.phase, sequence: next.run.snapshot.sequence, recoveryRequired: next.recoveryRequired } : item));
+        }
       }).catch(() => undefined).finally(() => { pending = false; });
     }, 750);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [active, busy, selectedId]);
+  }, [active, busy, selectedId, view?.execution?.id]);
 
   async function execute(label: string, action: () => Promise<void>) {
     if (operation.current) return;
@@ -153,6 +156,15 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     });
   }
 
+  function controlExecution(control: "pause" | "stop") {
+    const live = view?.execution;
+    const id = selectedRef.current;
+    if (!live || live.kind !== "run") return;
+    void window.kripl.requestFactoryControl(id, live.id, control).then(next => {
+      if (selectedRef.current === id) setView(current => current && (current.run.snapshot.sequence > next.run.snapshot.sequence || current.execution?.id !== live.id) ? current : next);
+    }).catch(error => { if (selectedRef.current === id) setError(message(error)); });
+  }
+
   function editWorker(worker?: FactoryWorkerProfile) {
     const names = new Set((view?.workers ?? []).map(item => item.name.toLowerCase()));
     let n = 2;
@@ -190,12 +202,15 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
 
   const snapshot = view?.run.snapshot;
   const phase = snapshot?.phase;
-  const disabled = Boolean(busy || view?.recoveryRequired);
+  const execution = view?.execution;
+  const activity = execution?.activity;
+  const disabled = Boolean(busy || execution || view?.recoveryRequired);
   const workers = [...new Set(changes.map(change => change.workerId))];
   const roster = view?.workers ?? [];
   const editableWorkers = Boolean(snapshot && !creating && !disabled && phase !== "completed" && phase !== "stopped" && !snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)));
   const workerName = (id: string) => roster.find(worker => worker.id === id)?.name ?? "Worker " + id.slice(-6);
   const detailTask = snapshot?.tasks.find(task => task.definition.id === detail?.taskId);
+  const roleTooltip = (role: "director" | "judge") => [config?.models.find(item => item.id === (activity?.role === role ? activity.modelId : config?.coordinator.roles[role].modelId))?.connection.modelId ?? "Automatic", activity?.role === role ? activity.phase : ""].filter(Boolean).join(" · ");
   const visibleChanges = changes.filter(change => !workerFilter || change.workerId === workerFilter);
   const config = view?.configuration;
   const taskName = (id: string) => snapshot?.tasks.find(task => task.definition.id === id)?.definition.title ?? id;
@@ -208,16 +223,16 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
           <div className="factory-heading"><span>Agents</span><button className="icon-button" title="Add agent" disabled={!editableWorkers} onClick={() => workerEditor ? setWorkerEditor(null) : editWorker()}>+</button></div>
           <div className="factory-scroll">
             {config ? <>
-              <div className="factory-row" title={config.models.find(item => item.id === config.coordinator.roles.director.modelId)?.connection.modelId ?? "Automatic"}><span className="factory-role-mark">D</span><span>Director</span></div>
+              <div className="factory-row" title={roleTooltip("director")}><span className={"factory-role-mark" + (activity?.role === "director" ? " factory-agent-working" : "")}>D</span><span>Director</span></div>
               {roster.map(worker => {
                 const isDefault = worker.id === "worker-default";
-                const modelId = isDefault ? config.coordinator.roles.worker.modelId : worker.modelId;
+                const modelId = activity?.agentId === worker.id ? activity.modelId : isDefault ? config.coordinator.roles.worker.modelId : worker.modelId;
                 const assigned = config.models.find(item => item.id === modelId);
-                const running = snapshot?.tasks.some(task => task.workerId === worker.id && task.status === "running");
-                const tooltip = [assigned?.connection.modelId ?? "Automatic model", worker.assignment === "manual" ? "Manual assignment only" : "Automatic assignment", running ? "Task in progress" : "", worker.additionalInstructions ?? ""].filter(Boolean).join("\n");
+                const running = activity?.role === "worker" && activity.agentId === worker.id;
+                const tooltip = [assigned?.connection.modelId ?? "Automatic model", worker.assignment === "manual" ? "Manual assignment only" : "Automatic assignment", running ? activity.phase : "", worker.additionalInstructions ?? ""].filter(Boolean).join("\n");
                 return <button key={worker.id} type="button" className="factory-row" title={tooltip} disabled={isDefault || !editableWorkers} onClick={() => editWorker(worker)}><span className={"factory-role-mark" + (running ? " factory-agent-working" : "")}>W</span><span>{worker.name}</span>{worker.assignment === "manual" && <span className="factory-worker-id" title="Manual assignment">M</span>}</button>;
               })}
-              <div className="factory-row" title={config.models.find(item => item.id === config.coordinator.roles.judge.modelId)?.connection.modelId ?? "Automatic"}><span className="factory-role-mark">J</span><span>Judge</span></div>
+              <div className="factory-row" title={roleTooltip("judge")}><span className={"factory-role-mark" + (activity?.role === "judge" ? " factory-agent-working" : "")}>J</span><span>Judge</span></div>
               {workerEditor && <form className="factory-worker-editor" onSubmit={event => { event.preventDefault(); saveWorker(); }}>
                 <label>Name<input autoFocus required maxLength={80} value={workerEditor.name} onChange={event => setWorkerEditor(current => current && ({ ...current, name: event.target.value }))}/></label>
                 <label>Role<span>Worker</span></label>
@@ -242,12 +257,12 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         <header className="factory-toolbar">
           <span className="factory-toolbar-title">{detail ? detail.title : creating ? "New fabric" : snapshot?.definition.name ?? "Factory"}</span>
           {detail ? <button className="icon-button" title="Close detail" onClick={() => { detailVersion.current++; setDetail(null); }}>×</button> : snapshot && !creating && <div className="factory-actions">
-            {busy && <span className="factory-busy">{busy}…</span>}
+            {(busy || execution) && <span className="factory-busy" title={execution?.control ? "Waiting for current task to finish" : undefined}>{execution?.control === "pause" ? "Pausing" : execution?.control === "stop" ? "Stopping" : execution?.kind === "run" ? "Running" : busy || execution?.kind}…</span>}
             {phase === "draft" && snapshot.tasks.length === 0 && snapshot.definition.autonomy !== "strict-plan" && <button disabled={disabled} onClick={() => command("plan")}>Plan</button>}
             {phase === "draft" && snapshot.tasks.length > 0 && <button disabled={disabled} onClick={() => command("approve")}>Approve plan</button>}
-            {phase === "running" && <><button disabled={disabled} onClick={() => command("step")}>Run next</button><button disabled={disabled} title="Pause between tasks" onClick={() => command("pause")}>Ⅱ</button></>}
+            {phase === "running" && <>{execution?.kind !== "run" && <button disabled={disabled} onClick={() => command("run")}>Run</button>}<button disabled={execution?.kind === "run" ? Boolean(execution.control) : disabled} title="Pause after current task" onClick={() => execution?.kind === "run" ? controlExecution("pause") : command("pause")}>Ⅱ</button></>}
             {phase === "paused" && <button disabled={disabled} onClick={() => command("resume")}>Resume</button>}
-            {phase && !["completed", "stopped"].includes(phase) && <button disabled={disabled} title="Stop fabric" onClick={() => { if (window.confirm("Stop this fabric?")) command("stop"); }}>■</button>}
+            {phase && !["completed", "stopped"].includes(phase) && <button disabled={execution?.kind === "run" ? execution.control === "stop" : disabled} title="Stop fabric after current task" onClick={() => { if (window.confirm("Stop this fabric?")) { if (execution?.kind === "run") controlExecution("stop"); else command("stop"); } }}>■</button>}
           </div>}
         </header>
         {error && <div className="factory-warning" role="alert">{error}</div>}
@@ -285,9 +300,9 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
 
       <aside className="session-rail factory-right">
         <section className="factory-fabrics">
-          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setWorkerEditor(null); setCreating(true); setError(""); }}>+</button></div>
+          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || execution || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setWorkerEditor(null); setCreating(true); setError(""); }}>+</button></div>
           {runs.length === 0 && <p className="sidebar-note">No fabrics for this project.</p>}
-          <div className="factory-scroll">{runs.map(run => <button key={run.id} className={"factory-row factory-run-row" + (selectedId === run.id && !creating ? " selected" : "")} disabled={Boolean(busy)} onClick={() => selectRun(run.id)} title={run.name + " · " + run.phase + (run.recoveryRequired ? " · Recovery required" : "")}><Status value={run.phase}/><span>{run.name}</span></button>)}</div>
+          <div className="factory-scroll">{runs.map(run => <button key={run.id} className={"factory-row factory-run-row" + (selectedId === run.id && !creating ? " selected" : "")} disabled={Boolean(busy || execution)} onClick={() => selectRun(run.id)} title={run.name + " · " + run.phase + (run.recoveryRequired ? " · Recovery required" : "")}><Status value={run.phase}/><span>{run.name}</span></button>)}</div>
         </section>
         {projects}
       </aside>

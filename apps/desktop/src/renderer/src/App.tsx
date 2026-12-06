@@ -1,3 +1,5 @@
+import { FactoryWorkspace } from "./FactoryWorkspace";
+import { ModeSwitch, type StudioMode } from "./ModeSwitch";
 import type { AgentEvent, AttachedFile, AgentInteractionRequest, AgentInteractionResponse, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, AgentStatus, ContextInspectorSnapshot, DesktopRuntimeSettings, DesktopUiState, LocalModelConnection, LocalModelServer, RecentProject, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceEntry, WorkspaceFilePreview, WorkspaceGitStatus } from "@kripl/core";
 import { cleanAssistantToolText } from "@kripl/core";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -308,6 +310,7 @@ function formatRunElapsed(totalSeconds: number): string {
 }
 
 export function App() {
+  const [studioMode, setStudioMode] = useState<StudioMode>("agent");
   const [workspace, setWorkspace] = useState<WorkspaceDescriptor | null>(null);
   const [workspaceEntries, setWorkspaceEntries] = useState<Record<string, WorkspaceEntry[]>>({});
   const [expandedDirectories, setExpandedDirectories] = useState<Set<string>>(new Set());
@@ -2513,6 +2516,7 @@ export function App() {
   const sortedSessions = useMemo(() => [...sessions].sort((a, b) => b.modifiedAt - a.modifiedAt), [sessions]);
   const sessionRail = useMemo(() => (
         <aside className="session-rail">
+          <ModeSwitch mode="agent" onChange={setStudioMode} />
           <CollapsibleDetails
             className="status-card session-card"
             bodyClassName="sessions-body"
@@ -2688,7 +2692,7 @@ export function App() {
     openRecentProjectAction, refreshSessions]);
 
   return (
-    <div className={"app-shell" + (terminalVisible ? " terminal-open" : "")}>
+    <div className={"app-shell" + (terminalVisible && studioMode === "agent" ? " terminal-open" : "")}>
       <header className="titlebar">
         <div className="brand">
           <img className="brand-icon" src={kriplIcon} alt="Kripl Studio" />
@@ -2748,7 +2752,7 @@ export function App() {
         <CommandPalette items={paletteItems} onClose={() => setPaletteOpen(false)} />
       )}
 
-      <div className="workspace">
+      <div className="workspace" hidden={studioMode !== "agent"}>
         <WorkspaceSidebar
           workspace={workspace}
           entries={workspaceEntries}
@@ -3091,6 +3095,8 @@ export function App() {
 
       </div>
 
+      <FactoryWorkspace key={workspace?.path ?? "no-project"} active={studioMode === "factory"} workspace={workspace} model={modelReady && selectedModel ? { server, endpoint, modelId: selectedModel } : null} onModeChange={setStudioMode} onOpenSettings={showSettingsAction} onOpenWorkspace={openWorkspaceAction} onShowShortcuts={showShortcutsAction} projects={<RecentProjectsCard projects={recentProjects} livePaths={liveProjectPaths} currentPath={workspace?.path} onOpen={(path) => void openRecentProjectAction(path)} onContextMenu={(project, event) => openProjectMenuAction(event, project)} />} />
+
       {shortcutsOpen && (
         <div
           className="interaction-backdrop"
@@ -3167,7 +3173,7 @@ export function App() {
       <ContextMenu state={rowMenu} onClose={() => setRowMenu(null)} />
 
       <TerminalPanel
-        visible={terminalVisible}
+        visible={terminalVisible && studioMode === "agent"}
         workspaceOpen={Boolean(workspace)}
         workspaceKey={workspace?.path ?? ""}
         onClose={hideTerminalAction}

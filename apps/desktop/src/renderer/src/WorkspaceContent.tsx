@@ -83,7 +83,7 @@ function selectedLineRange(text: string, start: number, end: number): { start: n
   return { start: lineStart, end: lineEnd };
 }
 
-function DiffContent({ patch }: { patch: string }) {
+export function DiffContent({ patch }: { patch: string }) {
   return (
     <pre className="code-view diff-view">
       {patch.split("\n").map((line, index) => {

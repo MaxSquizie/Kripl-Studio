@@ -1,0 +1,257 @@
+import type { FactoryAutonomy, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ExplorerHeader } from "./ExplorerHeader";
+import { ModeSwitch, type StudioMode } from "./ModeSwitch";
+import { DiffContent } from "./WorkspaceContent";
+
+interface FactoryWorkspaceProps {
+  active: boolean;
+  workspace: WorkspaceDescriptor | null;
+  model: LocalModelSelection | null;
+  projects: ReactNode;
+  onModeChange(mode: StudioMode): void;
+  onOpenSettings(): void;
+  onOpenWorkspace(): void;
+  onShowShortcuts(): void;
+}
+
+type Detail = { title: string; kind: "diff" | "text"; text: string };
+type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; reservation: string; documents: FactoryDocument[] };
+const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", reservation: "8000", documents: [] });
+const statusSymbols: Record<string, string> = { integrated: "✓", verified: "✓", running: "●", submitted: "◉", review: "◉", held: "!", failed: "!", rejected: "!", cancelled: "×", queued: "○", draft: "○", paused: "Ⅱ", completed: "✓", stopped: "×" };
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function Status({ value }: { value: string }) {
+  return <span className={"factory-status status-" + value} title={value} aria-label={value}>{statusSymbols[value] ?? "○"}</span>;
+}
+
+export function FactoryWorkspace({ active, workspace, model, projects, onModeChange, onOpenSettings, onOpenWorkspace, onShowShortcuts }: FactoryWorkspaceProps) {
+  const [runs, setRuns] = useState<FactoryRunSummary[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [view, setView] = useState<FactoryRunView | null>(null);
+  const [changes, setChanges] = useState<FactoryChangedFile[]>([]);
+  const [workerFilter, setWorkerFilter] = useState("");
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [ownerPlan, setOwnerPlan] = useState("");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [reason, setReason] = useState("");
+  const operation = useRef(false);
+  const selectionVersion = useRef(0);
+  const detailVersion = useRef(0);
+  const selectedRef = useRef("");
+  const workspacePath = workspace?.path;
+
+  async function refreshList() {
+    const list = (await window.kripl.listFactoryRuns()).filter(run => run.repositoryPath === workspacePath);
+    setRuns(list);
+    return list;
+  }
+
+  async function loadRun(id: string) {
+    const version = ++selectionVersion.current;
+    const next = await window.kripl.getFactoryRun(id);
+    if (version !== selectionVersion.current || selectedRef.current !== id) return;
+    setView(current => current && current.run.snapshot.definition.id === id && current.run.snapshot.sequence > next.run.snapshot.sequence ? current : next);
+    const files = await window.kripl.listFactoryChanges(id);
+    if (version === selectionVersion.current && selectedRef.current === id) setChanges(files);
+  }
+
+  function selectRun(id: string) {
+    selectedRef.current = id;
+    selectionVersion.current++;
+    detailVersion.current++;
+    setSelectedId(id);
+    setView(null);
+    setChanges([]);
+    setWorkerFilter("");
+    setDetail(null);
+    setCreating(false);
+    setReason("");
+    setError("");
+    if (id) void loadRun(id).catch(error => { if (selectedRef.current === id) setError(message(error)); });
+  }
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    void window.kripl.listFactoryRuns().then(items => {
+      if (cancelled) return;
+      const list = items.filter(item => item.repositoryPath === workspacePath);
+      setRuns(list);
+      const id = selectedRef.current;
+      if (!id && list[0]) selectRun(list[0].id);
+      else if (id) void loadRun(id).catch(error => { if (!cancelled) setError(message(error)); });
+    }).catch(error => { if (!cancelled) setError(message(error)); });
+    return () => { cancelled = true; };
+  }, [active, workspacePath]);
+
+  useEffect(() => {
+    if (!active || !busy || !selectedId) return;
+    let cancelled = false;
+    let pending = false;
+    const timer = window.setInterval(() => {
+      if (pending) return;
+      pending = true;
+      void window.kripl.getFactoryRun(selectedId).then(next => {
+        if (!cancelled && selectedRef.current === selectedId) setView(current => current && current.run.snapshot.sequence > next.run.snapshot.sequence ? current : next);
+      }).catch(() => undefined).finally(() => { pending = false; });
+    }, 750);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [active, busy, selectedId]);
+
+  async function execute(label: string, action: () => Promise<void>) {
+    if (operation.current) return;
+    operation.current = true;
+    setBusy(label);
+    setError("");
+    try { await action(); } catch (error) { setError(message(error)); } finally { operation.current = false; setBusy(""); }
+  }
+
+  async function create() {
+    if (!workspace?.gitRepository || !model || !draft.name.trim() || !draft.objective.trim()) return;
+    await execute("Creating", async () => {
+      const totalTokens = Number(draft.budget);
+      const reservationTokens = Number(draft.reservation);
+      if (!Number.isSafeInteger(totalTokens) || !Number.isSafeInteger(reservationTokens) || reservationTokens <= 0 || totalTokens < reservationTokens) throw new Error("Enter valid token limits");
+      const baseRevision = await window.kripl.getFactoryBaseRevision(workspace.path);
+      const role = { modelId: "local", reservationTokens, timeoutMs: 300000 };
+      const next = await window.kripl.createFactoryRun({
+        name: draft.name.trim(), objective: draft.objective.trim(), repositoryPath: workspace.path, baseRevision, autonomy: draft.autonomy, documents: draft.documents,
+        limits: { totalTokens },
+        models: [{ id: "local", connection: model, resourceGroup: "local", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
+        resourceGroups: [{ id: "local", maxConcurrent: 1 }],
+        coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, roles: { director: role, worker: role, judge: role } }
+      });
+      setDraft(emptyDraft());
+      await refreshList();
+      selectRun(next.run.snapshot.definition.id);
+    });
+  }
+
+  function command(kind: FactoryDesktopCommand["kind"], extra?: { taskId: string } | { text: string }) {
+    if (!view) return;
+    const id = view.run.snapshot.definition.id;
+    const expectedSequence = view.run.snapshot.sequence;
+    const request = { kind, expectedSequence, ...extra } as FactoryDesktopCommand;
+    void execute(kind, async () => {
+      const result = await window.kripl.commandFactoryRun(id, request);
+      if (selectedRef.current === id) {
+        setView(result.view);
+        setReason(result.reason ?? "");
+        if (kind === "owner-plan") setOwnerPlan("");
+      }
+      await refreshList();
+      if (selectedRef.current === id) await loadRun(id);
+    });
+  }
+
+  function openDiff(file: FactoryChangedFile) {
+    const id = selectedRef.current;
+    const version = ++detailVersion.current;
+    void window.kripl.getFactoryFileDiff(id, file.attemptId, file.path).then(text => {
+      if (selectedRef.current === id && version === detailVersion.current) setDetail({ title: file.path, kind: "diff", text });
+    }).catch(error => { if (selectedRef.current === id && version === detailVersion.current) setError(message(error)); });
+  }
+
+  function openDocument(document: FactoryDocument) {
+    const id = selectedRef.current;
+    const version = ++detailVersion.current;
+    void window.kripl.readFactoryDocument(id, document.id).then(result => {
+      if (selectedRef.current === id && version === detailVersion.current) setDetail({ title: document.name, kind: "text", text: result.text });
+    }).catch(error => { if (selectedRef.current === id && version === detailVersion.current) setError(message(error)); });
+  }
+
+  const snapshot = view?.run.snapshot;
+  const phase = snapshot?.phase;
+  const disabled = Boolean(busy || view?.recoveryRequired);
+  const workers = [...new Set(changes.map(change => change.workerId))];
+  const visibleChanges = changes.filter(change => !workerFilter || change.workerId === workerFilter);
+  const config = view?.configuration;
+  const taskName = (id: string) => snapshot?.tasks.find(task => task.definition.id === id)?.definition.title ?? id;
+
+  return (
+    <div className="workspace factory-workspace" hidden={!active}>
+      <aside className="sidebar factory-left">
+        <ExplorerHeader workspace={workspace} onRefresh={() => void execute("Refreshing", async () => { await refreshList(); if (selectedRef.current) await loadRun(selectedRef.current); })} onOpenWorkspace={onOpenWorkspace} onOpenSettings={onOpenSettings} onShowShortcuts={onShowShortcuts} />
+        <section className="factory-section">
+          <div className="factory-heading"><span>Agents</span></div>
+          <div className="factory-scroll">
+            {config ? (["director", "worker", "judge"] as const).map(role => {
+              const setting = config.coordinator.roles[role];
+              const assigned = config.models.find(item => item.id === setting.modelId);
+              return <div key={role} className="factory-row" title={(assigned?.connection.modelId ?? "Automatic") + " · " + setting.reservationTokens + " reserved tokens per turn"}><span className="factory-role-mark">{role.slice(0, 1).toUpperCase()}</span><span>{role[0]!.toUpperCase() + role.slice(1)}</span></div>;
+            }) : <p className="sidebar-note">No fabric selected.</p>}
+          </div>
+        </section>
+        <section className="factory-section">
+          <div className="factory-heading"><span>Changes</span>{workers.length > 1 && <select aria-label="Filter changes by worker" value={workerFilter} onChange={event => setWorkerFilter(event.target.value)}><option value="">All agents</option>{workers.map((id, i) => <option key={id} value={id}>Worker {i + 1}</option>)}</select>}</div>
+          <div className="factory-scroll">
+            {visibleChanges.length === 0 && <p className="sidebar-note">No submitted changes.</p>}
+            {visibleChanges.map(file => <button key={file.attemptId + ":" + file.path} type="button" className={"change-row status-" + file.status} title={file.path + "\n" + taskName(file.taskId) + " · " + file.workerId + "\n" + file.revision} onClick={() => openDiff(file)}><span className="change-status">{file.status[0]!.toUpperCase()}</span><span className="change-path">{file.path}</span>{workers.length > 1 && <span className="factory-worker-id">{workers.indexOf(file.workerId) + 1}</span>}</button>)}
+          </div>
+        </section>
+      </aside>
+
+      <main className="factory-center">
+        <header className="factory-toolbar">
+          <span className="factory-toolbar-title">{detail ? detail.title : creating ? "New fabric" : snapshot?.definition.name ?? "Factory"}</span>
+          {detail ? <button className="icon-button" title="Close detail" onClick={() => { detailVersion.current++; setDetail(null); }}>×</button> : snapshot && !creating && <div className="factory-actions">
+            {busy && <span className="factory-busy">{busy}…</span>}
+            {phase === "draft" && snapshot.tasks.length === 0 && snapshot.definition.autonomy !== "strict-plan" && <button disabled={disabled} onClick={() => command("plan")}>Plan</button>}
+            {phase === "draft" && snapshot.tasks.length > 0 && <button disabled={disabled} onClick={() => command("approve")}>Approve plan</button>}
+            {phase === "running" && <><button disabled={disabled} onClick={() => command("step")}>Run next</button><button disabled={disabled} title="Pause between tasks" onClick={() => command("pause")}>Ⅱ</button></>}
+            {phase === "paused" && <button disabled={disabled} onClick={() => command("resume")}>Resume</button>}
+            {phase && !["completed", "stopped"].includes(phase) && <button disabled={disabled} title="Stop fabric" onClick={() => { if (window.confirm("Stop this fabric?")) command("stop"); }}>■</button>}
+          </div>}
+        </header>
+        {error && <div className="factory-warning" role="alert">{error}</div>}
+        {detail ? <div className="factory-scroll factory-detail">{detail.kind === "diff" ? <DiffContent patch={detail.text} /> : <pre className="code-view">{detail.text}</pre>}</div> : creating ? (
+          <form className="factory-create" onSubmit={event => { event.preventDefault(); void create(); }}>
+            <label>Name<input autoFocus required value={draft.name} onChange={event => setDraft(current => ({ ...current, name: event.target.value }))} /></label>
+            <label>Objective<textarea required rows={7} value={draft.objective} onChange={event => setDraft(current => ({ ...current, objective: event.target.value }))} /></label>
+            <label>Mode<select value={draft.autonomy} onChange={event => setDraft(current => ({ ...current, autonomy: event.target.value as FactoryAutonomy }))}><option value="plan-first">Plan first</option><option value="autonomous">Autonomous</option><option value="strict-plan">Strict plan</option></select></label>
+            <div className="factory-form-row"><label>Token budget<input type="number" min="1" value={draft.budget} onChange={event => setDraft(current => ({ ...current, budget: event.target.value }))} /></label><label>Reservation / turn<input type="number" min="1" value={draft.reservation} onChange={event => setDraft(current => ({ ...current, reservation: event.target.value }))} /></label></div>
+            <label>Model<span className="factory-model-text">{model?.modelId ?? "Connect a local model in Settings"}</span></label>
+            <div className="factory-heading"><span>Documents</span><button type="button" disabled={Boolean(busy)} onClick={() => void execute("Importing", async () => { const docs = await window.kripl.pickFactoryDocuments("requirement"); setDraft(current => ({ ...current, documents: [...current.documents, ...docs] })); })}>+ Requirement</button><button type="button" disabled={Boolean(busy)} onClick={() => void execute("Importing", async () => { const docs = await window.kripl.pickFactoryDocuments("reference"); setDraft(current => ({ ...current, documents: [...current.documents, ...docs] })); })}>+ Reference</button></div>
+            {draft.documents.map(doc => <div className="factory-row" key={doc.id}><span title={doc.purpose}>{doc.name}</span><button type="button" className="icon-button" title="Remove document" onClick={() => setDraft(current => ({ ...current, documents: current.documents.filter(item => item.id !== doc.id) }))}>×</button></div>)}
+            <div className="factory-actions factory-form-actions"><button type="button" disabled={Boolean(busy)} onClick={() => setCreating(false)}>Cancel</button><button type="submit" className="factory-accent" disabled={Boolean(busy || !model || !workspace?.gitRepository)}>Create</button></div>
+          </form>
+        ) : snapshot ? (
+          <div className="factory-scroll factory-execution">
+            <section className="factory-objective"><p>{snapshot.definition.objective}</p>
+              <div className="factory-documents">{snapshot.definition.documents.map(doc => <button key={doc.id} title={doc.purpose + " · " + doc.digest} onClick={() => openDocument(doc)}>{doc.name}</button>)}</div>
+            </section>
+            {view.recoveryRequired && <p className="factory-warning">Interrupted fabric. Recovery required before execution.</p>}
+            {reason && <p className="factory-warning" role="status">{reason}</p>}
+            <section>
+              <div className="factory-heading"><span>Tasks</span></div>
+              {snapshot.tasks.length === 0 && <p className="sidebar-note">No plan yet.</p>}
+              {snapshot.tasks.map(task => <div className="factory-task" key={task.definition.id}>
+                <button className="factory-row factory-task-open" title={task.status + " · attempts " + task.attempts + "/" + task.definition.maxAttempts + (task.definition.dependencies.length ? "\nDepends on: " + task.definition.dependencies.map(taskName).join(", ") : "")} onClick={() => { detailVersion.current++; setDetail({ title: task.definition.title, kind: "text", text: [task.definition.instruction, "Write scope: " + task.definition.allowedPaths.join(", "), "Acceptance criteria:", ...task.definition.criteria.map(c => "• " + c.description + " (" + (task.gate?.results.find(r => r.criterionId === c.id)?.status ?? "pending") + ")"), ...(task.judge?.findings ?? []), task.reason ?? ""].join("\n\n") }); }}><Status value={task.status}/><span>{task.definition.title}</span></button>
+                {["held", "failed", "rejected"].includes(task.status) && task.attempts < task.definition.maxAttempts && phase === "running" && <button className="factory-text-action" disabled={disabled} onClick={() => command("retry", { taskId: task.definition.id })}>Retry</button>}
+              </div>)}
+            </section>
+            {phase === "draft" && snapshot.definition.autonomy === "strict-plan" && snapshot.tasks.length === 0 && <section className="factory-owner-plan"><label>Owner plan (JSON)<textarea rows={7} value={ownerPlan} onChange={event => setOwnerPlan(event.target.value)} /></label><button className="factory-text-action" disabled={disabled || !ownerPlan.trim()} onClick={() => command("owner-plan", { text: ownerPlan })}>Submit plan</button></section>}
+          </div>
+        ) : <div className="factory-empty"><p>{workspace?.gitRepository ? "Create or select a fabric." : "Open a Git project to use Factory."}</p>{workspace?.gitRepository && <button className="factory-text-action" disabled={Boolean(busy)} onClick={() => setCreating(true)}>New fabric</button>}</div>}
+        {snapshot && !creating && !detail && <footer className="factory-resources" title={"Spent: " + view.run.budget.spent + " · Reserved: " + view.run.budget.reserved + " · Remaining: " + view.run.budget.remaining + " · Uncertain reservations: " + view.run.budget.uncertain}><span>{view.run.budget.spent.toLocaleString()} / {view.run.budget.limit.toLocaleString()} tokens</span><span className="factory-resource-track"><i style={{ width: Math.min(100, (view.run.budget.spent + view.run.budget.reserved) / view.run.budget.limit * 100) + "%" }}/></span>{view.run.budget.uncertain > 0 && <span className="factory-warning-inline">Usage unresolved</span>}</footer>}
+      </main>
+
+      <aside className="session-rail factory-right">
+        <ModeSwitch mode="factory" onChange={onModeChange}/>
+        <section className="factory-fabrics">
+          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setCreating(true); setError(""); }}>+</button></div>
+          {runs.length === 0 && <p className="sidebar-note">No fabrics for this project.</p>}
+          <div className="factory-scroll">{runs.map(run => <button key={run.id} className={"factory-row factory-run-row" + (selectedId === run.id && !creating ? " selected" : "")} disabled={Boolean(busy)} onClick={() => selectRun(run.id)} title={run.name + " · " + run.phase + (run.recoveryRequired ? " · Recovery required" : "")}><Status value={run.phase}/><span>{run.name}</span></button>)}</div>
+        </section>
+        {projects}
+      </aside>
+    </div>
+  );
+}

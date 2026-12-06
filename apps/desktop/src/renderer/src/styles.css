@@ -2462,3 +2462,62 @@ button {
   border-color: var(--success-dim);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--kripl-accent) 12%, transparent);
 }
+
+.workspace[hidden] { display: none; }
+.studio-mode { position: relative; flex: 0 0 44px; padding: 0 10px; height: 44px; gap: 0; text-transform: none; letter-spacing: 0; }
+.studio-mode > button { border: 0; background: transparent; color: var(--text-muted); flex: 1; align-self: stretch; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.studio-mode > button[aria-pressed="true"] { color: var(--text-primary); }
+.studio-mode-wave { pointer-events: none; position: absolute; bottom: 1px; left: 10px; width: calc(50% - 10px); height: 7px; color: var(--kripl-accent); transition: transform 180ms ease-out; }
+.studio-mode.factory .studio-mode-wave { transform: translateX(100%); }
+@media (prefers-reduced-motion: reduce) { .studio-mode-wave { transition: none; } }
+.factory-workspace { grid-row: 2; grid-column: 1; min-height: 0; overflow: hidden; }
+.factory-left { display: grid; grid-template-rows: 44px minmax(0, 1fr) minmax(150px, 36%); overflow: hidden; }
+.factory-section { display: flex; flex-direction: column; min-height: 0; border-bottom: 1px solid var(--bg-overlay); }
+.factory-heading { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; color: var(--text-secondary); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; border-bottom: 1px solid var(--bg-overlay); }
+.factory-heading > span { flex: 1; }
+.factory-heading select { max-width: 105px; font-size: 11px; }
+.factory-scroll { overflow: auto; min-height: 0; min-width: 0; }
+.factory-row { display: flex; align-items: center; gap: 9px; min-height: 31px; min-width: 0; width: 100%; padding: 5px 12px; border: 0; background: transparent; color: var(--text-primary); text-align: left; font-size: 13px; }
+.factory-row > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+button.factory-row { cursor: pointer; }
+button.factory-row:hover, .factory-row.selected { background: var(--bg-tinted); }
+.factory-role-mark { color: var(--text-muted); font: 11px monospace; }
+.factory-status { flex: 0 0 15px; text-align: center; color: var(--text-muted); font-size: 12px; }
+.factory-status.status-integrated, .factory-status.status-verified, .factory-status.status-completed, .factory-status.status-running { color: var(--kripl-accent-bright); }
+.factory-status.status-held, .factory-status.status-failed, .factory-status.status-rejected { color: var(--warning, #d6aa63); }
+.factory-worker-id { font-size: 10px; color: var(--text-muted); }
+.factory-center { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-app); }
+.factory-toolbar { display: flex; flex: 0 0 36px; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; border-bottom: 1px solid var(--bg-overlay); }
+.factory-toolbar-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.factory-actions { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+.factory-actions button, .factory-text-action, .factory-heading > button:not(.icon-button), .factory-documents button { padding: 3px 4px; background: transparent; border: 0; color: var(--text-secondary); font-size: 12px; cursor: pointer; }
+.factory-actions button:hover, .factory-text-action:hover, .factory-documents button:hover { color: var(--kripl-accent-bright); }
+.factory-actions button:disabled, .factory-text-action:disabled, .factory-heading button:disabled { opacity: .4; cursor: default; }
+.factory-busy { color: var(--text-muted); font-size: 11px; }
+.factory-execution, .factory-detail { flex: 1; }
+.factory-objective { padding: 18px 22px 12px; border-bottom: 1px solid var(--bg-overlay); }
+.factory-objective p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 10px; line-height: 1.6; }
+.factory-documents { display: flex; flex-wrap: wrap; gap: 10px; }
+.factory-documents button { text-decoration: underline; text-underline-offset: 3px; }
+.factory-task { display: flex; align-items: center; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--bg-overlay); }
+.factory-task-open { padding: 10px 0; flex: 1; }
+.factory-warning { color: var(--warning, #d6aa63); font-size: 12px; line-height: 1.5; padding: 8px 14px; margin: 0; border-bottom: 1px solid var(--bg-overlay); overflow-wrap: anywhere; }
+.factory-empty { display: grid; flex: 1; align-content: center; justify-items: center; color: var(--text-muted); font-size: 13px; }
+.factory-create { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 20px 24px; }
+.factory-create label, .factory-owner-plan label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+.factory-create input, .factory-create textarea, .factory-create select, .factory-heading select, .factory-owner-plan textarea { color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--bg-overlay); border-radius: 2px; padding: 7px 8px; font: inherit; min-width: 0; }
+.factory-create textarea, .factory-owner-plan textarea { resize: vertical; }
+.factory-form-row { display: flex; gap: 14px; }
+.factory-form-row label { flex: 1; min-width: 0; }
+.factory-form-actions { justify-content: flex-end; }
+.factory-model-text { color: var(--text-muted); overflow-wrap: anywhere; }
+.factory-accent { color: var(--kripl-accent-bright) !important; }
+.factory-owner-plan { padding: 14px; }
+.factory-resources { display: flex; align-items: center; gap: 12px; min-height: 30px; border-top: 1px solid var(--bg-overlay); padding: 0 14px; color: var(--text-muted); font-size: 11px; }
+.factory-resource-track { height: 3px; width: 90px; background: var(--bg-overlay); }
+.factory-resource-track i { display: block; height: 100%; background: var(--kripl-accent); }
+.factory-warning-inline { color: var(--warning, #d6aa63); }
+.factory-fabrics { flex: 0 1 auto; min-height: 80px; max-height: 60%; display: flex; flex-direction: column; border-bottom: 1px solid var(--bg-overlay); }
+.factory-right { min-height: 0; }
+.factory-right .studio-mode { flex-shrink: 0; }
+.factory-create .factory-heading { padding-left: 0; }

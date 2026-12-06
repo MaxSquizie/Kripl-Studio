@@ -83,7 +83,7 @@ function gatePassed(task: FactoryTaskState, evidence: FactoryGateEvidence, expec
     const status = results.get(criterion.id);
     ensure(status === "passed" || status === "failed" || status === "unavailable", "Missing or invalid proof result");
   }
-  return task.definition.criteria.every(c => c.proof.kind === "check" && results.get(c.id) === "passed");
+  return task.definition.criteria.every(c => results.get(c.id) === "passed" && (c.proof.kind === "check" || (task.manualApproval?.revision === expected && task.manualApproval.criterionIds.includes(c.id))));
 }
 
 function validateJudge(task: FactoryTaskState, evidence: FactoryJudgeEvidence, expected: string): void {
@@ -263,8 +263,17 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       task.candidateRevision = event.revision;
       task.status = "submitted";
       return;
+    case "task.manual-approved": {
+      ensure(state.phase === "running" && !state.pendingPlanRevision && task.status === "held" && task.candidateRevision === event.revision && revision(event.revision), "Candidate is not awaiting owner approval");
+      ensure(!state.tasks.some(item => ["running", "submitted", "review", "verified"].includes(item.status)), "Another attempt is active");
+      const manualIds = task.definition.criteria.filter(c => c.proof.kind === "manual").map(c => c.id);
+      ensure(manualIds.length > 0 && unique(event.criterionIds) && manualIds.length === event.criterionIds.length && manualIds.every(id => event.criterionIds.includes(id)), "Incomplete manual approval");
+      ensure(task.gate?.revision === event.revision && task.gate.results.every(r => r.status === "passed" || (r.status === "unavailable" && manualIds.includes(r.criterionId))), "Automated checks must pass before manual approval");
+      task.manualApproval = { revision: event.revision, criterionIds: [...event.criterionIds] };
+      return;
+    }
     case "task.gated":
-      ensure(task.status === "submitted" && task.candidateRevision, "Task is not awaiting gate");
+      ensure((task.status === "submitted" || (task.status === "held" && task.manualApproval?.revision === task.candidateRevision)) && task.candidateRevision, "Task is not awaiting gate");
       task.status = gatePassed(task, event.evidence, task.candidateRevision) ? "review" : "held";
       task.gate = event.evidence;
       return;

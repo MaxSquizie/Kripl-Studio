@@ -159,6 +159,7 @@ type AttemptEntry = { worktree: FactoryWorktree; allowedPaths: string[]; candida
 export class FactoryGitWorkspace {
   private readonly attempts = new Map<string, AttemptEntry>();
   private readonly candidates = new Map<string, FactoryCandidate>();
+  private readonly candidateScopes = new Map<string, string[]>();
   private readonly integrations = new Map<string, FactoryIntegration>();
   private readonly inspections = new Map<string, FactoryInspection>();
   private queue: Promise<void> = Promise.resolve();
@@ -267,6 +268,7 @@ export class FactoryGitWorkspace {
       const candidate = { id, taskId: worktree.taskId, attemptId: worktree.attemptId, baseRevision: worktree.baseRevision, revision, changes };
       entry.candidateId = id;
       this.candidates.set(id, candidate);
+      this.candidateScopes.set(id, [...allowedPaths]);
       return structuredClone(candidate);
     });
   }
@@ -278,6 +280,19 @@ export class FactoryGitWorkspace {
       ensure(candidate.changes.some(change => change.path === path), "File is not part of candidate");
       const output = await this.run(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", candidate.baseRevision, candidate.revision, "--", path]);
       return output.toString("utf8");
+    });
+  }
+
+  restoreCandidate(record: FactoryCandidateRecord): Promise<FactoryCandidate> {
+    return this.serial(async () => {
+      const baseRevision = await this.recordedBase(record.revision);
+      const paths = scope(record.allowedPaths);
+      const changes = await this.changes(baseRevision, record.revision, paths);
+      const id = randomUUID();
+      const candidate = { id, taskId: record.taskId, attemptId: record.attemptId, baseRevision, revision: record.revision, changes };
+      this.candidates.set(id, candidate);
+      this.candidateScopes.set(id, paths);
+      return structuredClone(candidate);
     });
   }
 
@@ -319,6 +334,12 @@ export class FactoryGitWorkspace {
       ensure(previousRevision !== candidate.revision, "Candidate already integrated");
       const ancestor = await this.text(["merge-base", previousRevision, candidate.revision]);
       ensure(ancestor === candidate.baseRevision, "Candidate base is stale or already integrated");
+      if (task.manualApproval) {
+        ensure(previousRevision === candidate.baseRevision, "Manual approval requires the candidate to be based on the current result");
+        const integration = { id: randomUUID(), candidateId, previousRevision, revision: candidate.revision };
+        this.integrations.set(integration.id, integration);
+        return { kind: "ready", integration: structuredClone(integration) };
+      }
       let tree: string;
       try {
         tree = oid((await this.text(["merge-tree", "--write-tree", previousRevision, candidate.revision])).split(/\r?\n/)[0]!);
@@ -326,9 +347,9 @@ export class FactoryGitWorkspace {
         if (error instanceof GitError && error.code === 1) return { kind: "conflict" };
         throw error;
       }
-      const entry = [...this.attempts.values()].find(item => item.candidateId === candidateId);
-      ensure(entry, "Candidate attempt missing");
-      await this.changes(previousRevision, tree, entry.allowedPaths);
+      const allowedPaths = this.candidateScopes.get(candidateId);
+      ensure(allowedPaths, "Candidate scope missing");
+      await this.changes(previousRevision, tree, allowedPaths);
       const revision = oid(await this.text(["commit-tree", tree, "-p", previousRevision, "-p", candidate.revision, "-m", "Kripl Factory integration"]));
       const id = randomUUID();
       await this.run(["update-ref", "refs/kripl/integrations/" + id, revision, "0".repeat(revision.length)]);

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
-import type { FactoryGateEvidence, FactoryTaskDefinition, FactoryApprovedCheck } from "@kripl/core";
+import type { FactoryGateEvidence, FactoryTaskDefinition, FactoryApprovedCheck, FactoryTaskState } from "@kripl/core";
 import type { FactoryGitWorkspace } from "./git-workspace.js";
 
 const exec = promisify(execFile);
@@ -48,7 +48,7 @@ export class FactoryGateRunner {
     }
   }
 
-  async run(workspace: FactoryGitWorkspace, task: FactoryTaskDefinition, revision: string): Promise<FactoryGateReport> {
+  async run(workspace: FactoryGitWorkspace, task: FactoryTaskDefinition, revision: string, approval?: FactoryTaskState["manualApproval"]): Promise<FactoryGateReport> {
     const results = new Map<string, FactoryCheckResult>();
     const evidence: FactoryGateEvidence = { revision, results: [] };
     const seen = new Set<string>();
@@ -58,7 +58,7 @@ export class FactoryGateRunner {
     }
     for (const criterion of task.criteria) {
       if (criterion.proof.kind === "manual") {
-        evidence.results.push({ criterionId: criterion.id, status: "unavailable" });
+        evidence.results.push({ criterionId: criterion.id, status: approval?.revision === revision && approval.criterionIds.includes(criterion.id) ? "passed" : "unavailable" });
         continue;
       }
       const checkId = criterion.proof.checkId;

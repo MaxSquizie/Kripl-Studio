@@ -89,6 +89,7 @@ export interface FactoryTaskState {
   judge?: FactoryJudgeEvidence;
   reason?: string;
   retryFeedback?: string;
+  manualApproval?: { revision: string; criterionIds: string[] };
 }
 
 export interface FactoryPlanRevision {
@@ -149,6 +150,7 @@ export type FactoryEvent =
   | { type: "task.assigned"; taskId: string; workerId: string | null }
   | ({ type: "task.started"; workerId: string } & Attempt)
   | ({ type: "task.submitted"; revision: string } & Attempt)
+  | ({ type: "task.manual-approved"; revision: string; criterionIds: string[] } & Attempt)
   | ({ type: "task.gated"; evidence: FactoryGateEvidence } & Attempt)
   | ({ type: "task.judged"; evidence: FactoryJudgeEvidence } & Attempt)
   | ({ type: "task.failed"; reason: string } & Attempt)
@@ -339,6 +341,7 @@ export type FactoryDesktopCommand =
   | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning"; expectedSequence: number }
   | { kind: "owner-plan" | "replan" | "owner-revision"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
+  | { kind: "approve-candidate"; expectedSequence: number; taskId: string; attemptId: string; revision: string }
   | { kind: "approve-check"; expectedSequence: number; check: FactoryCheckInput }
   | { kind: "remove-check"; expectedSequence: number; checkId: string }
   | { kind: "auto-confirm"; expectedSequence: number; enabled: boolean }

@@ -222,6 +222,14 @@ export class FactoryCoordinator {
       this.append({ type: "run.completed" });
       return this.result("completed");
     }
+    const approved = run.snapshot.tasks.find(task => task.status === "held" && task.manualApproval && task.candidateRevision === task.manualApproval.revision);
+    if (approved) {
+      const record = this.store.submittedCandidates(this.runId).find(item => item.taskId === approved.definition.id && item.attemptId === approved.attemptId && item.revision === approved.candidateRevision);
+      if (!record) return this.result("blocked", "Approved candidate record is missing");
+      const candidate = await this.workspace.restoreCandidate(record);
+      if (candidate.baseRevision !== await this.workspace.resultRevision()) return this.result("blocked", "Approved candidate is stale; retry against current result");
+      return this.verifyAndIntegrate(candidate, approved, { taskId: record.taskId, attemptId: record.attemptId });
+    }
     const ready = run.snapshot.tasks.filter(task => task.status === "queued" && task.attempts < task.definition.maxAttempts && task.definition.dependencies.every(id =>
       run.snapshot.tasks.some(dep => dep.definition.id === id && dep.status === "integrated")));
     if (!ready.length) {
@@ -250,6 +258,7 @@ export class FactoryCoordinator {
     }
     for (const task of ready) {
       if (jobs.length >= maxWorkers || stopRequested()) break;
+      if (jobs.length && (task.definition.criteria.some(c => c.proof.kind === "manual") || jobs.some(job => job.task.definition.criteria.some(c => c.proof.kind === "manual")))) continue;
       if (jobs.some(job => scopesOverlap(job.task.definition.allowedPaths, task.definition.allowedPaths))) continue;
       const dispatch = this.selectWorker(this.state(), task, occupied);
       if (!dispatch) continue;
@@ -290,7 +299,7 @@ export class FactoryCoordinator {
       return this.result("blocked", reason);
     }
     for (const [index, candidate] of candidates.entries()) {
-      const result = await this.verifyAndIntegrate(candidate);
+      const result = await this.verifyAndIntegrate(candidate.candidate, candidate.job.task, candidate.job.attempt);
       if (result.kind !== "progress") {
         if (!this.store.pendingIntegration(this.runId)) {
           for (const rest of candidates.slice(index + 1)) this.hold(rest.job.attempt, "Parallel batch interrupted before verification");
@@ -326,12 +335,15 @@ export class FactoryCoordinator {
     }
   }
 
-  private async verifyAndIntegrate(produced: Produced): Promise<FactoryCoordinatorResult> {
-    const { candidate, job: { task, attempt } } = produced;
+  private async verifyAndIntegrate(candidate: FactoryCandidate, task: FactoryTaskState, attempt: Attempt): Promise<FactoryCoordinatorResult> {
     try {
-      const gate = await this.gate.run(this.workspace, task.definition, candidate.revision);
+      const gate = await this.gate.run(this.workspace, task.definition, candidate.revision, task.manualApproval);
       const gated = this.append({ type: "task.gated", ...attempt, evidence: gate.evidence });
-      if (this.task(gated, attempt).status !== "review") return this.result("blocked", "Candidate checks require attention");
+      if (this.task(gated, attempt).status !== "review") {
+        const manual = task.definition.criteria.filter(c => c.proof.kind === "manual").map(c => c.id);
+        const onlyManual = manual.length > 0 && gate.evidence.results.every(r => r.status === "passed" || (r.status === "unavailable" && manual.includes(r.criterionId)));
+        return this.result("blocked", onlyManual ? "Candidate awaits manual acceptance; inspect changes and approve without rerunning Worker" : "Candidate checks failed or are unavailable");
+      }
       const verdict = await this.review(task.definition, gate.evidence, candidate.changes.map(change => change.path), attempt);
       const judged = this.append({ type: "task.judged", ...attempt, evidence: verdict });
       const verified = this.task(judged, attempt);
@@ -340,7 +352,7 @@ export class FactoryCoordinator {
       const prepared = await this.workspace.prepareIntegration(candidate.id, verified);
       if (prepared.kind === "conflict") throw new Blocked("Integration conflict");
       const integration = prepared.integration;
-      const integrationGate = await this.gate.run(this.workspace, task.definition, integration.revision);
+      const integrationGate = await this.gate.run(this.workspace, task.definition, integration.revision, verified.manualApproval);
       if (integrationGate.evidence.results.some(result => result.status !== "passed")) throw new Blocked("Integration checks did not pass");
       const integrationJudge = await this.review(task.definition, integrationGate.evidence, candidate.changes.map(change => change.path), attempt);
       if (integrationJudge.verdict !== "accept") throw new Blocked("Integrated revision was not accepted: " + integrationJudge.findings.join("; ").slice(0, 1000));

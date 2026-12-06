@@ -72,6 +72,9 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
     case "owner-plan":
       ensure(typeof item.text === "string" && item.text.length <= 512 * 1024, "Invalid owner plan");
       return { kind: item.kind, expectedSequence, text: item.text };
+    case "approve-candidate":
+      ensure(typeof item.revision === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(item.revision), "Invalid candidate revision");
+      return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId), attemptId: identifier(item.attemptId), revision: item.revision };
     case "retry":
       return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId) };
     case "approve-check":
@@ -241,6 +244,16 @@ export class FactoryDesktopService {
         ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
+        if (command.kind === "approve-candidate") {
+          const task = snapshot.tasks.find(item => item.definition.id === command.taskId && item.attemptId === command.attemptId && item.candidateRevision === command.revision);
+          ensure(task && task.status === "held", "Stale or unavailable candidate");
+          const record = this.store.submittedCandidates(id).find(item => item.taskId === command.taskId && item.attemptId === command.attemptId && item.revision === command.revision);
+          ensure(record, "Candidate record missing");
+          const candidate = await workspace.restoreCandidate(record);
+          ensure(candidate.baseRevision === await workspace.resultRevision(), "Candidate base changed; cannot approve stale changes");
+          this.store.append(id, command.expectedSequence, { type: "task.manual-approved", taskId: command.taskId, attemptId: command.attemptId, revision: command.revision, criterionIds: task.definition.criteria.filter(c => c.proof.kind === "manual").map(c => c.id) });
+          return { view: this.catalog.get(id) };
+        }
         if (command.kind === "reset-planning") {
           this.store.append(id, command.expectedSequence, { type: "plan.reset" });
           return { view: this.catalog.get(id) };

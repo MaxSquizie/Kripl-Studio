@@ -14,6 +14,11 @@ interface FactoryWorkspaceProps {
   onShowShortcuts(): void;
 }
 
+function canApproveCandidate(task: import("@kripl/core").FactoryTaskState): boolean {
+  const ids = task.definition.criteria.filter(c => c.proof.kind === "manual").map(c => c.id);
+  return task.status === "held" && Boolean(task.candidateRevision && task.attemptId && task.gate?.revision === task.candidateRevision && ids.length && task.gate.results.every(r => r.status === "passed" || (r.status === "unavailable" && ids.includes(r.criterionId))));
+}
+
 type Detail = { title: string; kind: "diff" | "text" | "activity"; text: string; taskId?: string; agentId?: string };
 type CheckEditor = { description: string; executable: string; args: string; timeout: string };
 type WorkerEditor = { id?: string; name: string; assignment: FactoryWorkerInput["assignment"]; modelId: string; instructions: string };
@@ -156,7 +161,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     });
   }
 
-  function command(kind: FactoryDesktopCommand["kind"], extra?: { check: FactoryCheckInput } | { checkId: string } | { enabled: boolean } | { taskId: string; workerId?: string | null } | { text: string } | { workerId?: string; worker: FactoryWorkerInput }) {
+  function command(kind: FactoryDesktopCommand["kind"], extra?: { check: FactoryCheckInput } | { checkId: string } | { enabled: boolean } | { taskId: string; workerId?: string | null; attemptId?: string; revision?: string } | { text: string } | { workerId?: string; worker: FactoryWorkerInput }) {
     if (!view) return;
     const id = view.run.snapshot.definition.id;
     const expectedSequence = view.run.snapshot.sequence;
@@ -223,6 +228,12 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       ...(workerEditor.instructions.trim() ? { additionalInstructions: workerEditor.instructions } : {})
     };
     command("save-worker", { ...(workerEditor.id ? { workerId: workerEditor.id } : {}), worker });
+  }
+
+  function approveCandidate(task: import("@kripl/core").FactoryTaskState) {
+    if (!canApproveCandidate(task) || !task.attemptId || !task.candidateRevision) return;
+    if (!window.confirm("Confirm that you inspected the candidate changes and that these manual criteria are satisfied:\n\n" + task.definition.criteria.filter(c => c.proof.kind === "manual").map(c => c.description).join("\n") + "\n\nRevision: " + task.candidateRevision + "\nThe Judge and automated checks still apply. Click Run afterwards.")) return;
+    command("approve-candidate", { taskId: task.definition.id, attemptId: task.attemptId, revision: task.candidateRevision });
   }
 
   function editTask(task?: FactoryTaskDefinition) {
@@ -370,7 +381,8 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
               {snapshot.tasks.length === 0 && <p className="sidebar-note">No plan yet.</p>}
               {snapshot.tasks.map(task => <div className="factory-task" key={task.definition.id}>
                 <button className="factory-row factory-task-open" title={task.status + (task.assignedWorkerId ? " · " + workerName(task.assignedWorkerId) : "") + " · attempts " + task.attempts + "/" + task.definition.maxAttempts + (task.definition.dependencies.length ? "\nDepends on: " + task.definition.dependencies.map(taskName).join(", ") : "")} onClick={() => { detailVersion.current++; setDetail({ title: task.definition.title, kind: "text", taskId: task.definition.id, text: [task.definition.instruction, "Write scope: " + task.definition.allowedPaths.join(", "), "Acceptance criteria:", ...task.definition.criteria.map(c => "• " + c.description + " (" + (task.gate?.results.find(r => r.criterionId === c.id)?.status ?? "pending") + ")"), ...(task.judge?.findings ?? []), task.reason ?? ""].join("\n\n") }); }}><Status value={task.status}/><span>{task.definition.title}</span></button>
-                {["held", "failed", "rejected"].includes(task.status) && task.attempts < task.definition.maxAttempts && phase === "running" && <button className="factory-text-action" disabled={disabled} onClick={() => command("retry", { taskId: task.definition.id })}>Retry</button>}
+                {canApproveCandidate(task) && phase === "running" && <button className="factory-text-action" disabled={disabled || Boolean(task.manualApproval)} onClick={() => approveCandidate(task)}>{task.manualApproval ? "Approved · Run" : "Approve candidate"}</button>}
+                {["held", "failed", "rejected"].includes(task.status) && task.attempts < task.definition.maxAttempts && phase === "running" && <button className="factory-text-action" disabled={disabled} onClick={() => { if (!canApproveCandidate(task) || window.confirm("Discard the current candidate and spend another Worker attempt?")) command("retry", { taskId: task.definition.id }); }}>Retry</button>}
               </div>)}
             </section>
             {snapshot.phase === "draft" && snapshot.tasks.length === 0 && (snapshot.planDiscovery || snapshot.lastPlanDiagnostic) && <div className="factory-heading"><span>Planning</span><button className="factory-text-action" disabled={disabled || view.run.budget.uncertain > 0 || view.run.budget.reserved > 0} onClick={() => { if (window.confirm("Discard saved discovery and rejected plan? Spent token budget is not restored.")) command("reset-planning"); }}>Start fresh</button></div>}

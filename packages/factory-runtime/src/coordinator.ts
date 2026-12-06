@@ -352,9 +352,9 @@ export class FactoryCoordinator {
       const prepared = await this.workspace.prepareIntegration(candidate.id, verified);
       if (prepared.kind === "conflict") throw new Blocked("Integration conflict");
       const integration = prepared.integration;
-      const integrationGate = await this.gate.run(this.workspace, task.definition, integration.revision, verified.manualApproval);
+      const integrationGate = integration.revision === candidate.revision ? gate : await this.gate.run(this.workspace, task.definition, integration.revision, verified.manualApproval);
       if (integrationGate.evidence.results.some(result => result.status !== "passed")) throw new Blocked("Integration checks did not pass");
-      const integrationJudge = await this.review(task.definition, integrationGate.evidence, candidate.changes.map(change => change.path), attempt);
+      const integrationJudge = integration.revision === candidate.revision ? verdict : await this.review(task.definition, integrationGate.evidence, candidate.changes.map(change => change.path), attempt);
       if (integrationJudge.verdict !== "accept") throw new Blocked("Integrated revision was not accepted: " + integrationJudge.findings.join("; ").slice(0, 1000));
       this.store.prepareIntegration(this.runId, this.state().snapshot.sequence, {
         previousRevision: integration.previousRevision,

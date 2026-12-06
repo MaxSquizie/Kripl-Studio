@@ -76,7 +76,8 @@ async function fixture(t, options = {}) {
             assert.match(message, /Revise the existing plan/);
             assert.match(message, /Use a more precise instruction/);
             response = JSON.stringify({ tasks: [{ ...plan.tasks[1], instruction: "Create second file precisely" }] });
-          } else response = JSON.stringify(options.independent ? { tasks: plan.tasks.map(task => ({ ...task, dependencies: [], ...(options.overlap ? { allowedPaths: ["a.txt", "b.txt"] } : {}) })) } : plan);
+          } else if (options.manual) response = JSON.stringify({ tasks: plan.tasks.map(task => ({ ...task, criteria: [{ id: "manual", description: "Inspect actual file", proof: { kind: "manual" } }] })) });
+          else response = JSON.stringify(options.independent ? { tasks: plan.tasks.map(task => ({ ...task, dependencies: [], ...(options.overlap ? { allowedPaths: ["a.txt", "b.txt"] } : {}) })) } : plan);
         } else if (launch.role === "worker") {
           const data = JSON.parse(message.slice(message.indexOf("\n") + 1));
           const id = data.task.id;
@@ -369,4 +370,32 @@ test("staged planning preserves discovery and synthesizes the complete plan with
   assert.equal(result.snapshot.budget.spent, 20);
   await f.coordinator.start(true);
   assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+});
+
+test("manual approval resumes a saved candidate without repeating the Worker or reviewing the same revision twice", async t => {
+  const f = await fixture(t, { manual: true, autonomy: "autonomous" });
+  await f.coordinator.proposePlan();
+  const held = await f.coordinator.runUntilBlocked();
+  assert.equal(held.kind, "blocked");
+  assert.match(held.reason, /manual acceptance/);
+  const task = held.snapshot.snapshot.tasks[0];
+  assert.equal(task.status, "held");
+  assert.equal(task.attempts, 1);
+  const approve = revision => f.store.append("run", f.store.get("run").snapshot.sequence, {
+    type: "task.manual-approved", taskId: "a", attemptId: task.attemptId, revision, criterionIds: ["manual"]
+  });
+  assert.throws(() => approve(f.base), /Candidate is not awaiting/);
+  approve(task.candidateRevision);
+  const reopened = new FactorySqliteStore(join(f.workspace.root, "..", "..", "factory.sqlite"));
+  try { assert.equal(reopened.get("run").snapshot.tasks[0].manualApproval.revision, task.candidateRevision); }
+  finally { reopened.close(); }
+  const result = await f.coordinator.step();
+  assert.equal(result.kind, "progress");
+  assert.equal(result.snapshot.snapshot.tasks[0].status, "integrated");
+  assert.equal(result.snapshot.snapshot.tasks[0].attempts, 1);
+  assert.equal(await f.workspace.resultRevision(), task.candidateRevision);
+  assert.deepEqual(f.launches.map(launch => launch.role), ["director", "worker", "judge"]);
+  const next = await f.coordinator.step();
+  assert.equal(next.snapshot.snapshot.tasks[1].status, "held");
+  assert.equal(f.launches.filter(launch => launch.role === "worker").length, 2);
 });

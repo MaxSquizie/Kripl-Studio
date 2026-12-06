@@ -121,6 +121,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(state.phase === "paused" || state.phase === "stopped", "Factory is not paused or stopped");
       ensure(!state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Active attempt requires reconciliation");
       if (state.phase === "stopped" && state.stoppedFrom === "draft") state.phase = "draft";
+      else if (state.phase === "stopped" && state.pendingPlanRevision) state.phase = "paused";
       else {
         ensure(!state.pendingPlanRevision, "Pending plan revision requires owner decision");
         state.phase = "running";

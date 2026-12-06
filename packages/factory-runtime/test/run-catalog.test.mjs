@@ -76,3 +76,22 @@ test("catalog keeps independent runs and document references, hides internal roo
   await assert.rejects(reopened.openWorkspace(id), /explicit host recovery/);
   assert.equal(reopened.get(second.run.snapshot.definition.id).recoveryRequired, false);
 });
+
+test("delete removes only selected fabric and its private workspace, leaving other runs and source intact", async t => {
+  const f = await fixture(t);
+  const first = await f.catalog.create(f.request);
+  const second = await f.catalog.create({ ...f.request, name: "Other" });
+  const id = first.run.snapshot.definition.id;
+  const other = second.run.snapshot.definition.id;
+  const workspace = await f.catalog.openWorkspace(id);
+  await assert.rejects(f.catalog.delete(id, 1), /Stale factory sequence/);
+  assert.equal(f.catalog.list().length, 2);
+  assert.equal(await f.catalog.delete(id, 0), undefined);
+  assert.deepEqual(f.catalog.list().map(run => run.id), [other]);
+  await assert.rejects(import("node:fs/promises").then(fs => fs.stat(workspace.root)), /ENOENT/);
+  assert.equal(await (await f.catalog.openWorkspace(other)).resultRevision(), f.request.baseRevision);
+  assert.equal(await FactoryGitWorkspaceForTest(f.source), f.request.baseRevision);
+});
+async function FactoryGitWorkspaceForTest(source) {
+  return execFileSync("git", ["rev-parse", "HEAD"], { cwd: source, encoding: "utf8" }).trim();
+}

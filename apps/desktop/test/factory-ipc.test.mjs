@@ -74,12 +74,14 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   let quarantined = false;
   let requestedPause = false;
   let confirmedManually = false;
+  let deleteConfirmed = false;
   const confirmationModes = [];
   const sleepModes = [];
   const service = await FactoryDesktopService.open({
     storageRoot: join(root, "factory"),
     isKnownProject: path => path === source,
     pickDocuments: async () => [],
+    approveDelete: async name => { assert.equal(name, "Run"); return deleteConfirmed; },
     execution: {
       async probeModel(model) {
         assert.equal(admitted, true);
@@ -119,6 +121,9 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
                 assert.equal(service.respondInteraction(id, live.id, "owner-confirm", true).execution.interaction, undefined);
                 assert.throws(() => service.respondInteraction(id, live.id, "owner-confirm", true), /No matching owner confirmation/);
                 return;
+              } else if (launch.role === "judge") {
+                assert.equal(await readFile(join(workspace, "result.txt"), "utf8"), "Implemented");
+                answer = '{"verdict":"accept","findings":[]}';
               } else {
                 assert.equal(launch.role, "worker");
                 assert.match(launch.systemInstruction, /SPECIALIZED-IPC/);
@@ -199,7 +204,26 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   assert.equal(quarantined, false);
   assert.equal(git("status", "--porcelain"), "");
   await assert.rejects(readFile(join(source, "result.txt")), /ENOENT/);
-  assert.equal((await command("stop")).view.run.snapshot.phase, "stopped");
+  const stopped = await command("stop");
+  assert.equal(stopped.view.run.snapshot.phase, "stopped");
+  const resumed = await command("resume");
+  assert.equal(resumed.view.run.snapshot.phase, "running");
+  assert.deepEqual(resumed.view.run.snapshot.tasks, stopped.view.run.snapshot.tasks);
+  assert.deepEqual(resumed.view.run.budget, stopped.view.run.budget);
+  const candidate = resumed.view.run.snapshot.tasks[0];
+  await assert.rejects(command("approve-candidate", { taskId: "task", attemptId: candidate.attemptId, revision: created.run.snapshot.definition.baseRevision }), /Stale or unavailable/);
+  await command("approve-candidate", { taskId: "task", attemptId: candidate.attemptId, revision: candidate.candidateRevision });
+  const completed = await command("run");
+  assert.equal(completed.view.run.snapshot.phase, "completed");
+  assert.equal(completed.view.run.snapshot.tasks[0].attempts, 1);
+  assert.deepEqual(roles, ["director", "worker", "judge"]);
+  assert.equal((await command("delete")).reason, "Deletion cancelled");
+  assert.equal(service.list().length, 1);
+  deleteConfirmed = true;
+  assert.equal((await command("delete")).deleted, true);
+  assert.equal(service.list().length, 0);
+  assert.equal(git("status", "--porcelain"), "");
+  assert.equal(await readFile(join(source, "base.txt"), "utf8"), "base");
 });
 
 test("owner-approved check enables autonomous integration without auto-accepting missing proof", async t => {

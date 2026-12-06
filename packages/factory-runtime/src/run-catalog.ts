@@ -1,0 +1,175 @@
+import type { FactoryAutonomy, FactoryCreateRequest, FactoryDocument, FactoryModelProfile, FactoryResourceGroup, FactoryRole, FactoryRoleSettings, FactoryRunConfiguration, FactoryRunSummary, FactoryRunView } from "@kripl/core";
+import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { FactoryDocumentStore } from "./document-store.js";
+import { FactoryGitWorkspace } from "./git-workspace.js";
+import { FactoryModelPool } from "./model-pool.js";
+import type { FactorySqliteStore } from "./sqlite-store.js";
+
+const ROLES = ["director", "worker", "judge", "researcher"] as const;
+const CAPABILITIES = ["tools", "images", "structured-output"] as const;
+
+function ensure(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function record(value: unknown): Record<string, unknown> {
+  ensure(value && typeof value === "object" && !Array.isArray(value), "Expected configuration object");
+  return value as Record<string, unknown>;
+}
+
+function str(value: unknown, max: number): string {
+  ensure(typeof value === "string" && value.trim().length > 0 && value.length <= max && !value.includes("\0"), "Invalid configuration text");
+  return value;
+}
+
+function identifier(value: unknown): string {
+  const text = str(value, 128);
+  ensure(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(text), "Invalid configuration identifier");
+  return text;
+}
+
+function integer(value: unknown, min: number, max: number): number {
+  ensure(typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max, "Invalid configuration limit");
+  return value;
+}
+
+function list(value: unknown, max: number): unknown[] {
+  ensure(Array.isArray(value) && value.length <= max, "Invalid configuration list");
+  return value;
+}
+
+function roleSettings(value: unknown, models: FactoryModelProfile[], role: FactoryRole): FactoryRoleSettings {
+  const config = record(value);
+  const modelId = config.modelId === undefined ? undefined : identifier(config.modelId);
+  ensure(models.some(model => (!modelId || model.id === modelId) && model.roles.includes(role) && model.capabilities.includes("tools")), "No eligible model for " + role);
+  return {
+    ...(modelId ? { modelId } : {}),
+    reservationTokens: integer(config.reservationTokens, 1, 1_000_000_000_000),
+    timeoutMs: integer(config.timeoutMs, 1, 30 * 60 * 1000),
+    ...(config.additionalInstructions === undefined ? {} : { additionalInstructions: str(config.additionalInstructions, 32768) })
+  };
+}
+
+export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest {
+  const request = record(value);
+  const repositoryPath = str(request.repositoryPath, 32768);
+  ensure(isAbsolute(repositoryPath), "Repository path must be absolute");
+  const baseRevision = str(request.baseRevision, 64);
+  ensure(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseRevision), "Expected exact base revision");
+  ensure(request.autonomy === "autonomous" || request.autonomy === "plan-first" || request.autonomy === "strict-plan", "Invalid autonomy");
+  const documents: FactoryDocument[] = list(request.documents, 32).map(value => {
+    const item = record(value);
+    const hash = str(item.digest, 64);
+    ensure(/^[a-f0-9]{64}$/.test(hash), "Invalid document digest");
+    ensure(item.purpose === "requirement" || item.purpose === "reference" || item.purpose === "artifact", "Invalid document purpose");
+    return { id: identifier(item.id), name: str(item.name, 512), digest: hash, purpose: item.purpose };
+  });
+  const limits = record(request.limits);
+  const totalTokens = integer(limits.totalTokens, 1, 1_000_000_000_000);
+  const perTaskTokens = limits.perTaskTokens === undefined ? undefined : integer(limits.perTaskTokens, 1, totalTokens);
+  const models: FactoryModelProfile[] = list(request.models, 32).map(value => {
+    const model = record(value);
+    const connection = record(model.connection);
+    ensure(connection.server === undefined || connection.server === "lm-studio" || connection.server === "unsloth", "Invalid model server");
+    const endpoint = str(connection.endpoint, 2048);
+    const url = new URL(endpoint);
+    ensure(["http:", "https:"].includes(url.protocol) && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
+      !url.username && !url.password && !url.search && !url.hash && /\/v1\/?$/.test(url.pathname), "Expected explicit local OpenAI-compatible endpoint");
+    const roles = list(model.roles, ROLES.length).map(role => {
+      ensure(ROLES.includes(role as typeof ROLES[number]), "Invalid model role");
+      return role as typeof ROLES[number];
+    });
+    const capabilities = list(model.capabilities, CAPABILITIES.length).map(capability => {
+      ensure(CAPABILITIES.includes(capability as typeof CAPABILITIES[number]), "Invalid model capability");
+      return capability as typeof CAPABILITIES[number];
+    });
+    ensure(new Set(roles).size === roles.length && new Set(capabilities).size === capabilities.length, "Duplicate role or capability");
+    return {
+      id: identifier(model.id), connection: { endpoint: endpoint.replace(/\/+$/, ""), modelId: str(connection.modelId, 512), server: connection.server === "unsloth" ? "unsloth" : "lm-studio" },
+      resourceGroup: identifier(model.resourceGroup), maxConcurrent: integer(model.maxConcurrent, 1, 32), roles, capabilities
+    };
+  });
+  const resourceGroups: FactoryResourceGroup[] = list(request.resourceGroups, 32).map(value => {
+    const group = record(value);
+    return { id: identifier(group.id), maxConcurrent: integer(group.maxConcurrent, 1, 32) };
+  });
+  new FactoryModelPool(models, resourceGroups);
+  const coordinator = record(request.coordinator);
+  const roles = record(coordinator.roles);
+  const approvedCheckIds = list(coordinator.approvedCheckIds, 128).map(identifier);
+  ensure(new Set(approvedCheckIds).size === approvedCheckIds.length, "Duplicate approved check ID");
+  const roleConfigs = {
+    director: roleSettings(roles.director, models, "director"),
+    worker: roleSettings(roles.worker, models, "worker"),
+    judge: roleSettings(roles.judge, models, "judge")
+  };
+  ensure(Object.values(roleConfigs).every(role => role.reservationTokens <= totalTokens) &&
+    (perTaskTokens === undefined || roleConfigs.worker.reservationTokens <= perTaskTokens && roleConfigs.judge.reservationTokens <= perTaskTokens), "Role reservation exceeds budget");
+  return {
+    name: str(request.name, 256), repositoryPath, baseRevision, objective: str(request.objective, 65536), autonomy: request.autonomy as FactoryAutonomy,
+    documents, limits: { totalTokens, ...(perTaskTokens === undefined ? {} : { perTaskTokens }) },
+    models, resourceGroups,
+    coordinator: { approvedCheckIds, roles: roleConfigs, maxPlanRepairs: integer(coordinator.maxPlanRepairs, 0, 3) }
+  };
+}
+
+export class FactoryRunCatalog {
+  private readonly recovered = new Set<string>();
+
+  constructor(
+    private readonly store: FactorySqliteStore,
+    private readonly storageRoot: string,
+    private readonly documents: FactoryDocumentStore
+  ) {}
+
+  async create(value: unknown): Promise<FactoryRunView> {
+    const request = parseFactoryCreateRequest(value);
+    await this.documents.context(request.documents);
+    const workspace = await FactoryGitWorkspace.create(request.repositoryPath, this.storageRoot, request.baseRevision);
+    const id = randomUUID();
+    const configuration: FactoryRunConfiguration = {
+      workspaceRoot: workspace.root, models: request.models, resourceGroups: request.resourceGroups, coordinator: request.coordinator
+    };
+    this.store.create({
+      id, name: request.name, repositoryPath: request.repositoryPath, baseRevision: request.baseRevision,
+      objective: request.objective, autonomy: request.autonomy, documents: request.documents
+    }, request.limits, configuration);
+    this.recovered.add(id);
+    return this.get(id);
+  }
+
+  get(id: string): FactoryRunView {
+    const run = this.store.get(id);
+    const config = this.store.configuration(id);
+    return {
+      run,
+      configuration: config ? { models: config.models, resourceGroups: config.resourceGroups, coordinator: config.coordinator } : null,
+      recoveryRequired: !config || (!this.recovered.has(id) && (run.snapshot.phase === "running" || run.snapshot.phase === "paused" || run.budget.reserved > 0 || Boolean(this.store.pendingIntegration(id))))
+    };
+  }
+
+  list(): FactoryRunSummary[] {
+    return this.store.listIds().map(id => {
+      const view = this.get(id);
+      const { definition, phase, sequence } = view.run.snapshot;
+      return { id, name: definition.name, repositoryPath: definition.repositoryPath, phase, sequence, recoveryRequired: view.recoveryRequired };
+    });
+  }
+
+  async openWorkspace(id: string): Promise<FactoryGitWorkspace> {
+    const view = this.get(id);
+    ensure(!view.recoveryRequired, "Factory requires explicit host recovery");
+    const config = this.store.configuration(id);
+    ensure(config, "Factory configuration missing");
+    const workspace = await FactoryGitWorkspace.reopen(config.workspaceRoot, this.storageRoot, view.run.snapshot.definition.baseRevision);
+    ensure(await workspace.resultRevision() === this.store.expectedResultRevision(id), "Factory Git head requires reconciliation");
+    return workspace;
+  }
+
+  async readDocument(runId: string, documentId: string) {
+    const document = this.store.get(runId).snapshot.definition.documents.find(item => item.id === documentId);
+    ensure(document, "Unknown factory document");
+    return this.documents.read(document);
+  }
+}

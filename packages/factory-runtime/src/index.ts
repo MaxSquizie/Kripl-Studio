@@ -6,3 +6,5 @@ export * from "./gate-runner.js";
 export * from "./role-contracts.js";
 export * from "./agent-turn.js";
 export * from "./coordinator.js";
+export * from "./document-store.js";
+export * from "./run-catalog.js";

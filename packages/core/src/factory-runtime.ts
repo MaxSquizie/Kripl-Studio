@@ -192,3 +192,36 @@ export interface FactoryRunConfiguration {
   resourceGroups: FactoryResourceGroup[];
   coordinator: FactoryCoordinatorSettings;
 }
+
+export interface FactoryDocumentText {
+  document: FactoryDocument;
+  text: string;
+}
+
+export interface FactoryCreateRequest {
+  name: string;
+  repositoryPath: string;
+  baseRevision: string;
+  objective: string;
+  autonomy: FactoryAutonomy;
+  documents: FactoryDocument[];
+  limits: FactoryBudgetLimits;
+  models: FactoryModelProfile[];
+  resourceGroups: FactoryResourceGroup[];
+  coordinator: FactoryCoordinatorSettings;
+}
+
+export interface FactoryRunSummary {
+  id: string;
+  name: string;
+  repositoryPath: string;
+  phase: FactoryPhase;
+  sequence: number;
+  recoveryRequired: boolean;
+}
+
+export interface FactoryRunView {
+  run: FactoryStoredRun;
+  configuration: Omit<FactoryRunConfiguration, "workspaceRoot"> | null;
+  recoveryRequired: boolean;
+}

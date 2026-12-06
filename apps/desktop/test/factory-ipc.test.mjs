@@ -73,6 +73,7 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   let admitted = false;
   let quarantined = false;
   let requestedPause = false;
+  let confirmedManually = false;
   const confirmationModes = [];
   const sleepModes = [];
   const service = await FactoryDesktopService.open({
@@ -108,8 +109,17 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
             async send(input) {
               sent = input.text;
               listener({ type: "agent.status", status: "running" });
-              if (launch.role === "director") answer = JSON.stringify({ tasks: [task] });
-              else {
+              if (launch.role === "director") {
+                answer = JSON.stringify({ tasks: [task] });
+                listener({ type: "agent.interaction", request: { id: "owner-confirm", kind: "confirm", title: "Factory permission", message: "Read base.txt" } });
+                await new Promise(resolve => setImmediate(resolve));
+                const live = service.get(id).execution;
+                assert.equal(live.interaction.id, "owner-confirm");
+                assert.throws(() => service.respondInteraction(id, live.id, "stale", true), /No matching owner confirmation/);
+                assert.equal(service.respondInteraction(id, live.id, "owner-confirm", true).execution.interaction, undefined);
+                assert.throws(() => service.respondInteraction(id, live.id, "owner-confirm", true), /No matching owner confirmation/);
+                return;
+              } else {
                 assert.equal(launch.role, "worker");
                 assert.match(launch.systemInstruction, /SPECIALIZED-IPC/);
                 const live = service.get(id).execution;
@@ -122,6 +132,12 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
                 await writeFile(join(workspace, "result.txt"), "Implemented");
                 answer = "Done";
               }
+              listener({ type: "agent.usage", totalTokens: 10 });
+              listener({ type: "agent.status", status: "ready" });
+            },
+            async respondToInteraction(response) {
+              assert.deepEqual(response, { id: "owner-confirm", confirmed: true });
+              confirmedManually = true;
               listener({ type: "agent.usage", totalTokens: 10 });
               listener({ type: "agent.status", status: "ready" });
             },
@@ -146,8 +162,9 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   const command = (kind, extra = {}) => service.command(id, { kind, expectedSequence: service.get(id).run.snapshot.sequence, ...extra });
   await assert.rejects(command("plan", { expectedSequence: 99 }), /Stale factory sequence/);
   assert.equal(created.run.snapshot.autoConfirmRequests, undefined);
-  await assert.rejects(command("auto-confirm", { enabled: "yes" }), /Invalid confirmation policy/);
+  assert.throws(() => command("auto-confirm", { enabled: "yes" }), /Invalid confirmation policy/);
   const planned = await command("plan");
+  assert.equal(confirmedManually, true);
   assert.equal(planned.view.run.snapshot.phase, "draft");
   assert.equal(planned.view.run.snapshot.tasks.length, 1);
   const named = await command("save-worker", { worker: { name: "Specialist", assignment: "manual", modelId: "local", additionalInstructions: "SPECIALIZED-IPC" } });

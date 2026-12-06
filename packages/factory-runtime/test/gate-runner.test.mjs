@@ -72,3 +72,11 @@ test("invalid registry entries and repeated criteria are rejected before executi
   const runner = new FactoryGateRunner([]);
   await assert.rejects(runner.run(workspace, task([criterion("same", "x"), criterion("same", "y")]), candidate.revision), /Duplicate or empty/);
 });
+
+test("owner policy revocation prevents approved command execution", async t => {
+  const { workspace, candidate } = await fixture(t);
+  const runner = new FactoryGateRunner([check("verify", "process.exit(0)")], () => false);
+  const report = await runner.run(workspace, task([criterion("a", "verify")]), candidate.revision);
+  assert.equal(report.evidence.results[0].status, "unavailable");
+  assert.equal(report.checks[0].reason, "policy-denied");
+});

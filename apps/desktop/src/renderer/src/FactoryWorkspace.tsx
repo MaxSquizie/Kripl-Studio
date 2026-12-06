@@ -228,8 +228,8 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const phase = snapshot?.phase;
   const execution = view?.execution;
   const activity = execution?.activity;
-  const editableChecks = Boolean(snapshot && phase === "draft" && !snapshot.tasks.length && !disabled);
   const disabled = Boolean(busy || execution || view?.recoveryRequired);
+  const editableChecks = Boolean(snapshot && phase === "draft" && !snapshot.tasks.length && !disabled);
   const workers = [...new Set(changes.map(change => change.workerId))];
   const roster = view?.workers ?? [];
   const editableWorkers = Boolean(snapshot && !creating && !disabled && phase !== "completed" && phase !== "stopped" && !snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)));
@@ -283,7 +283,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
           <span className="factory-toolbar-title">{detail ? detail.title : creating ? "New fabric" : snapshot?.definition.name ?? "Factory"}</span>
           {detail ? <button className="icon-button" title="Close detail" onClick={() => { detailVersion.current++; setDetail(null); }}>×</button> : snapshot && !creating && <div className="factory-actions">
             {(busy || execution) && <span className="factory-busy" title={execution?.control ? "Waiting for current task to finish" : undefined}>{execution?.control === "pause" ? "Pausing" : execution?.control === "stop" ? "Stopping" : execution?.kind === "run" ? "Running" : busy || execution?.kind}…</span>}
-            {phase === "draft" && snapshot.tasks.length === 0 && snapshot.definition.autonomy !== "strict-plan" && <button disabled={disabled} onClick={() => command(snapshot.definition.autonomy === "autonomous" ? "run" : "plan")}>{snapshot.definition.autonomy === "autonomous" ? "Run" : "Plan"}</button>}
+            {phase === "draft" && snapshot.tasks.length === 0 && snapshot.definition.autonomy !== "strict-plan" && <button disabled={disabled || Boolean(checkEditor)} onClick={() => command(snapshot.definition.autonomy === "autonomous" ? "run" : "plan")}>{snapshot.definition.autonomy === "autonomous" ? "Run" : "Plan"}</button>}
             {phase === "draft" && snapshot.tasks.length > 0 && <button disabled={disabled} onClick={() => command("approve")}>Approve plan</button>}
             {(phase === "running" || execution?.kind === "run") && <>{execution?.kind !== "run" && <button disabled={disabled} onClick={() => command("run")}>Run</button>}<button disabled={execution?.kind === "run" ? Boolean(execution.control) : disabled} title="Pause after current task" onClick={() => execution?.kind === "run" ? controlExecution("pause") : command("pause")}>Ⅱ</button></>}
             {phase === "paused" && <button disabled={disabled} onClick={() => command("resume")}>Resume</button>}

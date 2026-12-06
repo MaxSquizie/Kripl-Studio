@@ -27,7 +27,8 @@ The Git workspace host clones committed source into a private repository without
 - [x] Private Git clone, separate attempt and inspection worktrees, candidate sealing, path-scoped per-file diffs, conflict-safe integration preparation and revision-bound CAS promotion.
 - [x] Approved-command Gate: fresh inspections per check, bounded output and timeout, deduplicated check IDs, fail-closed evidence and mutation detection.
 - [x] Durable integration intent and observed-ref reconciliation; schema v1-to-v2 migration.
-- [ ] Host lifecycle, worktree reopen/cleanup, permission enforcement, descendant process supervision and manual approval evidence.
+- [x] Per-fabric scoped auto-confirm policy, live owner confirmation routing, owner-approved Gate command registry and unattended execution power management.
+- [ ] Host lifecycle, worktree cleanup, descendant process supervision and manual acceptance evidence.
 - [x] Versioned role instructions, strict plan/review JSON contracts, graph/scope/check-ID validation, generic fresh-session AgentRuntime turn executor.
 - [x] Sequential coordinator: autonomous/plan-first/strict-plan initiation, bounded JSON repairs, worker dispatch, independent gate and judge, re-verification of integration, retry feedback, shared model lease and token reservation lifecycle.
 - [x] Restricted Pi host: fresh private sessions, explicit extension allowlist, role-specific tools and task write scopes.

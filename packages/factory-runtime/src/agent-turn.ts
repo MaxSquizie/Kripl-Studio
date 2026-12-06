@@ -74,17 +74,19 @@ export class FactoryAgentTurnExecutor {
         }
         pendingInteraction = true;
         const request = event.request;
-        void this.confirm(request, interactions.signal).then(async confirmed => {
+        const confirm = this.confirm;
+        void Promise.resolve().then(() => confirm(request, interactions.signal)).then(async confirmed => {
           if (settled || interactions.signal.aborted) return;
           if (confirmed === null) {
             reason = "Owner interaction expired or cancelled";
             finish("blocked");
             return;
           }
+          pendingInteraction = false;
           await runtime.respondToInteraction({ id: request.id, confirmed });
         }).catch(() => {
           if (!settled) { reason = "Owner interaction failed"; finish("blocked"); }
-        }).finally(() => { pendingInteraction = false; });
+        });
       } else if (event.type === "agent.usage") {
         if (typeof event.totalTokens !== "number" || !Number.isSafeInteger(event.totalTokens) || event.totalTokens <= 0 ||
             !Number.isSafeInteger(tokens + event.totalTokens)) invalidUsage = true;

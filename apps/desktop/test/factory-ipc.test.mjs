@@ -73,6 +73,8 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   let admitted = false;
   let quarantined = false;
   let requestedPause = false;
+  const confirmationModes = [];
+  const sleepModes = [];
   const service = await FactoryDesktopService.open({
     storageRoot: join(root, "factory"),
     isKnownProject: path => path === source,
@@ -83,14 +85,16 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
         assert.equal(model.connection.endpoint, "http://127.0.0.1:1234/v1");
         return true;
       },
-      async withInference(operation) {
+      async withInference(operation, keepAwake) {
+        sleepModes.push(keepAwake);
         assert.equal(admitted, false);
         admissions++;
         admitted = true;
         try { return await operation(); } finally { admitted = false; }
       },
       onUnconfirmedTermination() { quarantined = true; },
-      createHost() {
+      createHost(_runId, autoConfirmRequests) {
+        confirmationModes.push(autoConfirmRequests);
         return { async create(launch) {
           assert.equal(admitted, true);
           roles.push(launch.role);
@@ -141,6 +145,8 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   const id = created.run.snapshot.definition.id;
   const command = (kind, extra = {}) => service.command(id, { kind, expectedSequence: service.get(id).run.snapshot.sequence, ...extra });
   await assert.rejects(command("plan", { expectedSequence: 99 }), /Stale factory sequence/);
+  assert.equal(created.run.snapshot.autoConfirmRequests, undefined);
+  await assert.rejects(command("auto-confirm", { enabled: "yes" }), /Invalid confirmation policy/);
   const planned = await command("plan");
   assert.equal(planned.view.run.snapshot.phase, "draft");
   assert.equal(planned.view.run.snapshot.tasks.length, 1);
@@ -152,6 +158,8 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   assert.equal((await command("approve")).view.run.snapshot.phase, "running");
   assert.equal((await command("pause")).view.run.snapshot.phase, "paused");
   assert.equal((await command("resume")).view.run.snapshot.phase, "running");
+  const auto = await command("auto-confirm", { enabled: true });
+  assert.equal(auto.view.run.snapshot.autoConfirmRequests, true);
   const executed = await command("run");
   assert.equal(requestedPause, true);
   assert.equal(executed.view.run.snapshot.phase, "paused");
@@ -167,6 +175,10 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   await assert.rejects(service.fileDiff(id, "unknown", "result.txt"), /Unknown submitted attempt/);
   assert.deepEqual(roles, ["director", "worker"]);
   assert.equal(admissions, 2);
+  assert.deepEqual(sleepModes, [false, true]);
+  assert.deepEqual(confirmationModes.filter(Boolean), [true]);
+  assert.equal(service.get(id).run.snapshot.autoConfirmRequests, true);
+  assert.equal((await command("auto-confirm", { enabled: false })).view.run.snapshot.autoConfirmRequests, false);
   assert.equal(quarantined, false);
   assert.equal(git("status", "--porcelain"), "");
   await assert.rejects(readFile(join(source, "result.txt")), /ENOENT/);

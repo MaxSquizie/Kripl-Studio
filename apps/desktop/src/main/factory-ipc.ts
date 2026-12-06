@@ -250,7 +250,7 @@ export class FactoryDesktopService {
                 if (live.control) break;
                 models.setAvailable(model.id, await execution.probeModel(model).catch(() => false));
               }
-              if (kind === "run" && snapshot.phase === "draft" && snapshot.definition.autonomy === "autonomous") {
+              if (kind === "run" && snapshot.phase === "draft" && snapshot.definition.autonomy === "autonomous" && !live.control) {
                 const planned = snapshot.tasks.length ? { kind: "progress" } : await coordinator.proposePlan();
                 if (planned.kind !== "progress") return { view: this.catalog.get(id), reason: "Automatic planning did not complete" };
                 if (this.store.get(id).snapshot.phase === "draft" && !live.control) await coordinator.start();
@@ -258,7 +258,7 @@ export class FactoryDesktopService {
               const result = kind === "plan" ? await coordinator.proposePlan() : kind === "step" ? await coordinator.step() : await coordinator.runUntilBlocked(100, () => Boolean(live.control));
               if (live.control && !turns.hasUnconfirmedTermination && !this.store.pendingIntegration(id)) {
                 const state = this.store.get(id);
-                if (state.snapshot.phase === "running" && !state.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status))) {
+                if ((state.snapshot.phase === "running" || (state.snapshot.phase === "draft" && live.control === "stop")) && !state.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status))) {
                   this.store.append(id, state.snapshot.sequence, { type: live.control === "pause" ? "run.paused" : "run.stopped" });
                   return { view: this.catalog.get(id), reason: live.control === "pause" ? "Paused at task boundary" : "Stopped at task boundary" };
                 }

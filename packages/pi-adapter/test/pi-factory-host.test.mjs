@@ -31,7 +31,7 @@ test("factory RPC arguments and environment opt into restricted mode without aff
   assert.equal(env.KRIPL_TOOL_BRIDGE_TOKEN, undefined);
 });
 
-test("restricted real Pi worker can write only assigned paths and Judge has read-only tools", { timeout: 90000 }, async t => {
+test("auto-confirmed real Pi worker can write only assigned paths and Judge has read-only tools", { timeout: 90000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "kripl-pi-factory-"));
   const workspace = join(root, "workspace");
   await mkdir(join(workspace, ".pi", "extensions"), { recursive: true });
@@ -70,7 +70,7 @@ test("restricted real Pi worker can write only assigned paths and Judge has read
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const host = new PiFactoryAgentHost({ storageRoot: join(root, "sessions"), permissionPolicy: policy });
+  const host = new PiFactoryAgentHost({ storageRoot: join(root, "sessions"), permissionPolicy: { ...policy, rules: { ...policy.rules, "filesystem.write.workspace": "ask" } }, autoConfirmRequests: true });
   const model = { id: "fixture", connection: { endpoint: "http://127.0.0.1:" + server.address().port + "/v1", modelId: "fixture" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["worker", "judge"], capabilities: ["tools"] };
   const agents = [];
   t.after(async () => {

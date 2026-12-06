@@ -53,6 +53,11 @@ function runtime(mode = "normal") {
       emit({ type: "agent.usage", ...(mode === "unknown" ? {} : { totalTokens: 5 }) });
       emit({ type: "agent.status", status: "ready" });
     },
+    async respondToInteraction(response) {
+      assert.deepEqual(response, { id: "i", confirmed: true });
+      emit({ type: "agent.usage", totalTokens: 7 });
+      emit({ type: "agent.status", status: "ready" });
+    },
     async getSessionSnapshot() { return { sessionId: "s", messageCount: sent ? 2 : 0, messages: sent ? [{ role: "user", text: "prompt" }, { role: "assistant", text: "result" }] : [] }; },
     async dispose() { disposed = true; if (mode === "dispose-fail") throw Error("not terminated"); },
     subscribe(fn) { listener = fn; return () => { listener = () => {}; }; },
@@ -81,4 +86,33 @@ test("unknown usage, permission requests, timeout and unconfirmed termination fa
     assert.equal(result.status, mode === "unknown" ? "completed" : mode === "interaction" ? "blocked" : "failed");
     assert.equal(result.terminated, mode !== "dispose-fail");
   }
+});
+
+test("owner confirmation resumes the same agent turn", async () => {
+  const agent = runtime("interaction");
+  const runner = new FactoryAgentTurnExecutor({ async create() { return agent; } }, undefined, async (question, signal) => {
+    assert.equal(question.id, "i");
+    assert.equal(signal.aborted, false);
+    return true;
+  });
+  assert.deepEqual(await runner.run(request), { status: "completed", text: "result", totalTokens: 7, terminated: true });
+});
+
+test("expired owner request cannot respond to a disposed agent", async () => {
+  const agent = runtime("interaction");
+  let resolve;
+  let signal;
+  let responded = false;
+  agent.respondToInteraction = async () => { responded = true; };
+  const runner = new FactoryAgentTurnExecutor({ async create() { return agent; } }, undefined, (_question, abortSignal) => {
+    signal = abortSignal;
+    return new Promise(done => { resolve = done; });
+  });
+  const result = await runner.run({ ...request, timeoutMs: 30 });
+  assert.equal(result.status, "failed");
+  assert.equal(result.terminated, true);
+  assert.equal(signal.aborted, true);
+  resolve(true);
+  await new Promise(done => setImmediate(done));
+  assert.equal(responded, false);
 });

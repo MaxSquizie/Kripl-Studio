@@ -1,3 +1,4 @@
+import type { FactoryDesktopApi } from "@kripl/core";
 import type { AgentEvent, AgentStatus, AttachedFile, AgentInteractionResponse, AgentSessionSearchHit, AgentSessionInfo, AgentSessionSnapshot, AgentSessionSummary, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, LocalModelConnection, LocalModelCredentialStatus, LocalModelSelection, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
 
 declare module "*.png" {
@@ -14,7 +15,7 @@ interface ActionResult {
 
 declare global {
   interface Window {
-    kripl: {
+    kripl: FactoryDesktopApi & {
       getAppInfo(): Promise<{
         name: string;
         version: string;

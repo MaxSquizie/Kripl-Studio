@@ -1,7 +1,14 @@
+import type { FactoryDesktopApi, FactoryCreateRequest, FactoryDocument } from "@kripl/core";
 import type { AgentEvent, AgentStatus, AttachedFile, AgentInteractionResponse, AgentSessionInfo, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, LocalModelConnection, LocalModelCredentialStatus, LocalModelSelection, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 const IPC = {
+  factoryList: "kripl:factory-list",
+  factoryGet: "kripl:factory-get",
+  factoryBase: "kripl:factory-base",
+  factoryCreate: "kripl:factory-create",
+  factoryPickDocuments: "kripl:factory-pick-documents",
+  factoryReadDocument: "kripl:factory-read-document",
   appInfo: "kripl:app-info",
   windowMinimize: "kripl:window-minimize",
   windowToggleMaximize: "kripl:window-toggle-maximize",
@@ -75,7 +82,17 @@ interface ActionResult {
   error?: string;
 }
 
+const factoryApi: FactoryDesktopApi = {
+  listFactoryRuns: () => ipcRenderer.invoke(IPC.factoryList),
+  getFactoryRun: (id: string) => ipcRenderer.invoke(IPC.factoryGet, id),
+  getFactoryBaseRevision: (repositoryPath: string) => ipcRenderer.invoke(IPC.factoryBase, repositoryPath),
+  createFactoryRun: (request: FactoryCreateRequest) => ipcRenderer.invoke(IPC.factoryCreate, request),
+  pickFactoryDocuments: (purpose: FactoryDocument["purpose"]) => ipcRenderer.invoke(IPC.factoryPickDocuments, purpose),
+  readFactoryDocument: (runId: string, documentId: string) => ipcRenderer.invoke(IPC.factoryReadDocument, runId, documentId)
+};
+
 const api = {
+  ...factoryApi,
   getAppInfo: () =>
     ipcRenderer.invoke(IPC.appInfo) as Promise<{
       name: string;

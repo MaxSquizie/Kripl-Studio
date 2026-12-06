@@ -225,3 +225,12 @@ export interface FactoryRunView {
   configuration: Omit<FactoryRunConfiguration, "workspaceRoot"> | null;
   recoveryRequired: boolean;
 }
+
+export interface FactoryDesktopApi {
+  listFactoryRuns(): Promise<FactoryRunSummary[]>;
+  getFactoryRun(id: string): Promise<FactoryRunView>;
+  getFactoryBaseRevision(repositoryPath: string): Promise<string>;
+  createFactoryRun(request: FactoryCreateRequest): Promise<FactoryRunView>;
+  pickFactoryDocuments(purpose: FactoryDocument["purpose"]): Promise<FactoryDocument[]>;
+  readFactoryDocument(runId: string, documentId: string): Promise<FactoryDocumentText>;
+}

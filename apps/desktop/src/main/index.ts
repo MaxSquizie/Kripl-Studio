@@ -20,6 +20,7 @@ import { ToolBridgeServer } from "./tool-bridge.js";
 import { LocalModelCredentialStore, localModelConnectionKey, parseLocalModelConnection } from "./local-model-credentials.js";
 import { generateLocalSessionTitle as generateSessionTitle, resolveLocalModel, type ConnectedLocalModel } from "./local-model-requests.js";
 import { AgentOperationQueue } from "./agent-operation-queue.js";
+import { FactoryDesktopService } from "./factory-ipc.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 
@@ -44,6 +45,12 @@ function diagMain(line: string): void {
 }
 
 const IPC = {
+  factoryList: "kripl:factory-list",
+  factoryGet: "kripl:factory-get",
+  factoryBase: "kripl:factory-base",
+  factoryCreate: "kripl:factory-create",
+  factoryPickDocuments: "kripl:factory-pick-documents",
+  factoryReadDocument: "kripl:factory-read-document",
   appInfo: "kripl:app-info",
   pickWorkspace: "kripl:pick-workspace",
   desktopBootstrap: "kripl:desktop-bootstrap",
@@ -173,6 +180,18 @@ const workspaceRuntime = new LocalWorkspaceRuntime();
 const terminalRuntime = new PtyTerminalRuntime();
 let desktopStateStore: JsonDesktopStateStore | undefined;
 let localModelCredentials: LocalModelCredentialStore | undefined;
+let factoryService: Promise<FactoryDesktopService> | undefined;
+
+function requireFactoryService(): Promise<FactoryDesktopService> {
+  return factoryService ??= FactoryDesktopService.open({
+    storageRoot: join(app.getPath("userData"), "factory"),
+    isKnownProject: path => workspaceRuntime.descriptor()?.path === path || requireDesktopStateStore().snapshot().recentProjects.some(project => project.path === path),
+    pickDocuments: async () => {
+      const result = await dialog.showOpenDialog({ title: "Attach factory documents", properties: ["openFile", "multiSelections"], filters: [{ name: "Text documents", extensions: ["txt", "md", "json", "jsonl", "yaml", "yml", "toml", "csv", "tsv", "xml", "ini", "log", "py", "ts", "tsx", "js", "jsx", "c", "h", "cpp", "rs", "go", "java", "sql"] }] });
+      return result.canceled ? [] : result.filePaths;
+    }
+  }).catch(error => { factoryService = undefined; throw error; });
+}
 
 function requireLocalModelCredentials(): LocalModelCredentialStore {
   return localModelCredentials ??= new LocalModelCredentialStore(
@@ -1018,6 +1037,13 @@ function registerWindowControls(window: BrowserWindow): void {
 }
 
 function registerIpc(): void {
+  ipcMain.handle(IPC.factoryList, async () => (await requireFactoryService()).list());
+  ipcMain.handle(IPC.factoryGet, async (_event, id: unknown) => (await requireFactoryService()).get(id));
+  ipcMain.handle(IPC.factoryBase, async (_event, path: unknown) => (await requireFactoryService()).baseRevision(path));
+  ipcMain.handle(IPC.factoryCreate, async (_event, request: unknown) => (await requireFactoryService()).create(request));
+  ipcMain.handle(IPC.factoryPickDocuments, async (_event, purpose: unknown) => (await requireFactoryService()).pick(purpose));
+  ipcMain.handle(IPC.factoryReadDocument, async (_event, runId: unknown, documentId: unknown) => (await requireFactoryService()).read(runId, documentId));
+
   // Actions from the themed tray menu window.
   ipcMain.handle(IPC.trayMenuAction, (_event, action: unknown): void => {
     if (action === "show") showMainWindow();

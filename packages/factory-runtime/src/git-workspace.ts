@@ -170,6 +170,13 @@ export class FactoryGitWorkspace {
     readonly baseRevision: string
   ) {}
 
+  static async resolveBase(sourcePath: string): Promise<string> {
+    const source = await realpath(sourcePath);
+    const root = (await git(source, ["rev-parse", "--show-toplevel"], "/dev/null")).toString("utf8").trim();
+    ensure(relative(source, await realpath(root)) === "", "Expected source repository root");
+    return oid((await git(source, ["rev-parse", "--verify", "HEAD^{commit}"], "/dev/null")).toString("utf8").trim());
+  }
+
   static async create(sourcePath: string, storageRoot: string, baseRevision: string): Promise<FactoryGitWorkspace> {
     oid(baseRevision);
     const source = await realpath(sourcePath);

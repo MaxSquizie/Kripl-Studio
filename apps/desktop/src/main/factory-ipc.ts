@@ -1,12 +1,18 @@
-import type { FactoryCreateRequest, FactoryDocument, FactoryRunView } from "@kripl/core";
-import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest } from "@kripl/factory-runtime";
-import { mkdir } from "node:fs/promises";
+import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile } from "@kripl/core";
+import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
+import { mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 export interface FactoryDesktopServiceOptions {
   storageRoot: string;
   isKnownProject(path: string): boolean;
   pickDocuments(): Promise<string[]>;
+  execution?: {
+    probeModel(model: FactoryModelProfile): Promise<boolean>;
+    createHost(runId: string): FactoryAgentHost;
+    withInference<T>(operation: () => Promise<T>): Promise<T>;
+    onUnconfirmedTermination(): void;
+  };
 }
 
 const MAX_PENDING_DOCUMENTS = 128;
@@ -23,6 +29,24 @@ function identifier(value: unknown): string {
 function purpose(value: unknown): FactoryDocument["purpose"] {
   ensure(value === "requirement" || value === "reference" || value === "artifact", "Invalid document purpose");
   return value;
+}
+
+function parseCommand(value: unknown): FactoryDesktopCommand {
+  ensure(value && typeof value === "object" && !Array.isArray(value), "Invalid factory command");
+  const item = value as Record<string, unknown>;
+  ensure(typeof item.expectedSequence === "number" && Number.isSafeInteger(item.expectedSequence) && item.expectedSequence >= 0, "Invalid factory sequence");
+  const expectedSequence = item.expectedSequence;
+  switch (item.kind) {
+    case "plan": case "approve": case "step": case "pause": case "resume": case "stop":
+      return { kind: item.kind, expectedSequence };
+    case "owner-plan":
+      ensure(typeof item.text === "string" && item.text.length <= 512 * 1024, "Invalid owner plan");
+      return { kind: item.kind, expectedSequence, text: item.text };
+    case "retry":
+      return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId) };
+    default:
+      throw new Error("Unknown factory command");
+  }
 }
 
 export class FactoryDesktopService {
@@ -89,6 +113,64 @@ export class FactoryDesktopService {
 
   read(runId: unknown, documentId: unknown) {
     return this.catalog.readDocument(identifier(runId), identifier(documentId));
+  }
+
+  command(runId: unknown, value: unknown): Promise<FactoryDesktopCommandResult> {
+    const id = identifier(runId);
+    const command = parseCommand(value);
+    return this.serial(async () => {
+      const current = this.catalog.get(id);
+      ensure(!current.recoveryRequired, "Factory requires explicit host recovery");
+      ensure(current.run.snapshot.sequence === command.expectedSequence, "Stale factory sequence");
+      const configuration = this.store.configuration(id);
+      ensure(configuration, "Factory configuration missing");
+      const execution = this.options.execution;
+      ensure(execution, "Factory execution host is unavailable");
+      const lockPath = join(this.options.storageRoot, "execution.lock");
+      const lock = await open(lockPath, "wx", 0o600).catch(() => { throw new Error("Factory execution is locked; another host or interrupted process requires reconciliation"); });
+      let unsafe = false;
+      try {
+        await lock.writeFile(JSON.stringify({ runId: id, pid: process.pid }));
+        await lock.sync();
+        const workspace = await this.catalog.openWorkspace(id);
+        const snapshot = current.run.snapshot;
+        if (command.kind === "pause" || command.kind === "resume" || command.kind === "stop") {
+          ensure(!snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Task is still active; reconcile before changing phase");
+          const type = command.kind === "pause" ? "run.paused" : command.kind === "resume" ? "run.resumed" : "run.stopped";
+          this.store.append(id, command.expectedSequence, { type });
+          return { view: this.catalog.get(id) };
+        }
+        const models = new FactoryModelPool(configuration.models, configuration.resourceGroups);
+        const turns = new FactoryAgentTurnExecutor(execution.createHost(id));
+        const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner([]), models, turns, configuration.coordinator, this.documents);
+        if (command.kind === "owner-plan") {
+          await coordinator.submitOwnerPlan(command.text);
+        } else if (command.kind === "approve") {
+          await coordinator.start(true);
+        } else if (command.kind === "retry") {
+          await coordinator.retry(command.taskId);
+        } else if (command.kind === "plan" || command.kind === "step") {
+          return await execution.withInference(async () => {
+            try {
+              for (const model of configuration.models) {
+                models.setAvailable(model.id, await execution.probeModel(model).catch(() => false));
+              }
+              const result = command.kind === "plan" ? await coordinator.proposePlan() : await coordinator.step();
+              return { view: this.catalog.get(id), ...(result.reason ? { reason: result.reason } : {}) };
+            } finally {
+              if (turns.hasUnconfirmedTermination) {
+                unsafe = true;
+                execution.onUnconfirmedTermination();
+              }
+            }
+          });
+        }
+        return { view: this.catalog.get(id) };
+      } finally {
+        await lock.close();
+        if (!unsafe) await unlink(lockPath);
+      }
+    });
   }
 
   private serial<T>(operation: () => Promise<T>): Promise<T> {

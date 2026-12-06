@@ -1,4 +1,4 @@
-import type { FactoryDesktopApi, FactoryCreateRequest, FactoryDocument } from "@kripl/core";
+import type { FactoryDesktopApi, FactoryCreateRequest, FactoryDocument, FactoryDesktopCommand } from "@kripl/core";
 import type { AgentEvent, AgentStatus, AttachedFile, AgentInteractionResponse, AgentSessionInfo, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, LocalModelConnection, LocalModelCredentialStatus, LocalModelSelection, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 
@@ -9,6 +9,7 @@ const IPC = {
   factoryCreate: "kripl:factory-create",
   factoryPickDocuments: "kripl:factory-pick-documents",
   factoryReadDocument: "kripl:factory-read-document",
+  factoryCommand: "kripl:factory-command",
   appInfo: "kripl:app-info",
   windowMinimize: "kripl:window-minimize",
   windowToggleMaximize: "kripl:window-toggle-maximize",
@@ -88,7 +89,8 @@ const factoryApi: FactoryDesktopApi = {
   getFactoryBaseRevision: (repositoryPath: string) => ipcRenderer.invoke(IPC.factoryBase, repositoryPath),
   createFactoryRun: (request: FactoryCreateRequest) => ipcRenderer.invoke(IPC.factoryCreate, request),
   pickFactoryDocuments: (purpose: FactoryDocument["purpose"]) => ipcRenderer.invoke(IPC.factoryPickDocuments, purpose),
-  readFactoryDocument: (runId: string, documentId: string) => ipcRenderer.invoke(IPC.factoryReadDocument, runId, documentId)
+  readFactoryDocument: (runId: string, documentId: string) => ipcRenderer.invoke(IPC.factoryReadDocument, runId, documentId),
+  commandFactoryRun: (runId: string, command: FactoryDesktopCommand) => ipcRenderer.invoke(IPC.factoryCommand, runId, command)
 };
 
 const api = {

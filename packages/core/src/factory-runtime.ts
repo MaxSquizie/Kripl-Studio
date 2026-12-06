@@ -233,4 +233,15 @@ export interface FactoryDesktopApi {
   createFactoryRun(request: FactoryCreateRequest): Promise<FactoryRunView>;
   pickFactoryDocuments(purpose: FactoryDocument["purpose"]): Promise<FactoryDocument[]>;
   readFactoryDocument(runId: string, documentId: string): Promise<FactoryDocumentText>;
+  commandFactoryRun(runId: string, command: FactoryDesktopCommand): Promise<FactoryDesktopCommandResult>;
+}
+
+export type FactoryDesktopCommand =
+  | { kind: "plan" | "approve" | "step" | "pause" | "resume" | "stop"; expectedSequence: number }
+  | { kind: "owner-plan"; expectedSequence: number; text: string }
+  | { kind: "retry"; expectedSequence: number; taskId: string };
+
+export interface FactoryDesktopCommandResult {
+  view: FactoryRunView;
+  reason?: string;
 }

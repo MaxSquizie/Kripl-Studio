@@ -6,6 +6,7 @@ import { effectivePermissionPolicy, parsePermissionPolicy } from "@kripl/permiss
 import {
   normalizePiSessionMessages,
   PiAgentRuntime,
+  PiFactoryAgentHost,
   PiSessionCatalog
 } from "@kripl/pi-adapter";
 import { PtyTerminalRuntime } from "@kripl/terminal";
@@ -51,6 +52,7 @@ const IPC = {
   factoryCreate: "kripl:factory-create",
   factoryPickDocuments: "kripl:factory-pick-documents",
   factoryReadDocument: "kripl:factory-read-document",
+  factoryCommand: "kripl:factory-command",
   appInfo: "kripl:app-info",
   pickWorkspace: "kripl:pick-workspace",
   desktopBootstrap: "kripl:desktop-bootstrap",
@@ -152,6 +154,31 @@ let nextAgentId = 1;
 const agentIds = new Map<PiAgentRuntime, number>();
 const agentDirectories = new WeakMap<PiAgentRuntime, string>();
 const agentOperations = new AgentOperationQueue();
+let factoryInferenceBusy = false;
+let factoryInferenceQuarantined = false;
+let titleInferenceCount = 0;
+const ordinaryTurns = new Set<PiAgentRuntime>();
+const disposingAgents = new Set<PiAgentRuntime>();
+
+function factoryInferenceUnavailable(): boolean {
+  return factoryInferenceBusy || factoryInferenceQuarantined;
+}
+
+async function withFactoryInference<T>(operation: () => Promise<T>): Promise<T> {
+  await agentOperations.run(async () => {
+    const statusBusy = (status: AgentStatus) => status !== "ready" && status !== "idle" && status !== "stopped";
+    if (factoryInferenceUnavailable() || isQuitting || titleInferenceCount || ordinaryTurns.size || disposingAgents.size ||
+        (activeAgent && statusBusy(activeAgentStatus)) || [...backgroundAgents.values()].some(slot => statusBusy(slot.status))) {
+      throw new Error("Inference is busy or requires reconciliation. Finish existing Agent work first.");
+    }
+    factoryInferenceBusy = true;
+  });
+  try {
+    return await operation();
+  } finally {
+    factoryInferenceBusy = false;
+  }
+}
 function agentIdOf(agent: PiAgentRuntime): number {
   let id = agentIds.get(agent);
   if (id === undefined) {
@@ -186,6 +213,19 @@ function requireFactoryService(): Promise<FactoryDesktopService> {
   return factoryService ??= FactoryDesktopService.open({
     storageRoot: join(app.getPath("userData"), "factory"),
     isKnownProject: path => workspaceRuntime.descriptor()?.path === path || requireDesktopStateStore().snapshot().recentProjects.some(project => project.path === path),
+    execution: {
+      probeModel: async model => {
+        await resolveLocalModel(model.connection, model.connection.modelId, requireLocalModelCredentials());
+        return true;
+      },
+      createHost: runId => new PiFactoryAgentHost({
+        storageRoot: join(app.getPath("userData"), "factory", "sessions", runId),
+        permissionPolicy: effectivePermissionPolicy(requireDesktopStateStore().snapshot().runtime.permissions, "offline"),
+        resolveApiKey: connection => requireLocalModelCredentials().get(connection)
+      }),
+      withInference: withFactoryInference,
+      onUnconfirmedTermination: () => { factoryInferenceQuarantined = true; }
+    },
     pickDocuments: async () => {
       const result = await dialog.showOpenDialog({ title: "Attach factory documents", properties: ["openFile", "multiSelections"], filters: [{ name: "Text documents", extensions: ["txt", "md", "json", "jsonl", "yaml", "yml", "toml", "csv", "tsv", "xml", "ini", "log", "py", "ts", "tsx", "js", "jsx", "c", "h", "cpp", "rs", "go", "java", "sql"] }] });
       return result.canceled ? [] : result.filePaths;
@@ -221,7 +261,13 @@ function agentConnectionDetails(model: ActiveLocalModel | undefined): {
 }
 
 async function disposeAgentRuntime(agent: PiAgentRuntime): Promise<void> {
-  await agent.dispose();
+  disposingAgents.add(agent);
+  try {
+    await agent.dispose();
+    ordinaryTurns.delete(agent);
+  } finally {
+    disposingAgents.delete(agent);
+  }
   const directory = agentDirectories.get(agent);
   if (directory) {
     agentDirectories.delete(agent);
@@ -466,7 +512,14 @@ async function autoNameActiveSession(): Promise<void> {
     const text = firstUser?.text ?? "";
     if (!text.trim()) return;
 
-    const title = await generateSessionTitle(model, text);
+    if (factoryInferenceUnavailable()) return;
+    titleInferenceCount++;
+    let title: string | undefined;
+    try {
+      title = await generateSessionTitle(model, text);
+    } finally {
+      titleInferenceCount--;
+    }
     if (!title) return;
 
     names[pathKey(sessionFile)] = title;
@@ -665,6 +718,11 @@ function forwardAgentEvent(
   agentId?: number
 ): void {
   void contextRuntime.record(event);
+  if (event.type === "agent.status" && (event.status === "ready" || event.status === "stopped")) {
+    for (const agent of ordinaryTurns) {
+      if (agentIds.get(agent) === agentId) ordinaryTurns.delete(agent);
+    }
+  }
 
   // Parked runtimes have their own status handler. Their events may be
   // forwarded to the renderer, but must not change the foreground status.
@@ -1043,6 +1101,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.factoryCreate, async (_event, request: unknown) => (await requireFactoryService()).create(request));
   ipcMain.handle(IPC.factoryPickDocuments, async (_event, purpose: unknown) => (await requireFactoryService()).pick(purpose));
   ipcMain.handle(IPC.factoryReadDocument, async (_event, runId: unknown, documentId: unknown) => (await requireFactoryService()).read(runId, documentId));
+  ipcMain.handle(IPC.factoryCommand, async (_event, runId: unknown, command: unknown) => (await requireFactoryService()).command(runId, command));
 
   // Actions from the themed tray menu window.
   ipcMain.handle(IPC.trayMenuAction, (_event, action: unknown): void => {
@@ -1501,6 +1560,7 @@ function registerIpc(): void {
       event,
       request: unknown
     ): Promise<ActionResult & { agentId?: number; status?: AgentStatus }> => agentOperations.run(async () => {
+    if (factoryInferenceUnavailable()) return { ok: false, error: "Factory is using inference or requires reconciliation." };
     if (!isAgentStartRequest(request)) {
       return { ok: false, error: "Invalid agent start request." };
     }
@@ -1662,7 +1722,8 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle(IPC.agentSend, async (_event, message: unknown): Promise<ActionResult> => {
+  ipcMain.handle(IPC.agentSend, async (_event, message: unknown): Promise<ActionResult> => agentOperations.run(async () => {
+    if (factoryInferenceUnavailable()) return { ok: false, error: "Factory is using inference or requires reconciliation." };
     if (typeof message !== "string" || !message.trim() || message.length > 1_000_000) {
       return { ok: false, error: "Invalid agent message." };
     }
@@ -1676,6 +1737,8 @@ function registerIpc(): void {
       return { ok: false, error: "The API key changed. Reconnect this chat to use the updated key." };
     }
 
+    const sendingAgent = activeAgent;
+    ordinaryTurns.add(sendingAgent);
     try {
       const workspace = workspaceRuntime.descriptor();
       await contextRuntime.record({
@@ -1683,12 +1746,12 @@ function registerIpc(): void {
         text: message,
         ...(workspace?.path ? { workspacePath: workspace.path } : {})
       });
-      await activeAgent.send({ text: message });
+      await sendingAgent.send({ text: message });
       return { ok: true };
     } catch (error) {
       return actionError(error);
     }
-  });
+  }));
 
   const ATTACH_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]);
   const ATTACH_ARCHIVE_EXTS = new Set([".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz"]);
@@ -2135,7 +2198,12 @@ app.on("child-process-gone", (_event, details) => {
   );
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
+  if (factoryInferenceBusy) {
+    event.preventDefault();
+    isQuitting = false;
+    return;
+  }
   isQuitting = true;
   browserUnsubscribe?.();
   browserUnsubscribe = undefined;

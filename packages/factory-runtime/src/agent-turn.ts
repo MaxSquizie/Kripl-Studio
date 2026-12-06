@@ -25,7 +25,13 @@ export type { FactoryAgentLaunch, FactoryAgentHost } from "@kripl/core";
 const MAX_TEXT = 512 * 1024;
 
 export class FactoryAgentTurnExecutor {
+  private terminationUnconfirmed = false;
+
   constructor(private readonly host: FactoryAgentHost) {}
+
+  get hasUnconfirmedTermination(): boolean {
+    return this.terminationUnconfirmed;
+  }
 
   async run(request: FactoryTurnRequest): Promise<FactoryTurnResult> {
     if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 30 * 60 * 1000) throw new Error("Invalid turn timeout");
@@ -102,6 +108,7 @@ export class FactoryAgentTurnExecutor {
         await runtime.dispose();
         terminated = true;
       } catch {
+        this.terminationUnconfirmed = true;
         status = "failed";
         reason = "Agent termination not confirmed";
       }

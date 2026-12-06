@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { FactoryEvent, FactoryGateEvidence, FactoryJudgeEvidence, FactoryModelLease, FactoryRole, FactoryStoredRun, FactoryTaskDefinition, FactoryTaskState, FactoryCoordinatorSettings, FactoryDocumentText } from "@kripl/core";
+import type { FactoryEvent, FactoryGateEvidence, FactoryJudgeEvidence, FactoryModelLease, FactoryRole, FactoryStoredRun, FactoryTaskDefinition, FactoryTaskState, FactoryCoordinatorSettings, FactoryDocumentText, FactoryRoleSettings, FactoryWorkerProfile } from "@kripl/core";
 import type { FactoryAgentTurnExecutor, FactoryTurnResult } from "./agent-turn.js";
 import type { FactoryGateRunner } from "./gate-runner.js";
 import type { FactoryGitWorkspace } from "./git-workspace.js";
 import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 import type { FactoryDocumentStore } from "./document-store.js";
+import { factoryWorkers, DEFAULT_FACTORY_WORKER_ID } from "./task-journal.js";
 import { directorPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
 
 export type { FactoryRoleSettings, FactoryCoordinatorSettings } from "@kripl/core";
@@ -154,17 +155,18 @@ export class FactoryCoordinator {
       if (error instanceof Blocked) return this.result("blocked", error.message);
       throw error;
     }
-    const lease = this.acquire("worker");
-    if (!lease) return this.result("blocked", "No available worker model");
+    const dispatch = this.selectWorker(run, task);
+    if (!dispatch) return this.result("blocked", task.assignedWorkerId ? "Assigned worker model is unavailable" : "No available worker model");
+    const { worker, lease, settings: workerSettings } = dispatch;
     const attempt: Attempt = { taskId: task.definition.id, attemptId: randomUUID() };
-    const workerId = "worker-" + randomUUID();
+    const workerId = worker.id;
     let leaseHandedOff = false;
     try {
       this.append({ type: "task.started", ...attempt, workerId });
       const worktree = await this.workspace.createAttempt(attempt.taskId, attempt.attemptId, task.definition.allowedPaths);
       leaseHandedOff = true;
       const worker = await this.turn("worker", workerId, worktree.path,
-        workerPrompt(run.snapshot.definition, task.definition, worktree.baseRevision, task.retryFeedback, documentContext), attempt, lease, task.definition.allowedPaths);
+        workerPrompt(run.snapshot.definition, task.definition, worktree.baseRevision, task.retryFeedback, documentContext), attempt, lease, task.definition.allowedPaths, workerSettings);
       this.requireCompleted(worker);
       const candidate = await this.workspace.seal(worktree.id);
       this.append({ type: "task.submitted", ...attempt, revision: candidate.revision });
@@ -256,13 +258,28 @@ export class FactoryCoordinator {
     if (outcome.result.status !== "completed") throw new Blocked(outcome.result.reason ?? "Agent did not complete");
   }
 
-  private acquire(role: Role): FactoryModelLease | null {
-    const modelId = this.settings.roles[role].modelId;
+  private selectWorker(run: FactoryStoredRun, task: FactoryTaskState): { worker: FactoryWorkerProfile; lease: FactoryModelLease; settings: FactoryRoleSettings } | null {
+    const workers = factoryWorkers(run.snapshot);
+    const eligible = task.assignedWorkerId ? workers.filter(worker => worker.id === task.assignedWorkerId) : workers.filter(worker => worker.assignment === "automatic");
+    const start = task.assignedWorkerId || eligible.length === 0 ? 0 : run.snapshot.tasks.reduce((sum, item) => sum + item.attempts, 0) % eligible.length;
+    for (let offset = 0; offset < eligible.length; offset++) {
+      const worker = eligible[(start + offset) % eligible.length]!;
+      const { modelId: inheritedModel, additionalInstructions, ...limits } = this.settings.roles.worker;
+      const modelId = worker.id === DEFAULT_FACTORY_WORKER_ID ? inheritedModel : worker.modelId;
+      const instructions = worker.additionalInstructions ?? additionalInstructions;
+      const settings: FactoryRoleSettings = { ...limits, ...(modelId ? { modelId } : {}), ...(instructions ? { additionalInstructions: instructions } : {}) };
+      const lease = this.acquire("worker", settings);
+      if (lease) return { worker, lease, settings };
+    }
+    return null;
+  }
+
+  private acquire(role: Role, settings = this.settings.roles[role]): FactoryModelLease | null {
+    const modelId = settings.modelId;
     return this.models.acquire({ role, requiredCapabilities: ["tools"], ...(modelId ? { preferredModelId: modelId } : {}) });
   }
 
-  private async turn(role: Role, agentId: string, path: string, prompt: string, attempt: Attempt | undefined, lease: FactoryModelLease, allowedPaths?: string[]): Promise<TurnOutcome> {
-    const config = this.settings.roles[role];
+  private async turn(role: Role, agentId: string, path: string, prompt: string, attempt: Attempt | undefined, lease: FactoryModelLease, allowedPaths?: string[], config = this.settings.roles[role]): Promise<TurnOutcome> {
     const reservationId = randomUUID();
     try {
       this.store.reserve(this.runId, { id: reservationId, tokens: config.reservationTokens, ...(attempt ? { attempt } : {}) });

@@ -1,4 +1,4 @@
-import type { FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryGateEvidence, FactoryJudgeEvidence, FactorySnapshot, FactoryTaskDefinition, FactoryTaskState } from "@kripl/core";
+import type { FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryGateEvidence, FactoryJudgeEvidence, FactorySnapshot, FactoryTaskDefinition, FactoryTaskState, FactoryWorkerProfile } from "@kripl/core";
 
 function ensure(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -7,6 +7,22 @@ function ensure(condition: unknown, message: string): asserts condition {
 const nonempty = (v: string) => typeof v === "string" && v.trim().length > 0;
 const revision = (v: string) => typeof v === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(v);
 const unique = (values: string[]) => values.every(nonempty) && new Set(values).size === values.length;
+
+export const DEFAULT_FACTORY_WORKER_ID = "worker-default";
+
+export function factoryWorkers(snapshot: FactorySnapshot): FactoryWorkerProfile[] {
+  return [{ id: DEFAULT_FACTORY_WORKER_ID, name: "Worker", assignment: "automatic" }, ...structuredClone(snapshot.workers ?? [])];
+}
+
+function validateWorker(worker: FactoryWorkerProfile): void {
+  ensure(worker && typeof worker.id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(worker.id) &&
+    worker.id !== DEFAULT_FACTORY_WORKER_ID && nonempty(worker.name) && worker.name.length <= 80 &&
+    worker.name === worker.name.trim() && !/[\x00-\x1f\x7f]/.test(worker.name) &&
+    (worker.assignment === "automatic" || worker.assignment === "manual") &&
+    (worker.modelId === undefined || /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(worker.modelId)) &&
+    (worker.additionalInstructions === undefined || typeof worker.additionalInstructions === "string" && worker.additionalInstructions.length <= 32768),
+    "Invalid worker profile");
+}
 
 function validateGraph(tasks: FactoryTaskDefinition[]): void {
   const ids = new Set(tasks.map(task => task.id));
@@ -106,6 +122,20 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(state.phase === "running" && state.tasks.length > 0 && state.tasks.every(task => task.status === "integrated"), "Unfinished tasks");
       state.phase = "completed";
       return;
+    case "worker.saved": {
+      ensure(!state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Cannot change workers during an active attempt");
+      validateWorker(event.worker);
+      const workers = state.workers ?? [];
+      ensure(!factoryWorkers(state).some(worker => worker.id !== event.worker.id && worker.name.toLowerCase() === event.worker.name.toLowerCase()), "Duplicate worker name");
+      const index = workers.findIndex(worker => worker.id === event.worker.id);
+      if (index >= 0) workers[index] = event.worker;
+      else {
+        ensure(workers.length < 31, "Worker limit reached");
+        workers.push(event.worker);
+      }
+      state.workers = workers;
+      return;
+    }
     case "tasks.added":
       ensure(event.tasks.length > 0, "Empty task batch");
       validateGraph([...state.tasks.map(task => task.definition), ...event.tasks]);
@@ -114,9 +144,17 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
   }
   const task = state.tasks.find(item => item.definition.id === event.taskId);
   ensure(task, "Unknown task");
+  if (event.type === "task.assigned") {
+    ensure(task.status === "queued", "Only queued tasks can be assigned");
+    ensure(event.workerId === null || factoryWorkers(state).some(worker => worker.id === event.workerId), "Unknown worker");
+    if (event.workerId === null) delete task.assignedWorkerId;
+    else task.assignedWorkerId = event.workerId;
+    return;
+  }
   if (event.type === "task.started") {
     ensure(state.phase === "running" && ready(task, state.tasks), "Task cannot be dispatched");
     ensure(nonempty(event.attemptId) && nonempty(event.workerId) && !used.has(event.attemptId), "Invalid or reused attempt");
+    ensure(!task.assignedWorkerId || task.assignedWorkerId === event.workerId, "Task assigned to another worker");
     task.attempts++;
     task.attemptId = event.attemptId;
     task.workerId = event.workerId;
@@ -126,7 +164,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
   if (event.type === "task.retried") {
     ensure(state.phase === "running" && ["rejected", "failed", "held"].includes(task.status) && task.attempts < task.definition.maxAttempts, "Task cannot be retried");
     const feedback = task.judge?.findings.join("\n") || task.reason || task.retryFeedback;
-    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts, ...(feedback ? { retryFeedback: feedback.slice(0, 32768) } : {}) };
+    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts, ...(task.assignedWorkerId ? { assignedWorkerId: task.assignedWorkerId } : {}), ...(feedback ? { retryFeedback: feedback.slice(0, 32768) } : {}) };
     return;
   }
   if (event.type === "task.cancelled") {

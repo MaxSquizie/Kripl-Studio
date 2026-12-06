@@ -1,5 +1,6 @@
-import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile } from "@kripl/core";
+import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput } from "@kripl/core";
 import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
+import { randomUUID } from "node:crypto";
 import { mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { AgentOperationQueue } from "./agent-operation-queue.js";
@@ -32,6 +33,17 @@ function purpose(value: unknown): FactoryDocument["purpose"] {
   return value;
 }
 
+function parseWorker(value: unknown): FactoryWorkerInput {
+  ensure(value && typeof value === "object" && !Array.isArray(value), "Invalid worker profile");
+  const input = value as Record<string, unknown>;
+  ensure(typeof input.name === "string" && input.name.trim().length > 0 && input.name.trim().length <= 80, "Invalid worker name");
+  ensure(input.assignment === "automatic" || input.assignment === "manual", "Invalid worker assignment");
+  ensure(input.additionalInstructions === undefined || typeof input.additionalInstructions === "string" && input.additionalInstructions.length <= 32768, "Invalid worker instructions");
+  return { name: input.name.trim(), assignment: input.assignment,
+    ...(input.modelId === undefined ? {} : { modelId: identifier(input.modelId) }),
+    ...(typeof input.additionalInstructions === "string" && input.additionalInstructions.trim() ? { additionalInstructions: input.additionalInstructions } : {}) };
+}
+
 function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(value && typeof value === "object" && !Array.isArray(value), "Invalid factory command");
   const item = value as Record<string, unknown>;
@@ -45,6 +57,10 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
       return { kind: item.kind, expectedSequence, text: item.text };
     case "retry":
       return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId) };
+    case "save-worker":
+      return { kind: item.kind, expectedSequence, worker: parseWorker(item.worker), ...(item.workerId === undefined ? {} : { workerId: identifier(item.workerId) }) };
+    case "assign-worker":
+      return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId), workerId: item.workerId === null ? null : identifier(item.workerId) };
     default:
       throw new Error("Unknown factory command");
   }
@@ -145,6 +161,15 @@ export class FactoryDesktopService {
         ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
+        if (command.kind === "save-worker") {
+          ensure(command.workerId === undefined || snapshot.workers?.some(worker => worker.id === command.workerId), "Unknown editable worker");
+          this.store.append(id, command.expectedSequence, { type: "worker.saved", worker: { ...command.worker, id: command.workerId ?? randomUUID() } });
+          return { view: this.catalog.get(id) };
+        }
+        if (command.kind === "assign-worker") {
+          this.store.append(id, command.expectedSequence, { type: "task.assigned", taskId: command.taskId, workerId: command.workerId });
+          return { view: this.catalog.get(id) };
+        }
         if (command.kind === "pause" || command.kind === "resume" || command.kind === "stop") {
           ensure(!snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Task is still active; reconcile before changing phase");
           const type = command.kind === "pause" ? "run.paused" : command.kind === "resume" ? "run.resumed" : "run.stopped";

@@ -160,3 +160,47 @@ test("missing document store blocks before any agent launch", async t => {
   assert.match(result.reason, /documents are not connected/);
   assert.equal(f.launches.length, 0);
 });
+
+test("assigned custom worker receives its instructions, identity and stable attribution", async t => {
+  const f = await fixture(t);
+  await f.coordinator.proposePlan();
+  const append = event => f.store.append("run", f.store.get("run").snapshot.sequence, event);
+  append({ type: "worker.saved", worker: { id: "specialist", name: "Specialist", assignment: "manual", additionalInstructions: "SPECIALIZED-123" } });
+  append({ type: "task.assigned", taskId: "a", workerId: "specialist" });
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+  const workers = f.launches.filter(item => item.role === "worker");
+  assert.deepEqual(workers.map(item => item.agentId), ["specialist", "worker-default"]);
+  assert.match(workers[0].systemInstruction, /SPECIALIZED-123/);
+  assert.doesNotMatch(workers[1].systemInstruction, /SPECIALIZED-123/);
+  assert.equal(f.store.submittedCandidates("run")[0].workerId, "specialist");
+});
+
+test("automatic workers rotate while manual workers are excluded", async t => {
+  const f = await fixture(t);
+  await f.coordinator.proposePlan();
+  const append = event => f.store.append("run", f.store.get("run").snapshot.sequence, event);
+  append({ type: "worker.saved", worker: { id: "auto", name: "Automatic", assignment: "automatic" } });
+  append({ type: "worker.saved", worker: { id: "manual", name: "Manual", assignment: "manual" } });
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+  assert.deepEqual(f.launches.filter(item => item.role === "worker").map(item => item.agentId), ["worker-default", "auto"]);
+});
+
+test("worker assignment is preserved across retry and replay", async t => {
+  const f = await fixture(t, { rejectFirst: true });
+  await f.coordinator.proposePlan();
+  const append = event => f.store.append("run", f.store.get("run").snapshot.sequence, event);
+  append({ type: "worker.saved", worker: { id: "manual", name: "Manual", assignment: "manual" } });
+  assert.throws(() => append({ type: "worker.saved", worker: { id: "duplicate", name: "manual", assignment: "automatic" } }), /Duplicate worker name/);
+  assert.throws(() => append({ type: "task.assigned", taskId: "a", workerId: "missing" }), /Unknown worker/);
+  append({ type: "task.assigned", taskId: "a", workerId: "manual" });
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+  assert.deepEqual(f.launches.filter(item => item.role === "worker").map(item => item.agentId), ["manual", "manual", "worker-default"]);
+  const reopened = new FactorySqliteStore(join(f.workspace.root, "..", "..", "factory.sqlite"));
+  try {
+    assert.equal(reopened.get("run").snapshot.tasks[0].assignedWorkerId, "manual");
+    assert.equal(reopened.get("run").snapshot.workers[0].name, "Manual");
+  } finally { reopened.close(); }
+});

@@ -51,12 +51,24 @@ export interface FactoryJudgeEvidence {
   findings: string[];
 }
 
+export interface FactoryWorkerInput {
+  name: string;
+  assignment: "automatic" | "manual";
+  modelId?: string;
+  additionalInstructions?: string;
+}
+
+export interface FactoryWorkerProfile extends FactoryWorkerInput {
+  id: string;
+}
+
 export interface FactoryTaskState {
   definition: FactoryTaskDefinition;
   status: FactoryTaskStatus;
   attempts: number;
   attemptId?: string;
   workerId?: string;
+  assignedWorkerId?: string;
   candidateRevision?: string;
   integrationRevision?: string;
   gate?: FactoryGateEvidence;
@@ -70,6 +82,7 @@ export interface FactorySnapshot {
   phase: FactoryPhase;
   sequence: number;
   tasks: FactoryTaskState[];
+  workers?: FactoryWorkerProfile[];
 }
 
 type Attempt = { taskId: string; attemptId: string };
@@ -81,6 +94,8 @@ export type FactoryEvent =
   | { type: "run.completed" }
   | { type: "run.recovered" }
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
+  | { type: "worker.saved"; worker: FactoryWorkerProfile }
+  | { type: "task.assigned"; taskId: string; workerId: string | null }
   | ({ type: "task.started"; workerId: string } & Attempt)
   | ({ type: "task.submitted"; revision: string } & Attempt)
   | ({ type: "task.gated"; evidence: FactoryGateEvidence } & Attempt)
@@ -223,6 +238,7 @@ export interface FactoryRunSummary {
 export interface FactoryRunView {
   run: FactoryStoredRun;
   configuration: Omit<FactoryRunConfiguration, "workspaceRoot"> | null;
+  workers: FactoryWorkerProfile[];
   recoveryRequired: boolean;
 }
 
@@ -241,7 +257,9 @@ export interface FactoryDesktopApi {
 export type FactoryDesktopCommand =
   | { kind: "plan" | "approve" | "step" | "pause" | "resume" | "stop"; expectedSequence: number }
   | { kind: "owner-plan"; expectedSequence: number; text: string }
-  | { kind: "retry"; expectedSequence: number; taskId: string };
+  | { kind: "retry"; expectedSequence: number; taskId: string }
+  | { kind: "save-worker"; expectedSequence: number; workerId?: string; worker: FactoryWorkerInput }
+  | { kind: "assign-worker"; expectedSequence: number; taskId: string; workerId: string | null };
 
 export interface FactoryDesktopCommandResult {
   view: FactoryRunView;

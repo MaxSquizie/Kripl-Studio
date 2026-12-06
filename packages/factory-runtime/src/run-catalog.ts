@@ -5,6 +5,7 @@ import { isAbsolute } from "node:path";
 import { FactoryDocumentStore } from "./document-store.js";
 import { FactoryGitWorkspace } from "./git-workspace.js";
 import { FactoryModelPool } from "./model-pool.js";
+import { factoryWorkers } from "./task-journal.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 
 const ROLES = ["director", "worker", "judge", "researcher"] as const;
@@ -142,6 +143,7 @@ export class FactoryRunCatalog {
     const config = this.store.configuration(id);
     return {
       run,
+      workers: factoryWorkers(run.snapshot),
       configuration: config ? { models: config.models, resourceGroups: config.resourceGroups, coordinator: config.coordinator } : null,
       recoveryRequired: !config || (!this.recovered.has(id) && (run.snapshot.phase === "running" || run.snapshot.phase === "paused" || run.budget.reserved > 0 || Boolean(this.store.pendingIntegration(id))))
     };

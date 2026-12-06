@@ -161,6 +161,11 @@ export class FactorySqliteStore {
     return this.transaction(() => {
       const journal = this.checkedJournal(runId, expectedSequence);
       this.ensureNoIntegration(runId);
+      if (event.type === "worker.saved" && event.worker.modelId !== undefined) {
+        const row = this.db.prepare("SELECT configuration FROM factory_run_configurations WHERE run_id = ?").get(runId);
+        const config = row ? decode<FactoryRunConfiguration>(row.configuration) : null;
+        ensure(config?.models.some(model => model.id === event.worker.modelId && model.roles.includes("worker") && model.capabilities.includes("tools")), "Model is not eligible for worker");
+      }
       if (event.type === "run.started" || event.type === "run.resumed" || event.type === "task.started") {
         ensure(this.readBudget(runId).uncertain === 0, "Unreconciled token reservations");
       }

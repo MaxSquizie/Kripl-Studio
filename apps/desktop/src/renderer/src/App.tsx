@@ -2772,7 +2772,7 @@ export function App() {
         />
 
         <main
-          className="agent-column"
+          className={"agent-column" + (workspaceView.type !== "agent" ? " workspace-document-column" : "")}
           onDragOver={(event) => {
             if (Array.from(event.dataTransfer.types).includes("Files")) {
               event.preventDefault();

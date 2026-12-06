@@ -473,12 +473,11 @@ export const WorkspaceContent = memo(function WorkspaceContent({
 
   return (
     <>
-      <div className="agent-header workspace-view-header">
+      <div className="workspace-view-header">
         <div className="workspace-view-title">
           <span className="eyebrow">{view.type === "file" ? "Editor" : "Git diff"}</span>
-          <h1>{path}</h1>
+          <h1 title={path}>{path}</h1>
         </div>
-        <span className="engine-label">{view.type === "file" ? "workspace file" : "review"}</span>
       </div>
 
       <div className="workspace-content">

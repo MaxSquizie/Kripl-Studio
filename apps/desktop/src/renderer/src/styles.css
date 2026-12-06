@@ -2136,8 +2136,42 @@ button {
   color: var(--text-primary);
 }
 
+.agent-column.workspace-document-column {
+  grid-template-rows: 36px auto minmax(0, 1fr);
+}
+
 .workspace-view-header {
-  min-height: 72px;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--bg-overlay);
+  background: var(--bg-app);
+}
+
+.workspace-view-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.workspace-view-title > .eyebrow {
+  flex-shrink: 0;
+}
+
+.workspace-view-header h1 {
+  min-width: 0;
+  max-width: none;
+  margin: 0;
+}
+
+.workspace-content > .file-metadata {
+  left: 0;
+}
+
+.diff-view {
+  box-sizing: border-box;
+  padding: 12px 14px 28px;
 }
 
 .workspace-content {

@@ -1,0 +1,139 @@
+import { execFile } from "node:child_process";
+import { isAbsolute } from "node:path";
+import { promisify } from "node:util";
+import type { FactoryGateEvidence, FactoryTaskDefinition } from "@kripl/core";
+import type { FactoryGitWorkspace } from "./git-workspace.js";
+
+const exec = promisify(execFile);
+const MAX_OUTPUT = 512 * 1024;
+const MAX_TIMEOUT = 30 * 60 * 1000;
+const ENV_KEYS = new Set(["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL"]);
+
+export interface FactoryApprovedCheck {
+  id: string;
+  executable: string;
+  args: string[];
+  timeoutMs: number;
+}
+
+export interface FactoryCheckResult {
+  checkId: string;
+  status: "passed" | "failed" | "unavailable";
+  durationMs: number;
+  exitCode?: number;
+  reason?: "not-approved" | "inspection-unavailable" | "process-error" | "inspection-changed" | "cleanup-failed";
+  inspectionId?: string;
+}
+
+export interface FactoryGateReport {
+  evidence: FactoryGateEvidence;
+  checks: FactoryCheckResult[];
+}
+
+function validate(check: FactoryApprovedCheck): void {
+  if (!check.id.trim() || !isAbsolute(check.executable) || check.executable.includes("\0") ||
+      !Array.isArray(check.args) || !check.args.every(arg => typeof arg === "string" && !arg.includes("\0")) ||
+      !Number.isSafeInteger(check.timeoutMs) || check.timeoutMs <= 0 || check.timeoutMs > MAX_TIMEOUT) {
+    throw new Error("Invalid approved check");
+  }
+}
+
+function checkEnvironment(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => ENV_KEYS.has(key.toUpperCase())));
+}
+
+export class FactoryGateRunner {
+  private readonly approved = new Map<string, FactoryApprovedCheck>();
+
+  constructor(checks: readonly FactoryApprovedCheck[]) {
+    for (const check of checks) {
+      validate(check);
+      if (this.approved.has(check.id)) throw new Error("Duplicate approved check ID");
+      this.approved.set(check.id, structuredClone(check));
+    }
+  }
+
+  async run(workspace: FactoryGitWorkspace, task: FactoryTaskDefinition, revision: string): Promise<FactoryGateReport> {
+    const results = new Map<string, FactoryCheckResult>();
+    const evidence: FactoryGateEvidence = { revision, results: [] };
+    const seen = new Set<string>();
+    for (const criterion of task.criteria) {
+      if (!criterion.id.trim() || seen.has(criterion.id)) throw new Error("Duplicate or empty criterion identity");
+      seen.add(criterion.id);
+    }
+    for (const criterion of task.criteria) {
+      if (criterion.proof.kind === "manual") {
+        evidence.results.push({ criterionId: criterion.id, status: "unavailable" });
+        continue;
+      }
+      const checkId = criterion.proof.checkId;
+      let result = results.get(checkId);
+      if (!result) {
+        const check = this.approved.get(checkId);
+        result = check ? await this.execute(workspace, revision, check)
+          : { checkId, status: "unavailable", durationMs: 0, reason: "not-approved" };
+        results.set(checkId, result);
+      }
+      evidence.results.push({ criterionId: criterion.id, status: result.status });
+    }
+    return { evidence, checks: [...results.values()] };
+  }
+
+  private async execute(workspace: FactoryGitWorkspace, revision: string, check: FactoryApprovedCheck): Promise<FactoryCheckResult> {
+    const start = Date.now();
+    const result: FactoryCheckResult = { checkId: check.id, status: "unavailable", durationMs: 0 };
+    try {
+      const inspection = await workspace.createInspection(revision);
+      result.inspectionId = inspection.id;
+      try {
+        await workspace.assertInspectionClean(inspection.id);
+      } catch {
+        result.reason = "inspection-unavailable";
+        return result;
+      }
+      try {
+        await exec(check.executable, check.args, {
+          cwd: inspection.path,
+          env: checkEnvironment(),
+          timeout: check.timeoutMs,
+          maxBuffer: MAX_OUTPUT,
+          windowsHide: true,
+          shell: false
+        });
+        result.status = "passed";
+        result.exitCode = 0;
+      } catch (error) {
+        const info = error as { code?: unknown; killed?: boolean; signal?: unknown };
+        if (typeof info?.code === "number" && Number.isSafeInteger(info.code) && !info.killed && !info.signal) {
+          result.status = "failed";
+          result.exitCode = info.code;
+        } else {
+          result.reason = "process-error";
+          return result;
+        }
+      }
+      try {
+        await workspace.assertInspectionClean(inspection.id);
+      } catch {
+        result.status = "unavailable";
+        result.reason = "inspection-changed";
+        return result;
+      }
+      if (result.status === "passed") {
+        try {
+          await workspace.removeInspection(inspection.id);
+          delete result.inspectionId;
+        } catch {
+          result.status = "unavailable";
+          result.reason = "cleanup-failed";
+        }
+      }
+      return result;
+    } catch {
+      result.reason = "inspection-unavailable";
+      return result;
+    } finally {
+      result.durationMs = Math.max(0, Date.now() - start);
+    }
+  }
+}

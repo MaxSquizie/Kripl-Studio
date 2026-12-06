@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FactoryGitWorkspace } from "../dist/index.js";
@@ -147,4 +147,5 @@ test("inspection checks revision and tracked or untracked mutations", async t =>
 test("storage inside source is refused", async t => {
   const f = await fixture(t);
   await assert.rejects(FactoryGitWorkspace.create(f.source, join(f.source, "unsafe"), f.base), /outside the source/);
+  await assert.rejects(stat(join(f.source, "unsafe")), /ENOENT/);
 });

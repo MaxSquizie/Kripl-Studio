@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath } from "node:fs/promises";
 import { devNull } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { FactoryGateEvidence, FactoryJudgeEvidence, FactoryTaskState } from "@kripl/core";
 import { assertIntegrationEvidence } from "./task-journal.js";
@@ -86,6 +86,18 @@ function within(root: string, path: string): boolean {
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep));
 }
 
+async function prospectivePath(path: string): Promise<string> {
+  const absolute = resolve(path);
+  try {
+    return await realpath(absolute);
+  } catch (error) {
+    if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") throw error;
+    const parent = dirname(absolute);
+    ensure(parent !== absolute, "Cannot resolve storage path");
+    return resolve(await prospectivePath(parent), relative(parent, absolute));
+  }
+}
+
 function splitNull(output: Buffer): string[] {
   if (!output.length) return [];
   const text = output.toString("utf8");
@@ -154,19 +166,23 @@ export class FactoryGitWorkspace {
   static async create(sourcePath: string, storageRoot: string, baseRevision: string): Promise<FactoryGitWorkspace> {
     oid(baseRevision);
     const source = await realpath(sourcePath);
-    await mkdir(storageRoot, { recursive: true });
-    const storage = await realpath(storageRoot);
-    ensure(!within(source, storage), "Factory storage must be outside the source checkout");
+    const plannedStorage = await prospectivePath(storageRoot);
+    ensure(!within(source, plannedStorage), "Factory storage must be outside the source checkout");
+    const noHooks = devNull;
+    const sourceRoot = (await git(source, ["rev-parse", "--show-toplevel"], noHooks)).toString("utf8").trim();
+    ensure(relative(source, await realpath(sourceRoot)) === "", "Expected source repository root");
+    const common = (await git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], noHooks)).toString("utf8").trim();
+    const commonRoot = await realpath(common);
+    ensure(!within(commonRoot, plannedStorage), "Factory storage must be outside source Git metadata");
+    const type = (await git(source, ["cat-file", "-t", baseRevision], noHooks)).toString("utf8").trim();
+    ensure(type === "commit", "Factory base must be a commit");
+    await mkdir(plannedStorage, { recursive: true });
+    const storage = await realpath(plannedStorage);
+    ensure(relative(storage, plannedStorage) === "", "Storage path changed");
     const root = await mkdtemp(join(storage, "factory-"));
     const hooks = join(root, "hooks");
     await mkdir(hooks);
     const repository = join(root, "repository");
-    const sourceRoot = (await git(source, ["rev-parse", "--show-toplevel"], hooks)).toString("utf8").trim();
-    ensure(relative(source, await realpath(sourceRoot)) === "", "Expected source repository root");
-    const common = (await git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"], hooks)).toString("utf8").trim();
-    ensure(!within(await realpath(common), storage), "Factory storage must be outside source Git metadata");
-    const type = (await git(source, ["cat-file", "-t", baseRevision], hooks)).toString("utf8").trim();
-    ensure(type === "commit", "Factory base must be a commit");
     await git(root, ["clone", "--no-local", "--no-checkout", "--no-tags", "--", source, repository], hooks);
     try {
       await git(repository, ["cat-file", "-e", baseRevision + "^{commit}"], hooks);
@@ -174,8 +190,8 @@ export class FactoryGitWorkspace {
       if (!(error instanceof GitError)) throw error;
       await git(repository, ["fetch", "--no-tags", "--", source, baseRevision], hooks);
     }
-    await git(repository, ["remote", "remove", "origin"], hooks);
     await git(repository, ["update-ref", RESULT_REF, baseRevision, "0".repeat(baseRevision.length)], hooks);
+    await git(repository, ["remote", "remove", "origin"], hooks);
     return new FactoryGitWorkspace(root, repository, hooks, baseRevision);
   }
 

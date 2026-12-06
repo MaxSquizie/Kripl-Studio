@@ -2516,7 +2516,6 @@ export function App() {
   const sortedSessions = useMemo(() => [...sessions].sort((a, b) => b.modifiedAt - a.modifiedAt), [sessions]);
   const sessionRail = useMemo(() => (
         <aside className="session-rail">
-          <ModeSwitch mode="agent" onChange={setStudioMode} />
           <CollapsibleDetails
             className="status-card session-card"
             bodyClassName="sessions-body"
@@ -2738,6 +2737,7 @@ export function App() {
           </button>
         </div>
       </header>
+      <ModeSwitch mode={studioMode} onChange={setStudioMode} />
 
       {workspace && workspaceSearchMode && (
         <WorkspaceSearchPalette
@@ -3095,7 +3095,7 @@ export function App() {
 
       </div>
 
-      <FactoryWorkspace key={workspace?.path ?? "no-project"} active={studioMode === "factory"} workspace={workspace} model={modelReady && selectedModel ? { server, endpoint, modelId: selectedModel } : null} onModeChange={setStudioMode} onOpenSettings={showSettingsAction} onOpenWorkspace={openWorkspaceAction} onShowShortcuts={showShortcutsAction} projects={<RecentProjectsCard projects={recentProjects} livePaths={liveProjectPaths} currentPath={workspace?.path} onOpen={(path) => void openRecentProjectAction(path)} onContextMenu={(project, event) => openProjectMenuAction(event, project)} />} />
+      <FactoryWorkspace key={workspace?.path ?? "no-project"} active={studioMode === "factory"} workspace={workspace} model={modelReady && selectedModel ? { server, endpoint, modelId: selectedModel } : null} onOpenSettings={showSettingsAction} onOpenWorkspace={openWorkspaceAction} onShowShortcuts={showShortcutsAction} projects={<RecentProjectsCard projects={recentProjects} livePaths={liveProjectPaths} currentPath={workspace?.path} onOpen={(path) => void openRecentProjectAction(path)} onContextMenu={(project, event) => openProjectMenuAction(event, project)} />} />
 
       {shortcutsOpen && (
         <div

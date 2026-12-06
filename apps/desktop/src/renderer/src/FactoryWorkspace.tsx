@@ -1,7 +1,6 @@
 import type { FactoryAutonomy, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExplorerHeader } from "./ExplorerHeader";
-import { ModeSwitch, type StudioMode } from "./ModeSwitch";
 import { DiffContent } from "./WorkspaceContent";
 
 interface FactoryWorkspaceProps {
@@ -9,7 +8,6 @@ interface FactoryWorkspaceProps {
   workspace: WorkspaceDescriptor | null;
   model: LocalModelSelection | null;
   projects: ReactNode;
-  onModeChange(mode: StudioMode): void;
   onOpenSettings(): void;
   onOpenWorkspace(): void;
   onShowShortcuts(): void;
@@ -28,7 +26,7 @@ function Status({ value }: { value: string }) {
   return <span className={"factory-status status-" + value} title={value} aria-label={value}>{statusSymbols[value] ?? "○"}</span>;
 }
 
-export function FactoryWorkspace({ active, workspace, model, projects, onModeChange, onOpenSettings, onOpenWorkspace, onShowShortcuts }: FactoryWorkspaceProps) {
+export function FactoryWorkspace({ active, workspace, model, projects, onOpenSettings, onOpenWorkspace, onShowShortcuts }: FactoryWorkspaceProps) {
   const [runs, setRuns] = useState<FactoryRunSummary[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [view, setView] = useState<FactoryRunView | null>(null);
@@ -222,7 +220,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onModeCha
             {draft.documents.map(doc => <div className="factory-row" key={doc.id}><span title={doc.purpose}>{doc.name}</span><button type="button" className="icon-button" title="Remove document" onClick={() => setDraft(current => ({ ...current, documents: current.documents.filter(item => item.id !== doc.id) }))}>×</button></div>)}
             <div className="factory-actions factory-form-actions"><button type="button" disabled={Boolean(busy)} onClick={() => setCreating(false)}>Cancel</button><button type="submit" className="factory-accent" disabled={Boolean(busy || !model || !workspace?.gitRepository)}>Create</button></div>
           </form>
-        ) : snapshot ? (
+        ) : snapshot && view ? (
           <div className="factory-scroll factory-execution">
             <section className="factory-objective"><p>{snapshot.definition.objective}</p>
               <div className="factory-documents">{snapshot.definition.documents.map(doc => <button key={doc.id} title={doc.purpose + " · " + doc.digest} onClick={() => openDocument(doc)}>{doc.name}</button>)}</div>
@@ -239,12 +237,11 @@ export function FactoryWorkspace({ active, workspace, model, projects, onModeCha
             </section>
             {phase === "draft" && snapshot.definition.autonomy === "strict-plan" && snapshot.tasks.length === 0 && <section className="factory-owner-plan"><label>Owner plan (JSON)<textarea rows={7} value={ownerPlan} onChange={event => setOwnerPlan(event.target.value)} /></label><button className="factory-text-action" disabled={disabled || !ownerPlan.trim()} onClick={() => command("owner-plan", { text: ownerPlan })}>Submit plan</button></section>}
           </div>
-        ) : <div className="factory-empty"><p>{workspace?.gitRepository ? "Create or select a fabric." : "Open a Git project to use Factory."}</p>{workspace?.gitRepository && <button className="factory-text-action" disabled={Boolean(busy)} onClick={() => setCreating(true)}>New fabric</button>}</div>}
-        {snapshot && !creating && !detail && <footer className="factory-resources" title={"Spent: " + view.run.budget.spent + " · Reserved: " + view.run.budget.reserved + " · Remaining: " + view.run.budget.remaining + " · Uncertain reservations: " + view.run.budget.uncertain}><span>{view.run.budget.spent.toLocaleString()} / {view.run.budget.limit.toLocaleString()} tokens</span><span className="factory-resource-track"><i style={{ width: Math.min(100, (view.run.budget.spent + view.run.budget.reserved) / view.run.budget.limit * 100) + "%" }}/></span>{view.run.budget.uncertain > 0 && <span className="factory-warning-inline">Usage unresolved</span>}</footer>}
+        ) : <div className="factory-empty"><p>{workspace?.gitRepository ? "Create or select a fabric." : "Open a Git project to use Factory."}</p></div>}
+        {snapshot && view && !creating && !detail && <footer className="factory-resources" title={"Spent: " + view.run.budget.spent + " · Reserved: " + view.run.budget.reserved + " · Remaining: " + view.run.budget.remaining + " · Uncertain reservations: " + view.run.budget.uncertain}><span>{view.run.budget.spent.toLocaleString()} / {view.run.budget.limit.toLocaleString()} tokens</span><span className="factory-resource-track"><i style={{ width: Math.min(100, (view.run.budget.spent + view.run.budget.reserved) / view.run.budget.limit * 100) + "%" }}/></span>{view.run.budget.uncertain > 0 && <span className="factory-warning-inline">Usage unresolved</span>}</footer>}
       </main>
 
       <aside className="session-rail factory-right">
-        <ModeSwitch mode="factory" onChange={onModeChange}/>
         <section className="factory-fabrics">
           <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setCreating(true); setError(""); }}>+</button></div>
           {runs.length === 0 && <p className="sidebar-note">No fabrics for this project.</p>}

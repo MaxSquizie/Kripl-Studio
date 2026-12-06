@@ -1,5 +1,7 @@
+import type { WorkspaceDescriptor } from "@kripl/core";
+
 interface ExplorerHeaderProps {
-  workspace: unknown;
+  workspace: WorkspaceDescriptor | null;
   onRefresh(): void;
   onOpenSettings(): void;
   onOpenWorkspace(): void;

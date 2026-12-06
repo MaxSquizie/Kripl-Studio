@@ -144,7 +144,7 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   const changes = await service.listChanges(id);
   assert.equal(changes.length, 1);
   assert.equal(changes[0].path, "result.txt");
-  assert.match(await service.fileDiff(id, changes[0].attemptId, "result.txt"), /\\+Implemented/);
+  assert.match(await service.fileDiff(id, changes[0].attemptId, "result.txt"), /\+Implemented/);
   await assert.rejects(service.fileDiff(id, changes[0].attemptId, "base.txt"), /not part of candidate/);
   await assert.rejects(service.fileDiff(id, "unknown", "result.txt"), /Unknown submitted attempt/);
   assert.deepEqual(roles, ["director", "worker"]);

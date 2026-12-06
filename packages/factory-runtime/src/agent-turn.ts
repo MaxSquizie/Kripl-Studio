@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentRuntime, FactoryModelProfile, FactoryRole } from "@kripl/core";
+import type { AgentEvent, FactoryAgentHost, FactoryModelProfile, FactoryRole } from "@kripl/core";
 import { roleInstruction } from "./role-contracts.js";
 
 export interface FactoryTurnRequest {
@@ -8,6 +8,7 @@ export interface FactoryTurnRequest {
   workspacePath: string;
   prompt: string;
   additionalInstructions?: string;
+  allowedPaths?: string[];
   timeoutMs: number;
 }
 
@@ -19,17 +20,7 @@ export interface FactoryTurnResult {
   reason?: string;
 }
 
-export interface FactoryAgentLaunch {
-  agentId: string;
-  role: FactoryRole;
-  model: FactoryModelProfile;
-  systemInstruction: string;
-  access: "read-only" | "worker";
-}
-
-export interface FactoryAgentHost {
-  create(launch: FactoryAgentLaunch): Promise<AgentRuntime>;
-}
+export type { FactoryAgentLaunch, FactoryAgentHost } from "@kripl/core";
 
 const MAX_TEXT = 512 * 1024;
 
@@ -41,7 +32,8 @@ export class FactoryAgentTurnExecutor {
     const runtime = await this.host.create({
       agentId: request.agentId, role: request.role, model: structuredClone(request.model),
       systemInstruction: roleInstruction(request.role, request.additionalInstructions),
-      access: request.role === "worker" ? "worker" : "read-only"
+      access: request.role === "worker" ? "worker" : "read-only",
+      ...(request.allowedPaths ? { allowedPaths: [...request.allowedPaths] } : {})
     });
     let started = false;
     let settled = false;
@@ -82,7 +74,7 @@ export class FactoryAgentTurnExecutor {
       if (settled) return "failed";
       const before = await runtime.getSessionSnapshot();
       if (settled) return "failed";
-      if (before.messages.length !== 0) throw new Error("Factory requires a fresh agent session");
+      if (before.messageCount !== 0 || before.messages.length !== 0) throw new Error("Factory requires a fresh agent session");
       await runtime.send({ text: request.prompt });
       if (settled) return "failed";
       const result = await completion;

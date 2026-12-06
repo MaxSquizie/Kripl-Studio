@@ -2,6 +2,7 @@ import type { LocalModelServer, NetworkMode, ToolBridgeConnection } from "@kripl
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { KRIPL_LOCAL_MODEL_API_KEY_ENV } from "./pi-local-config.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -18,6 +19,7 @@ export interface PiRpcStartOptions {
   toolBridge?: ToolBridgeConnection;
   localModelServer?: LocalModelServer;
   localModelApiKey?: string;
+  factoryAccess?: "read-only" | "worker";
 }
 
 const rpcEntryPath = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"));
@@ -64,7 +66,10 @@ export function createPiEnvironment(options: PiRpcStartOptions): NodeJS.ProcessE
   if (apiKey && (apiKey.length > 8192 || /[^\x21-\x7e]/.test(apiKey))) {
     throw new Error("Local model API key is invalid.");
   }
-  const environment: NodeJS.ProcessEnv = { ...process.env };
+  const factoryEnvironmentKeys = new Set(["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL"]);
+  const environment: NodeJS.ProcessEnv = options.factoryAccess
+    ? Object.fromEntries(Object.entries(process.env).filter(([key]) => factoryEnvironmentKeys.has(key.toUpperCase())))
+    : { ...process.env };
 
   for (const key of CLOUD_MODEL_PROVIDER_ENV_KEYS) {
     delete environment[key];
@@ -74,11 +79,11 @@ export function createPiEnvironment(options: PiRpcStartOptions): NodeJS.ProcessE
   environment.PI_TELEMETRY = "0";
   environment.PI_SKIP_VERSION_CHECK = "1";
   environment.PI_CODING_AGENT_DIR = options.agentDir;
-  environment.KRIPL_NETWORK_MODE = options.networkMode ?? "online";
+  environment.KRIPL_NETWORK_MODE = options.factoryAccess ? "offline" : options.networkMode ?? "online";
   environment.KRIPL_LOCAL_MODEL_SERVER = options.localModelServer ?? "lm-studio";
   environment[KRIPL_LOCAL_MODEL_API_KEY_ENV] = apiKey || (options.localModelServer === "unsloth" ? "not-needed" : "kripl-local");
 
-  if (options.toolBridge) {
+  if (options.toolBridge && !options.factoryAccess) {
     environment.KRIPL_TOOL_BRIDGE_URL = options.toolBridge.baseUrl;
     environment.KRIPL_TOOL_BRIDGE_TOKEN = options.toolBridge.token;
   } else {
@@ -86,7 +91,7 @@ export function createPiEnvironment(options: PiRpcStartOptions): NodeJS.ProcessE
     delete environment.KRIPL_TOOL_BRIDGE_TOKEN;
   }
 
-  if (options.networkMode === "offline") {
+  if (options.networkMode === "offline" || options.factoryAccess) {
     environment.PI_OFFLINE = "1";
   } else {
     delete environment.PI_OFFLINE;
@@ -101,6 +106,14 @@ export function createPiEnvironment(options: PiRpcStartOptions): NodeJS.ProcessE
   return environment;
 }
 
+export function piRpcArguments(options: PiRpcStartOptions): string[] {
+  if (!options.factoryAccess) return [rpcEntryPath];
+  const tools = options.factoryAccess === "worker" ? "read,ls,write,edit" : "read,ls";
+  const extensions = ["kripl-local-compat.ts", "kripl-model-tuning.ts", "kripl-factory-access.ts"];
+  return [rpcEntryPath, "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
+    "--offline", "--tools", tools, ...extensions.flatMap(name => ["-e", resolve(options.agentDir, "extensions", name)])];
+}
+
 export class PiRpcProcess {
   private child: ChildProcessWithoutNullStreams | undefined;
   private stdoutBuffer = "";
@@ -109,7 +122,7 @@ export class PiRpcProcess {
   private readonly listeners = new Set<(event: JsonRecord) => void>();
 
   get running(): boolean {
-    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+    return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null && !this.child.killed);
   }
 
   start(cwd: string, options: PiRpcStartOptions): void {
@@ -120,7 +133,7 @@ export class PiRpcProcess {
     this.stdoutBuffer = "";
     this.stderrBuffer = "";
 
-    this.child = spawn(process.execPath, [rpcEntryPath], {
+    this.child = spawn(process.execPath, piRpcArguments(options), {
       cwd,
       env: createPiEnvironment(options),
       stdio: ["pipe", "pipe", "pipe"]
@@ -190,20 +203,28 @@ export class PiRpcProcess {
       request.reject(new Error("Pi RPC process was disposed."));
     }
 
-    if (!child || child.exitCode !== null || child.killed) return;
+    if (!child || child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
 
-    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-    child.kill("SIGTERM");
-
-    const force = setTimeout(() => {
-      if (child.exitCode === null) child.kill("SIGKILL");
-    }, 3_000);
-    force.unref();
-
+    let finished!: () => void;
+    const exited = new Promise<void>(resolve => { finished = resolve; });
+    child.once("exit", finished);
+    child.once("close", finished);
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("Pi RPC process termination was not confirmed.")), 8_000);
+    });
+    let force: ReturnType<typeof setTimeout> | undefined;
     try {
-      await exited;
+      child.kill("SIGTERM");
+      force = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }, 3_000);
+      await Promise.race([exited, timedOut]);
     } finally {
-      clearTimeout(force);
+      if (force !== undefined) clearTimeout(force);
+      if (deadline !== undefined) clearTimeout(deadline);
+      child.removeListener("exit", finished);
+      child.removeListener("close", finished);
     }
   }
 

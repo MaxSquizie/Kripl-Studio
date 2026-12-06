@@ -1,3 +1,4 @@
+import type { AgentRuntime } from "./agent-runtime.js";
 import type { LocalModelSelection } from "./model-provider.js";
 
 export type FactoryRole = "director" | "worker" | "judge" | "researcher";
@@ -157,4 +158,17 @@ export interface FactoryReservationRecord extends FactoryTokenReservation {
 export interface FactoryIntegrationIntent {
   previousRevision: string;
   event: Extract<FactoryEvent, { type: "task.integrated" }>;
+}
+
+export interface FactoryAgentLaunch {
+  agentId: string;
+  role: FactoryRole;
+  model: FactoryModelProfile;
+  systemInstruction: string;
+  access: "read-only" | "worker";
+  allowedPaths?: string[];
+}
+
+export interface FactoryAgentHost {
+  create(launch: FactoryAgentLaunch): Promise<AgentRuntime>;
 }

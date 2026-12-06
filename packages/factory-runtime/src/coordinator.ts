@@ -165,7 +165,7 @@ export class FactoryCoordinator {
       const worktree = await this.workspace.createAttempt(attempt.taskId, attempt.attemptId, task.definition.allowedPaths);
       leaseHandedOff = true;
       const worker = await this.turn("worker", workerId, worktree.path,
-        workerPrompt(run.snapshot.definition, task.definition, worktree.baseRevision, task.retryFeedback), attempt, lease);
+        workerPrompt(run.snapshot.definition, task.definition, worktree.baseRevision, task.retryFeedback), attempt, lease, task.definition.allowedPaths);
       this.requireCompleted(worker);
       const candidate = await this.workspace.seal(worktree.id);
       this.append({ type: "task.submitted", ...attempt, revision: candidate.revision });
@@ -251,7 +251,7 @@ export class FactoryCoordinator {
     return this.models.acquire({ role, requiredCapabilities: ["tools"], ...(modelId ? { preferredModelId: modelId } : {}) });
   }
 
-  private async turn(role: Role, agentId: string, path: string, prompt: string, attempt: Attempt | undefined, lease: FactoryModelLease): Promise<TurnOutcome> {
+  private async turn(role: Role, agentId: string, path: string, prompt: string, attempt: Attempt | undefined, lease: FactoryModelLease, allowedPaths?: string[]): Promise<TurnOutcome> {
     const config = this.settings.roles[role];
     const reservationId = randomUUID();
     try {
@@ -264,6 +264,7 @@ export class FactoryCoordinator {
     try {
       result = await this.turns.run({
         agentId, role, model: lease.model, workspacePath: path, prompt, timeoutMs: config.timeoutMs,
+        ...(allowedPaths ? { allowedPaths } : {}),
         ...(config.additionalInstructions ? { additionalInstructions: config.additionalInstructions } : {})
       });
     } catch {

@@ -7,7 +7,7 @@ import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 import type { FactoryDocumentStore } from "./document-store.js";
 import { factoryWorkers, DEFAULT_FACTORY_WORKER_ID } from "./task-journal.js";
-import { directorPrompt, directorRevisionPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
+import { directorPrompt, directorRepairPrompt, directorRevisionPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
 
 export type { FactoryRoleSettings, FactoryCoordinatorSettings } from "@kripl/core";
 
@@ -72,22 +72,23 @@ export class FactoryCoordinator {
         ensure(run.snapshot.definition.autonomy !== "strict-plan", "Strict plan requires an owner-supplied plan");
         const revision = await this.assertHead();
         const documentContext = await this.loadDocumentContext();
-        let feedback: string | undefined;
+        let diagnostic = run.snapshot.lastPlanDiagnostic?.kind === "plan" && run.snapshot.lastPlanDiagnostic.revision === revision ? run.snapshot.lastPlanDiagnostic : undefined;
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
-          const outcome = await this.inspectTurn("director", revision, directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, feedback, documentContext, (run.snapshot.checks ?? []).map(({ id, description }) => ({ id, description }))));
+          const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds) : directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, undefined, documentContext, (run.snapshot.checks ?? []).map(({ id, description }) => ({ id, description })));
+          const outcome = await this.inspectTurn("director", revision, prompt);
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];
           try {
             tasks = parseFactoryPlan(outcome.result.text, run.snapshot.definition, this.settings.approvedCheckIds);
-          } catch {
-            feedback = "Output did not satisfy the JSON schema, path scope, check registry or dependency constraints.";
+          } catch (error) {
+            diagnostic = this.recordPlanFailure("plan", attempt + 1, revision, outcome.result, error);
             continue;
           }
           this.append({ type: "tasks.added", tasks });
           if (run.snapshot.definition.autonomy === "autonomous") this.append({ type: "run.started" });
           return this.result("progress");
         }
-        return this.result("blocked", "Director did not produce a valid plan within the repair limit");
+        return this.result("blocked", "Director plan rejected: " + (diagnostic?.error ?? "Repair limit reached"));
       } catch (error) {
         if (error instanceof Blocked) return this.result("blocked", error.message);
         throw error;
@@ -104,26 +105,36 @@ export class FactoryCoordinator {
         ensure(request.trim().length > 0 && request.length <= 32768, "Invalid revision request");
         const revision = await this.assertHead();
         const documentContext = await this.loadDocumentContext();
-        let feedback: string | undefined;
+        let diagnostic: ReturnType<FactoryCoordinator["recordPlanFailure"]> | undefined;
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
-          const outcome = await this.inspectTurn("director", revision, directorRevisionPrompt(run.snapshot, request, revision, this.settings.approvedCheckIds, documentContext, feedback));
+          const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds) : directorRevisionPrompt(run.snapshot, request, revision, this.settings.approvedCheckIds, documentContext);
+          const outcome = await this.inspectTurn("director", revision, prompt);
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];
           try {
             tasks = parseFactoryPlan(outcome.result.text, run.snapshot.definition, this.settings.approvedCheckIds, run.snapshot);
-          } catch {
-            feedback = "Output did not satisfy the revision constraints, approved checks or graph.";
+          } catch (error) {
+            diagnostic = this.recordPlanFailure("revision", attempt + 1, revision, outcome.result, error);
             continue;
           }
           this.append({ type: "plan.revision-proposed", proposal: { request, tasks } });
           return this.result("progress");
         }
-        return this.result("blocked", "Director did not produce a valid revision within the repair limit");
+        return this.result("blocked", "Director revision rejected: " + (diagnostic?.error ?? "Repair limit reached"));
       } catch (error) {
         if (error instanceof Blocked) return this.result("blocked", error.message);
         throw error;
       }
     });
+  }
+
+  private recordPlanFailure(kind: "plan" | "revision", attempt: number, revision: string, result: FactoryTurnResult, error: unknown) {
+    const diagnostic = {
+      id: randomUUID(), kind, attempt, revision, timestamp: Date.now(), response: result.text.slice(0, 512 * 1024),
+      error: (error instanceof Error ? error.message : "Invalid plan").slice(0, 2048), tokens: result.totalTokens
+    };
+    this.append({ type: "plan.invalid", diagnostic });
+    return diagnostic;
   }
 
   proposeOwnerRevision(text: string): Promise<FactoryStoredRun> {

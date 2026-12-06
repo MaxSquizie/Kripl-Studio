@@ -96,6 +96,17 @@ export interface FactoryPlanRevision {
   tasks: FactoryTaskDefinition[];
 }
 
+export interface FactoryPlanDiagnostic {
+  id: string;
+  kind: "plan" | "revision";
+  attempt: number;
+  revision: string;
+  timestamp: number;
+  response: string;
+  error: string;
+  tokens: number | null;
+}
+
 export interface FactorySnapshot {
   definition: FactoryDefinition;
   phase: FactoryPhase;
@@ -105,6 +116,7 @@ export interface FactorySnapshot {
   autoConfirmRequests?: boolean;
   checks?: FactoryConfiguredCheck[];
   pendingPlanRevision?: FactoryPlanRevision;
+  lastPlanDiagnostic?: FactoryPlanDiagnostic;
 }
 
 type Attempt = { taskId: string; attemptId: string };
@@ -116,6 +128,7 @@ export type FactoryEvent =
   | { type: "run.completed" }
   | { type: "run.recovered" }
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
+  | { type: "plan.invalid"; diagnostic: FactoryPlanDiagnostic }
   | { type: "plan.revision-proposed"; proposal: FactoryPlanRevision }
   | { type: "plan.revision-accepted" }
   | { type: "plan.revision-discarded" }

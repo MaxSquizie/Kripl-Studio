@@ -177,9 +177,22 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       state.workers = workers;
       return;
     }
+    case "plan.invalid": {
+      const diagnostic = event.diagnostic;
+      ensure(diagnostic && nonempty(diagnostic.id) && (diagnostic.kind === "plan" || diagnostic.kind === "revision") &&
+        Number.isSafeInteger(diagnostic.attempt) && diagnostic.attempt >= 1 && diagnostic.attempt <= 4 &&
+        revision(diagnostic.revision) && Number.isSafeInteger(diagnostic.timestamp) && diagnostic.timestamp >= 0 &&
+        typeof diagnostic.response === "string" && diagnostic.response.length <= 512 * 1024 &&
+        nonempty(diagnostic.error) && diagnostic.error.length <= 2048 &&
+        (diagnostic.tokens === null || Number.isSafeInteger(diagnostic.tokens) && diagnostic.tokens >= 0), "Invalid plan diagnostic");
+      ensure(!state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Plan diagnostic requires idle tasks");
+      state.lastPlanDiagnostic = diagnostic;
+      return;
+    }
     case "plan.revision-proposed":
       ensure(state.tasks.length > 0 && !state.pendingPlanRevision && nonempty(event.proposal.request) && event.proposal.request.length <= 32768, "Invalid or pending plan revision");
       revisedTaskStates(state, event.proposal.tasks);
+      delete state.lastPlanDiagnostic;
       state.pendingPlanRevision = event.proposal;
       return;
     case "plan.revision-accepted":
@@ -194,6 +207,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     case "tasks.added":
       ensure(!state.pendingPlanRevision && event.tasks.length > 0, "Empty task batch or pending revision");
       validateGraph([...state.tasks.map(task => task.definition), ...event.tasks]);
+      delete state.lastPlanDiagnostic;
       state.tasks.push(...event.tasks.map(definition => ({ definition, status: "queued" as const, attempts: 0 })));
       return;
   }

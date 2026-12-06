@@ -358,6 +358,11 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
                 {["held", "failed", "rejected"].includes(task.status) && task.attempts < task.definition.maxAttempts && phase === "running" && <button className="factory-text-action" disabled={disabled} onClick={() => command("retry", { taskId: task.definition.id })}>Retry</button>}
               </div>)}
             </section>
+            {snapshot.lastPlanDiagnostic && <section className="factory-revision">
+              <div className="factory-heading"><span>Director · rejected plan</span><button className="factory-text-action" onClick={() => { const diagnostic = snapshot.lastPlanDiagnostic!; detailVersion.current++; setDetail({ title: "Director response", kind: "text", text: diagnostic.error + "\n\n" + diagnostic.response }); }}>View response</button></div>
+              <p>{snapshot.lastPlanDiagnostic.error}</p>
+              <p className="sidebar-note">Attempt {snapshot.lastPlanDiagnostic.attempt} · {snapshot.lastPlanDiagnostic.tokens?.toLocaleString() ?? "Unknown"} tokens</p>
+            </section>}
             {pendingRevision && <section className="factory-revision">
               <div className="factory-heading"><span>Proposed plan revision</span></div>
               <p>{pendingRevision.request}</p>

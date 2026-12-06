@@ -1,0 +1,203 @@
+import type { FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryGateEvidence, FactoryJudgeEvidence, FactorySnapshot, FactoryTaskDefinition, FactoryTaskState } from "@kripl/core";
+
+function ensure(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+const nonempty = (v: string) => typeof v === "string" && v.trim().length > 0;
+const revision = (v: string) => typeof v === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(v);
+const unique = (values: string[]) => values.every(nonempty) && new Set(values).size === values.length;
+
+function validateGraph(tasks: FactoryTaskDefinition[]): void {
+  const ids = new Set(tasks.map(task => task.id));
+  ensure(ids.size === tasks.length, "Duplicate task ID");
+  const pending = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const task of tasks) {
+    ensure([task.id, task.title, task.instruction].every(nonempty), "Invalid task");
+    ensure(Number.isSafeInteger(task.maxAttempts) && task.maxAttempts > 0, "Invalid attempt limit");
+    ensure(unique(task.dependencies) && unique(task.allowedPaths), "Duplicate or empty dependency or path");
+    ensure(task.criteria.length > 0 && unique(task.criteria.map(c => c.id)), "Missing or duplicate acceptance criteria");
+    for (const criterion of task.criteria) {
+      ensure(nonempty(criterion.description) && (criterion.proof.kind === "manual" || (criterion.proof.kind === "check" && nonempty(criterion.proof.checkId))), "Invalid acceptance proof");
+    }
+    pending.set(task.id, task.dependencies.length);
+    for (const dependency of task.dependencies) {
+      ensure(ids.has(dependency), "Unknown dependency");
+      const next = dependents.get(dependency) ?? [];
+      next.push(task.id);
+      dependents.set(dependency, next);
+    }
+  }
+  const queue = tasks.filter(task => task.dependencies.length === 0).map(task => task.id);
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    for (const id of dependents.get(queue[cursor]!) ?? []) {
+      const remaining = pending.get(id)! - 1;
+      pending.set(id, remaining);
+      if (remaining === 0) queue.push(id);
+    }
+  }
+  ensure(queue.length === tasks.length, "Task graph contains a cycle");
+}
+
+function gatePassed(task: FactoryTaskState, evidence: FactoryGateEvidence, expected: string): boolean {
+  ensure(revision(expected) && evidence.revision === expected, "Stale gate evidence");
+  const ids = evidence.results.map(r => r.criterionId);
+  ensure(unique(ids) && ids.length === task.definition.criteria.length, "Incomplete or duplicate gate evidence");
+  const results = new Map(evidence.results.map(r => [r.criterionId, r.status]));
+  for (const criterion of task.definition.criteria) {
+    const status = results.get(criterion.id);
+    ensure(status === "passed" || status === "failed" || status === "unavailable", "Missing or invalid proof result");
+  }
+  return task.definition.criteria.every(c => c.proof.kind === "check" && results.get(c.id) === "passed");
+}
+
+function validateJudge(task: FactoryTaskState, evidence: FactoryJudgeEvidence, expected: string): void {
+  ensure(revision(expected) && evidence.revision === expected, "Stale judge evidence");
+  ensure(nonempty(evidence.judgeId) && evidence.judgeId !== task.workerId, "Judge must be independent of worker");
+  ensure(["accept", "reject", "hold"].includes(evidence.verdict), "Invalid verdict");
+  ensure(evidence.findings.every(nonempty) && (evidence.verdict === "accept" || evidence.findings.length > 0), "Invalid findings");
+}
+
+function ready(task: FactoryTaskState, tasks: FactoryTaskState[]): boolean {
+  return task.status === "queued" && task.attempts < task.definition.maxAttempts &&
+    task.definition.dependencies.every(id => tasks.some(dep => dep.definition.id === id && dep.status === "integrated"));
+}
+
+function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<string>): void {
+  ensure(state.phase !== "stopped" && state.phase !== "completed", "Factory is terminal");
+  switch (event.type) {
+    case "run.started":
+      ensure(state.phase === "draft", "Factory already started");
+      state.phase = "running";
+      return;
+    case "run.paused":
+      ensure(state.phase === "running", "Factory is not running");
+      state.phase = "paused";
+      return;
+    case "run.resumed":
+      ensure(state.phase === "paused", "Factory is not paused");
+      state.phase = "running";
+      return;
+    case "run.stopped":
+      state.phase = "stopped";
+      return;
+    case "run.completed":
+      ensure(state.phase === "running" && state.tasks.length > 0 && state.tasks.every(task => task.status === "integrated"), "Unfinished tasks");
+      state.phase = "completed";
+      return;
+    case "tasks.added":
+      ensure(event.tasks.length > 0, "Empty task batch");
+      validateGraph([...state.tasks.map(task => task.definition), ...event.tasks]);
+      state.tasks.push(...event.tasks.map(definition => ({ definition, status: "queued" as const, attempts: 0 })));
+      return;
+  }
+  const task = state.tasks.find(item => item.definition.id === event.taskId);
+  ensure(task, "Unknown task");
+  if (event.type === "task.started") {
+    ensure(state.phase === "running" && ready(task, state.tasks), "Task cannot be dispatched");
+    ensure(nonempty(event.attemptId) && nonempty(event.workerId) && !used.has(event.attemptId), "Invalid or reused attempt");
+    task.attempts++;
+    task.attemptId = event.attemptId;
+    task.workerId = event.workerId;
+    task.status = "running";
+    return;
+  }
+  if (event.type === "task.retried") {
+    ensure(state.phase === "running" && ["rejected", "failed", "held"].includes(task.status) && task.attempts < task.definition.maxAttempts, "Task cannot be retried");
+    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts };
+    return;
+  }
+  if (event.type === "task.cancelled") {
+    ensure(["queued", "held", "failed", "rejected"].includes(task.status), "Task cannot be cancelled by journal");
+    task.status = "cancelled";
+    return;
+  }
+  ensure(task.attemptId === event.attemptId, "Stale attempt");
+  switch (event.type) {
+    case "task.submitted":
+      ensure(task.status === "running" && revision(event.revision), "Invalid candidate submission");
+      task.candidateRevision = event.revision;
+      task.status = "submitted";
+      return;
+    case "task.gated":
+      ensure(task.status === "submitted" && task.candidateRevision, "Task is not awaiting gate");
+      task.status = gatePassed(task, event.evidence, task.candidateRevision) ? "review" : "held";
+      task.gate = event.evidence;
+      return;
+    case "task.judged":
+      ensure(task.status === "review" && task.candidateRevision, "Task is not awaiting review");
+      validateJudge(task, event.evidence, task.candidateRevision);
+      task.judge = event.evidence;
+      task.status = event.evidence.verdict === "accept" ? "verified" : event.evidence.verdict === "reject" ? "rejected" : "held";
+      return;
+    case "task.failed":
+      ensure(["running", "submitted", "review"].includes(task.status) && nonempty(event.reason), "Invalid failure");
+      task.status = "failed";
+      task.reason = event.reason;
+      return;
+    case "task.integrated":
+      ensure(state.phase === "running" && task.status === "verified" && revision(event.revision), "Task cannot be integrated");
+      ensure(gatePassed(task, event.gate, event.revision), "Integration proof failed");
+      validateJudge(task, event.judge, event.revision);
+      ensure(event.judge.verdict === "accept", "Integration is not approved");
+      task.integrationRevision = event.revision;
+      task.status = "integrated";
+      return;
+  }
+  const unknown: never = event;
+  throw new Error("Unknown event: " + String(unknown));
+}
+
+export class FactoryTaskJournal {
+  private state: FactorySnapshot;
+  private readonly records: FactoryEventRecord[] = [];
+  private readonly used = new Set<string>();
+
+  constructor(definition: FactoryDefinition) {
+    ensure([definition.id, definition.name, definition.repositoryPath, definition.objective].every(nonempty) && revision(definition.baseRevision), "Invalid factory definition");
+    ensure(["autonomous", "plan-first", "strict-plan"].includes(definition.autonomy), "Invalid autonomy");
+    ensure(unique(definition.documents.map(d => d.id)), "Duplicate or empty document ID");
+    for (const doc of definition.documents) {
+      ensure(nonempty(doc.name) && /^[a-f0-9]{64}$/.test(doc.digest) && ["requirement", "reference", "artifact"].includes(doc.purpose), "Invalid document");
+    }
+    this.state = { definition: structuredClone(definition), phase: "draft", sequence: 0, tasks: [] };
+  }
+
+  snapshot(): FactorySnapshot {
+    return structuredClone(this.state);
+  }
+
+  events(): FactoryEventRecord[] {
+    return structuredClone(this.records);
+  }
+
+  dispatchable(): FactoryTaskDefinition[] {
+    if (this.state.phase !== "running") return [];
+    return structuredClone(this.state.tasks.filter(task => ready(task, this.state.tasks)).map(task => task.definition));
+  }
+
+  append(event: FactoryEvent, timestamp = Date.now()): FactoryEventRecord {
+    const record: FactoryEventRecord = { schemaVersion: 1, runId: this.state.definition.id, sequence: this.state.sequence + 1, timestamp, event };
+    this.apply(record);
+    return structuredClone(record);
+  }
+
+  private apply(record: FactoryEventRecord): void {
+    ensure(record.schemaVersion === 1 && record.runId === this.state.definition.id && record.sequence === this.state.sequence + 1, "Invalid record identity or sequence");
+    ensure(Number.isSafeInteger(record.timestamp) && record.timestamp >= 0, "Invalid timestamp");
+    const next = structuredClone(this.state);
+    const copy = structuredClone(record);
+    reduce(next, copy.event, this.used);
+    next.sequence = copy.sequence;
+    this.state = next;
+    this.records.push(copy);
+    if (copy.event.type === "task.started") this.used.add(copy.event.attemptId);
+  }
+
+  static replay(definition: FactoryDefinition, records: readonly FactoryEventRecord[]): FactoryTaskJournal {
+    const journal = new FactoryTaskJournal(definition);
+    for (const record of records) journal.apply(record);
+    return journal;
+  }
+}

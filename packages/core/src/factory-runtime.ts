@@ -1,0 +1,122 @@
+import type { LocalModelSelection } from "./model-provider.js";
+
+export type FactoryRole = "director" | "worker" | "judge" | "researcher";
+export type FactoryAutonomy = "autonomous" | "plan-first" | "strict-plan";
+export type FactoryPhase = "draft" | "running" | "paused" | "stopped" | "completed";
+export type FactoryTaskStatus = "queued" | "running" | "submitted" | "review" | "verified" | "held" | "rejected" | "failed" | "integrated" | "cancelled";
+
+export interface FactoryDocument {
+  id: string;
+  name: string;
+  digest: string;
+  purpose: "requirement" | "reference" | "artifact";
+}
+
+export interface FactoryDefinition {
+  id: string;
+  name: string;
+  repositoryPath: string;
+  baseRevision: string;
+  objective: string;
+  autonomy: FactoryAutonomy;
+  documents: FactoryDocument[];
+}
+
+export interface FactoryCriterion {
+  id: string;
+  description: string;
+  proof: { kind: "check"; checkId: string } | { kind: "manual" };
+}
+
+export interface FactoryTaskDefinition {
+  id: string;
+  title: string;
+  instruction: string;
+  dependencies: string[];
+  allowedPaths: string[];
+  criteria: FactoryCriterion[];
+  maxAttempts: number;
+}
+
+export interface FactoryGateEvidence {
+  revision: string;
+  results: { criterionId: string; status: "passed" | "failed" | "unavailable" }[];
+}
+
+export interface FactoryJudgeEvidence {
+  revision: string;
+  judgeId: string;
+  verdict: "accept" | "reject" | "hold";
+  findings: string[];
+}
+
+export interface FactoryTaskState {
+  definition: FactoryTaskDefinition;
+  status: FactoryTaskStatus;
+  attempts: number;
+  attemptId?: string;
+  workerId?: string;
+  candidateRevision?: string;
+  integrationRevision?: string;
+  gate?: FactoryGateEvidence;
+  judge?: FactoryJudgeEvidence;
+  reason?: string;
+}
+
+export interface FactorySnapshot {
+  definition: FactoryDefinition;
+  phase: FactoryPhase;
+  sequence: number;
+  tasks: FactoryTaskState[];
+}
+
+type Attempt = { taskId: string; attemptId: string };
+export type FactoryEvent =
+  | { type: "run.started" }
+  | { type: "run.paused" }
+  | { type: "run.resumed" }
+  | { type: "run.stopped" }
+  | { type: "run.completed" }
+  | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
+  | ({ type: "task.started"; workerId: string } & Attempt)
+  | ({ type: "task.submitted"; revision: string } & Attempt)
+  | ({ type: "task.gated"; evidence: FactoryGateEvidence } & Attempt)
+  | ({ type: "task.judged"; evidence: FactoryJudgeEvidence } & Attempt)
+  | ({ type: "task.failed"; reason: string } & Attempt)
+  | { type: "task.retried"; taskId: string }
+  | { type: "task.cancelled"; taskId: string }
+  | ({ type: "task.integrated"; revision: string; gate: FactoryGateEvidence; judge: FactoryJudgeEvidence } & Attempt);
+
+export interface FactoryEventRecord {
+  schemaVersion: 1;
+  runId: string;
+  sequence: number;
+  timestamp: number;
+  event: FactoryEvent;
+}
+
+export type FactoryModelCapability = "tools" | "images" | "structured-output";
+export interface FactoryModelProfile {
+  id: string;
+  connection: LocalModelSelection;
+  resourceGroup: string;
+  maxConcurrent: number;
+  roles: FactoryRole[];
+  capabilities: FactoryModelCapability[];
+}
+
+export interface FactoryResourceGroup {
+  id: string;
+  maxConcurrent: number;
+}
+
+export interface FactoryModelRequest {
+  role: FactoryRole;
+  requiredCapabilities: FactoryModelCapability[];
+  preferredModelId?: string;
+}
+
+export interface FactoryModelLease {
+  id: string;
+  model: FactoryModelProfile;
+}

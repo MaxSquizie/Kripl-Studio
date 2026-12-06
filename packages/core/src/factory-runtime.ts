@@ -96,6 +96,13 @@ export interface FactoryPlanRevision {
   tasks: FactoryTaskDefinition[];
 }
 
+export interface FactoryPlanDiscovery {
+  revision: string;
+  summary: string;
+  timestamp: number;
+  tokens: number | null;
+}
+
 export interface FactoryPlanDiagnostic {
   id: string;
   kind: "plan" | "revision";
@@ -117,6 +124,7 @@ export interface FactorySnapshot {
   checks?: FactoryConfiguredCheck[];
   pendingPlanRevision?: FactoryPlanRevision;
   lastPlanDiagnostic?: FactoryPlanDiagnostic;
+  planDiscovery?: FactoryPlanDiscovery;
 }
 
 type Attempt = { taskId: string; attemptId: string };
@@ -128,6 +136,7 @@ export type FactoryEvent =
   | { type: "run.completed" }
   | { type: "run.recovered" }
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
+  | { type: "plan.discovered"; discovery: FactoryPlanDiscovery }
   | { type: "plan.invalid"; diagnostic: FactoryPlanDiagnostic }
   | { type: "plan.revision-proposed"; proposal: FactoryPlanRevision }
   | { type: "plan.revision-accepted" }
@@ -241,6 +250,7 @@ export interface FactoryCoordinatorSettings {
   roles: Record<"director" | "worker" | "judge", FactoryRoleSettings>;
   maxPlanRepairs: number;
   maxParallelWorkers?: number;
+  stagedPlanning?: boolean;
 }
 
 export interface FactoryRunConfiguration {

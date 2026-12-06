@@ -177,6 +177,16 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       state.workers = workers;
       return;
     }
+    case "plan.discovered": {
+      const discovery = event.discovery;
+      ensure(state.phase === "draft" && state.tasks.length === 0 && !state.planDiscovery && discovery &&
+        revision(discovery.revision) && discovery.revision === state.definition.baseRevision &&
+        nonempty(discovery.summary) && discovery.summary.length <= 32768 &&
+        Number.isSafeInteger(discovery.timestamp) && discovery.timestamp >= 0 &&
+        (discovery.tokens === null || Number.isSafeInteger(discovery.tokens) && discovery.tokens >= 0), "Invalid planning discovery");
+      state.planDiscovery = discovery;
+      return;
+    }
     case "plan.invalid": {
       const diagnostic = event.diagnostic;
       ensure(diagnostic && nonempty(diagnostic.id) && (diagnostic.kind === "plan" || diagnostic.kind === "revision") &&

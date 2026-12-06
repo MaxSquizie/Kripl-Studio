@@ -148,7 +148,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         limits: { totalTokens },
         models: [{ id: "local", connection: model, resourceGroup: "local", maxConcurrent: slots, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
         resourceGroups: [{ id: "local", maxConcurrent: slots }],
-        coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, maxParallelWorkers: slots, roles: { director: role, worker: role, judge: role } }
+        coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: true, roles: { director: role, worker: role, judge: role } }
       });
       setDraft(emptyDraft());
       await refreshList();
@@ -373,6 +373,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
                 {["held", "failed", "rejected"].includes(task.status) && task.attempts < task.definition.maxAttempts && phase === "running" && <button className="factory-text-action" disabled={disabled} onClick={() => command("retry", { taskId: task.definition.id })}>Retry</button>}
               </div>)}
             </section>
+            {snapshot.planDiscovery && snapshot.tasks.length === 0 && <div className="factory-heading"><span>Repository review saved</span><button className="factory-text-action" onClick={() => { detailVersion.current++; setDetail({ title: "Director discovery", kind: "text", text: snapshot.planDiscovery!.summary }); }}>View</button></div>}
             {snapshot.lastPlanDiagnostic && <section className="factory-revision">
               <div className="factory-heading"><span>Director · rejected plan</span><button className="factory-text-action" onClick={() => { const diagnostic = snapshot.lastPlanDiagnostic!; detailVersion.current++; setDetail({ title: "Director response", kind: "text", text: diagnostic.error + "\n\n" + diagnostic.response }); }}>View response</button></div>
               <p>{snapshot.lastPlanDiagnostic.error}</p>

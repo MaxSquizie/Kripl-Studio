@@ -7,7 +7,7 @@ import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 import type { FactoryDocumentStore } from "./document-store.js";
 import { factoryWorkers, DEFAULT_FACTORY_WORKER_ID } from "./task-journal.js";
-import { directorPrompt, directorRepairPrompt, directorRevisionPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
+import { directorPrompt, directorDiscoveryPrompt, directorRepairPrompt, directorRevisionPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
 
 export type { FactoryRoleSettings, FactoryCoordinatorSettings } from "@kripl/core";
 
@@ -73,9 +73,17 @@ export class FactoryCoordinator {
         const revision = await this.assertHead();
         const documentContext = await this.loadDocumentContext();
         let diagnostic = run.snapshot.lastPlanDiagnostic?.kind === "plan" && run.snapshot.lastPlanDiagnostic.revision === revision ? run.snapshot.lastPlanDiagnostic : undefined;
+        let discovery = run.snapshot.planDiscovery;
+        if (this.settings.stagedPlanning && !discovery && !diagnostic) {
+          const outcome = await this.inspectTurn("director", revision, directorDiscoveryPrompt(run.snapshot.definition, documentContext));
+          this.requireCompleted(outcome);
+          ensure(outcome.result.text.length <= 32768, "Director discovery exceeded 32768 characters");
+          discovery = { revision, summary: outcome.result.text, timestamp: Date.now(), tokens: outcome.result.totalTokens };
+          this.append({ type: "plan.discovered", discovery });
+        }
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
-          const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds, run.snapshot.definition.objective) : directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, undefined, documentContext, (run.snapshot.checks ?? []).map(({ id, description }) => ({ id, description })));
-          const outcome = await this.inspectTurn("director", revision, prompt, undefined, undefined, Boolean(diagnostic));
+          const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds, run.snapshot.definition.objective) : directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, undefined, documentContext, (run.snapshot.checks ?? []).map(({ id, description }) => ({ id, description })), discovery?.summary);
+          const outcome = await this.inspectTurn("director", revision, prompt, undefined, undefined, Boolean(diagnostic || discovery));
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];
           try {

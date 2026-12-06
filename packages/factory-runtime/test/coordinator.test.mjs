@@ -67,7 +67,10 @@ async function fixture(t, options = {}) {
         if (launch.role === "director") {
           directorCalls++;
           directorPrompts.push(message);
-          if (options.invalidAllPlans || (options.invalidFirstPlan && directorCalls === 1)) {
+          if (options.staged && directorCalls === 1) {
+            assert.match(message, /Discovery stage only/);
+            response = "Repository discovery: a.txt and b.txt; second task depends on first.";
+          } else if (options.invalidAllPlans || (options.invalidFirstPlan && directorCalls === 1)) {
             response = JSON.stringify({ tasks: [{ ...plan.tasks[0], criteria: [{ id: "c", description: "File content", proof: { kind: "check", checkId: "not-approved" } }] }] });
           } else if (options.revision && directorCalls > 1) {
             assert.match(message, /Revise the existing plan/);
@@ -107,7 +110,7 @@ async function fixture(t, options = {}) {
   }};
   const turns = new FactoryAgentTurnExecutor(host);
   const config = { reservationTokens: 50, timeoutMs: 10000 };
-  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, maxParallelWorkers: slots, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
+  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: options.staged === true, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
   return { store, workspace, coordinator, launches, directorPrompts, git, base, peak: () => peakWorkers };
 }
 
@@ -346,4 +349,18 @@ test("invalid plans retain actual rejected JSON and field error across reopen an
   assert.deepEqual(f.launches.map(launch => launch.access), ["read-only", "no-tools", "no-tools", "no-tools"]);
   assert.ok(f.directorPrompts[2].includes(diagnostic.response));
   assert.equal(f.store.get("run").snapshot.tasks.length, 0);
+});
+
+test("staged planning preserves discovery and synthesizes the complete plan without tools", async t => {
+  const f = await fixture(t, { staged: true });
+  const result = await f.coordinator.proposePlan();
+  assert.equal(result.kind, "progress");
+  assert.deepEqual(f.launches.map(launch => launch.access), ["read-only", "no-tools"]);
+  assert.match(f.directorPrompts[1], /Synthesis stage/);
+  assert.match(f.directorPrompts[1], /Repository discovery: a.txt and b.txt/);
+  assert.equal(result.snapshot.snapshot.planDiscovery.summary, "Repository discovery: a.txt and b.txt; second task depends on first.");
+  assert.deepEqual(result.snapshot.snapshot.tasks.map(task => task.definition), plan.tasks);
+  assert.equal(result.snapshot.budget.spent, 20);
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
 });

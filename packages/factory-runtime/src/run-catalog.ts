@@ -95,6 +95,7 @@ export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest 
   });
   new FactoryModelPool(models, resourceGroups);
   const coordinator = record(request.coordinator);
+  ensure(coordinator.stagedPlanning === undefined || typeof coordinator.stagedPlanning === "boolean", "Invalid staged planning setting");
   const roles = record(coordinator.roles);
   const approvedCheckIds = list(coordinator.approvedCheckIds, 128).map(identifier);
   ensure(new Set(approvedCheckIds).size === approvedCheckIds.length, "Duplicate approved check ID");
@@ -109,7 +110,7 @@ export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest 
     name: str(request.name, 256), repositoryPath, baseRevision, objective: str(request.objective, 65536), autonomy: request.autonomy as FactoryAutonomy,
     documents, limits: { totalTokens, ...(perTaskTokens === undefined ? {} : { perTaskTokens }) },
     models, resourceGroups,
-    coordinator: { approvedCheckIds, roles: roleConfigs, maxPlanRepairs: integer(coordinator.maxPlanRepairs, 0, 3), ...(coordinator.maxParallelWorkers === undefined ? {} : { maxParallelWorkers: integer(coordinator.maxParallelWorkers, 1, 8) }) }
+    coordinator: { approvedCheckIds, roles: roleConfigs, maxPlanRepairs: integer(coordinator.maxPlanRepairs, 0, 3), ...(typeof coordinator.stagedPlanning === "boolean" ? { stagedPlanning: coordinator.stagedPlanning } : {}), ...(coordinator.maxParallelWorkers === undefined ? {} : { maxParallelWorkers: integer(coordinator.maxParallelWorkers, 1, 8) }) }
   };
 }
 

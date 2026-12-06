@@ -2,6 +2,7 @@ import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesk
 import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
 import { mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { AgentOperationQueue } from "./agent-operation-queue.js";
 
 export interface FactoryDesktopServiceOptions {
   storageRoot: string;
@@ -53,7 +54,7 @@ export class FactoryDesktopService {
   private readonly documents: FactoryDocumentStore;
   private readonly catalog: FactoryRunCatalog;
   private readonly issued = new Map<string, FactoryDocument>();
-  private queue: Promise<void> = Promise.resolve();
+  private readonly operations = new AgentOperationQueue();
 
   private constructor(private readonly options: FactoryDesktopServiceOptions, private readonly store: FactorySqliteStore) {
     this.documents = new FactoryDocumentStore(join(options.storageRoot, "documents"));
@@ -83,7 +84,7 @@ export class FactoryDesktopService {
   }
 
   create(value: unknown): Promise<FactoryRunView> {
-    return this.serial(async () => {
+    return this.operations.run(async () => {
       const request: FactoryCreateRequest = parseFactoryCreateRequest(value);
       ensure(this.options.isKnownProject(request.repositoryPath), "Select a known project");
       ensure(request.coordinator.approvedCheckIds.length === 0, "Factory check approval is not connected yet");
@@ -99,7 +100,7 @@ export class FactoryDesktopService {
   }
 
   pick(value: unknown): Promise<FactoryDocument[]> {
-    return this.serial(async () => {
+    return this.operations.run(async () => {
       const kind = purpose(value);
       const paths = await this.options.pickDocuments();
       ensure(paths.length <= 32, "Select at most 32 documents");
@@ -118,7 +119,7 @@ export class FactoryDesktopService {
   command(runId: unknown, value: unknown): Promise<FactoryDesktopCommandResult> {
     const id = identifier(runId);
     const command = parseCommand(value);
-    return this.serial(async () => {
+    return this.operations.run(async () => {
       const current = this.catalog.get(id);
       ensure(!current.recoveryRequired, "Factory requires explicit host recovery");
       ensure(current.run.snapshot.sequence === command.expectedSequence, "Stale factory sequence");
@@ -132,6 +133,7 @@ export class FactoryDesktopService {
       try {
         await lock.writeFile(JSON.stringify({ runId: id, pid: process.pid }));
         await lock.sync();
+        ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
         if (command.kind === "pause" || command.kind === "resume" || command.kind === "stop") {
@@ -173,9 +175,4 @@ export class FactoryDesktopService {
     });
   }
 
-  private serial<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(operation);
-    this.queue = result.then(() => undefined, () => undefined);
-    return result;
-  }
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,10 @@ import { buildSync } from "esbuild";
 
 const compiled = buildSync({
   entryPoints: [fileURLToPath(new URL("../src/main/factory-ipc.ts", import.meta.url))],
-  alias: { "@kripl/factory-runtime": fileURLToPath(new URL("../../../packages/factory-runtime/src/index.ts", import.meta.url)) },
+  alias: {
+    "@kripl/factory-runtime": fileURLToPath(new URL("../../../packages/factory-runtime/src/index.ts", import.meta.url)),
+    "@kripl/local-openai-provider": fileURLToPath(new URL("../../../packages/local-openai-provider/src/endpoint-policy.ts", import.meta.url))
+  },
   bundle: true, platform: "node", format: "cjs", packages: "external", write: false
 }).outputFiles[0].text;
 const mod = { exports: {} };
@@ -53,4 +56,95 @@ test("desktop factory catalog only creates drafts for known projects and picker-
   assert.equal(service.list().length, 1);
   assert.equal(git("rev-parse", "HEAD"), baseRevision);
   assert.equal(git("status", "--porcelain"), "");
+});
+
+test("desktop commands use the configured host, enforce sequence and hold unavailable proof", async t => {
+  const root = await mkdtemp(join(tmpdir(), "kripl-factory-execution-"));
+  const source = join(root, "source");
+  await mkdir(source);
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgSign=false", ...args], { cwd: source, encoding: "utf8", windowsHide: true }).trim();
+  git("init", "-b", "main");
+  await writeFile(join(source, "base.txt"), "base");
+  git("add", ".");
+  git("commit", "-m", "base");
+  const task = { id: "task", title: "Implement", instruction: "Create result.txt", dependencies: [], allowedPaths: ["result.txt"], criteria: [{ id: "proof", description: "Owner verifies", proof: { kind: "manual" } }], maxAttempts: 2 };
+  const roles = [];
+  let admissions = 0;
+  let admitted = false;
+  let quarantined = false;
+  const service = await FactoryDesktopService.open({
+    storageRoot: join(root, "factory"),
+    isKnownProject: path => path === source,
+    pickDocuments: async () => [],
+    execution: {
+      async probeModel(model) {
+        assert.equal(admitted, true);
+        assert.equal(model.connection.endpoint, "http://127.0.0.1:1234/v1");
+        return true;
+      },
+      async withInference(operation) {
+        assert.equal(admitted, false);
+        admissions++;
+        admitted = true;
+        try { return await operation(); } finally { admitted = false; }
+      },
+      onUnconfirmedTermination() { quarantined = true; },
+      createHost() {
+        return { async create(launch) {
+          assert.equal(admitted, true);
+          roles.push(launch.role);
+          let listener = () => {};
+          let workspace;
+          let sent;
+          let answer;
+          return {
+            id: launch.agentId,
+            async start(options) { workspace = options.workspacePath; listener({ type: "agent.status", status: "ready" }); },
+            async send(input) {
+              sent = input.text;
+              listener({ type: "agent.status", status: "running" });
+              if (launch.role === "director") answer = JSON.stringify({ tasks: [task] });
+              else {
+                assert.equal(launch.role, "worker");
+                await writeFile(join(workspace, "result.txt"), "Implemented");
+                answer = "Done";
+              }
+              listener({ type: "agent.usage", totalTokens: 10 });
+              listener({ type: "agent.status", status: "ready" });
+            },
+            async getSessionSnapshot() { return { sessionId: launch.agentId, messageCount: sent ? 2 : 0, messages: sent ? [{ role: "user", text: sent }, { role: "assistant", text: answer }] : [] }; },
+            async dispose() {},
+            subscribe(fn) { listener = fn; return () => { listener = () => {}; }; }
+          };
+        } };
+      }
+    }
+  });
+  t.after(async () => { service.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  const role = { reservationTokens: 100, timeoutMs: 10000 };
+  const created = await service.create({
+    name: "Run", repositoryPath: source, baseRevision: git("rev-parse", "HEAD"), objective: "Implement", autonomy: "plan-first", documents: [],
+    limits: { totalTokens: 1000 },
+    models: [{ id: "local", connection: { endpoint: "http://localhost:1234", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
+    resourceGroups: [{ id: "gpu", maxConcurrent: 1 }],
+    coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, roles: { director: role, worker: role, judge: role } }
+  });
+  const id = created.run.snapshot.definition.id;
+  const command = (kind, extra = {}) => service.command(id, { kind, expectedSequence: service.get(id).run.snapshot.sequence, ...extra });
+  await assert.rejects(command("plan", { expectedSequence: 99 }), /Stale factory sequence/);
+  const planned = await command("plan");
+  assert.equal(planned.view.run.snapshot.phase, "draft");
+  assert.equal(planned.view.run.snapshot.tasks.length, 1);
+  assert.equal((await command("approve")).view.run.snapshot.phase, "running");
+  assert.equal((await command("pause")).view.run.snapshot.phase, "paused");
+  assert.equal((await command("resume")).view.run.snapshot.phase, "running");
+  const executed = await command("step");
+  assert.equal(executed.view.run.snapshot.tasks[0].status, "held");
+  assert.equal(executed.view.run.budget.spent, 20);
+  assert.deepEqual(roles, ["director", "worker"]);
+  assert.equal(admissions, 2);
+  assert.equal(quarantined, false);
+  assert.equal(git("status", "--porcelain"), "");
+  await assert.rejects(readFile(join(source, "result.txt")), /ENOENT/);
+  assert.equal((await command("stop")).view.run.snapshot.phase, "stopped");
 });

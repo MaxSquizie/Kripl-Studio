@@ -87,6 +87,8 @@ export interface FactoryTaskState {
   replanAttempts?: number;
   extraAttempts?: number;
   recoveryDiagnostic?: string;
+  graphRecoveryFailures?: number;
+  workerDiagnostic?: string;
   attemptId?: string;
   workerId?: string;
   assignedWorkerId?: string;
@@ -105,9 +107,23 @@ export function factoryTaskAttemptLimit(task: FactoryTaskState): number {
   return task.definition.maxAttempts + (task.extraAttempts ?? 0);
 }
 
+export interface FactoryTaskReplacement {
+  taskId: string;
+  completionTaskId: string;
+  reason: string;
+}
+
+export interface FactoryRetiredTask {
+  task: FactoryTaskState;
+  replacementIds: string[];
+  completionTaskId: string;
+  reason: string;
+}
+
 export interface FactoryPlanRevision {
   request: string;
   tasks: FactoryTaskDefinition[];
+  replacement?: FactoryTaskReplacement;
 }
 
 export interface FactoryPlanDiscovery {
@@ -175,6 +191,7 @@ export interface FactorySnapshot {
   stoppedFrom?: "draft" | "running" | "paused";
   sequence: number;
   tasks: FactoryTaskState[];
+  retiredTasks?: FactoryRetiredTask[];
   workers?: FactoryWorkerProfile[];
   autoConfirmRequests?: boolean;
   autonomousAcceptance?: boolean;
@@ -184,6 +201,9 @@ export interface FactorySnapshot {
   planDiscovery?: FactoryPlanDiscovery;
   criticEnabled?: true;
   criticAttempts?: Record<FactoryCriticStage, number>;
+  criticAttemptWindows?: Partial<Record<FactoryCriticStage, { key: string; count: number }>>;
+  criticRepairWindow?: { key: string; count: number };
+  criticFinalWindow?: { key: string; count: number };
   criticRepairs?: number;
   criticFinalAttempts?: number;
   criticPlan?: FactoryCriticAudit;
@@ -227,7 +247,7 @@ export type FactoryEvent =
   | { type: "check.removed"; checkId: string }
   | { type: "task.assigned"; taskId: string; workerId: string | null }
   | ({ type: "task.started"; workerId: string } & Attempt)
-  | ({ type: "task.submitted"; revision: string } & Attempt)
+  | ({ type: "task.submitted"; revision: string; workerDiagnostic?: string } & Attempt)
   | ({ type: "task.manual-approved"; revision: string; criterionIds: string[] } & Attempt)
   | ({ type: "task.gated"; evidence: FactoryGateEvidence } & Attempt)
   | ({ type: "task.judged"; evidence: FactoryJudgeEvidence } & Attempt)
@@ -236,6 +256,7 @@ export type FactoryEvent =
   | { type: "task.retried"; taskId: string }
   | { type: "task.replan-attempted"; taskId: string }
   | { type: "task.replan-failed"; taskId: string; reason: string }
+  | { type: "task.graph-recovery-failed"; taskId: string; reason: string }
   | { type: "task.replanned"; taskId: string; instruction: string }
   | { type: "task.cancelled"; taskId: string }
   | ({ type: "task.integrated"; revision: string; gate: FactoryGateEvidence; judge: FactoryJudgeEvidence } & Attempt);

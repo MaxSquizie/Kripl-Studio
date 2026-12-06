@@ -135,3 +135,26 @@ test("routing respects capabilities, roles, availability and loopback policy", (
   remote.connection.endpoint = "https://example.com/v1";
   assert.throws(() => new FactoryModelPool([remote], [{ id: "gpu", maxConcurrent: 1 }]), /loopback/);
 });
+
+
+test("replacement revisions retain prior acceptance obligations and history across replay and subsequent graph edits", () => {
+  const j = journal([task("a"), task("b", ["a"])]);
+  start(j);
+  j.append({ type: "task.failed", taskId: "a", attemptId: "attempt-1", reason: "Timeout" });
+  const proposal = { request: "Decompose", replacement: { taskId: "a", completionTaskId: "finish", reason: "Split the timed-out task" }, tasks: [task("part"), task("finish")] };
+  const weakened = structuredClone(proposal);
+  weakened.tasks[1].criteria[0].proof = { kind: "manual" };
+  assert.throws(() => j.append({ type: "plan.revision-proposed", proposal: weakened }), /preserve every original criterion/);
+  const cyclic = structuredClone(proposal);
+  cyclic.tasks[0].dependencies = ["finish"];
+  assert.throws(() => j.append({ type: "plan.revision-proposed", proposal: cyclic }), /cycle/);
+  j.append({ type: "plan.revision-proposed", proposal });
+  j.append({ type: "plan.revision-accepted" });
+  assert.equal(j.snapshot().retiredTasks[0].task.status, "failed");
+  assert.deepEqual(j.dispatchable().map(item => item.id), ["part"]);
+  assert.deepEqual(j.snapshot().tasks.find(item => item.definition.id === "b").definition.dependencies, ["finish"]);
+  assert.throws(() => j.append({ type: "plan.revision-proposed", proposal: { request: "Bypass", tasks: [task("finish")] } }), /retain all original prerequisites/);
+  assert.throws(() => j.append({ type: "plan.revision-proposed", proposal: { request: "Reuse", tasks: [task("a")] } }), /Retired task IDs/);
+  assert.throws(() => submit(j, "a"), /Unknown task/);
+  assert.deepEqual(FactoryTaskJournal.replay(definition, j.events()).snapshot(), j.snapshot());
+});

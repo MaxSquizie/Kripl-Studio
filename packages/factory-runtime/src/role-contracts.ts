@@ -1,4 +1,4 @@
-import type { FactoryDefinition, FactoryRole, FactoryTaskDefinition, FactoryJudgeEvidence, FactoryGateEvidence, FactoryDocumentText, FactoryConfiguredCheck, FactorySnapshot, FactoryCriticStage, FactoryCriticFinding, FactoryCriticProbeRequest, FactoryCriticProbeEvidence } from "@kripl/core";
+import type { FactoryDefinition, FactoryRole, FactoryTaskDefinition, FactoryJudgeEvidence, FactoryGateEvidence, FactoryDocumentText, FactoryConfiguredCheck, FactorySnapshot, FactoryCriticStage, FactoryCriticFinding, FactoryCriticProbeRequest, FactoryCriticProbeEvidence, FactoryPlanRevision } from "@kripl/core";
 import { FactoryTaskJournal, revisedTaskStates } from "./task-journal.js";
 
 export const FACTORY_ROLE_TEMPLATE_VERSION = 2;
@@ -148,9 +148,7 @@ export function parseRecoveryInstruction(text: string): string {
   return string(root.instruction);
 }
 
-export function parseFactoryPlan(text: string, definition: FactoryDefinition, approvedCheckIds: readonly string[], current?: FactorySnapshot): FactoryTaskDefinition[] {
-  const root = parse(text);
-  fields(root, ["tasks"]);
+function parseTaskDefinitions(root: Record<string, unknown>, approvedCheckIds: readonly string[]): FactoryTaskDefinition[] {
   const allowed = new Set(approvedCheckIds);
   const tasks = at("tasks", () => list(root.tasks, MAX_TASKS)).map((value, index) => at("tasks[" + index + "]", () => {
     const task = object(value);
@@ -176,6 +174,13 @@ export function parseFactoryPlan(text: string, definition: FactoryDefinition, ap
       criteria, maxAttempts: task.maxAttempts
     };
   }));
+  return tasks;
+}
+
+export function parseFactoryPlan(text: string, definition: FactoryDefinition, approvedCheckIds: readonly string[], current?: FactorySnapshot): FactoryTaskDefinition[] {
+  const root = parse(text);
+  fields(root, ["tasks"]);
+  const tasks = parseTaskDefinitions(root, approvedCheckIds);
   if (current) revisedTaskStates(current, tasks);
   else {
     const journal = new FactoryTaskJournal(definition);
@@ -184,17 +189,32 @@ export function parseFactoryPlan(text: string, definition: FactoryDefinition, ap
   return tasks;
 }
 
+export function parseFactoryRevision(text: string, current: FactorySnapshot, approvedCheckIds: readonly string[]): Omit<FactoryPlanRevision, "request"> {
+  const root = parse(text);
+  fields(root, Object.hasOwn(root, "replacement") ? ["tasks", "replacement"] : ["tasks"]);
+  const tasks = parseTaskDefinitions(root, approvedCheckIds);
+  if (Object.hasOwn(root, "replacement")) {
+    const item = object(root.replacement);
+    fields(item, ["taskId", "completionTaskId", "reason"]);
+    const replacement = { taskId: id(item.taskId), completionTaskId: id(item.completionTaskId), reason: string(item.reason, 2048) };
+    revisedTaskStates(current, tasks, replacement);
+    return { tasks, replacement };
+  }
+  revisedTaskStates(current, tasks);
+  return { tasks };
+}
+
 export function directorRevisionPrompt(snapshot: FactorySnapshot, request: string, revision: string, approvedCheckIds: readonly string[], documentContext: readonly FactoryDocumentText[], feedback?: string): string {
   return [
     directorPrompt(snapshot.definition, approvedCheckIds, feedback, documentContext, (snapshot.checks ?? []).map(({ id, description }) => ({ id, description }))),
-    "Revise the existing plan in response to the owner request. Return only new tasks and changed, never-started queued tasks using the same JSON schema. Keep IDs for edited tasks; do not remove tasks, change attempted tasks or weaken criteria to hide failures. Existing task IDs may be dependencies. The owner must approve the proposal before it takes effect.",
-    JSON.stringify({ request, revision, currentTasks: snapshot.tasks })
+    'Revise the existing plan in response to the request. Normally return only new tasks and changed, never-started queued tasks. If a failed, held, rejected, cancelled or queued task requires a different approach, return {"replacement":{"taskId":"old-id","completionTaskId":"new-final-id","reason":"root cause and new strategy"},"tasks":[...]}. For a replacement all returned tasks must have fresh IDs, use 1–8 bounded tasks and retain every original acceptance criterion (same id, description and proof) in the designated completion task. The host automatically preserves old prerequisites and redirects dependents to that completion task after all new tasks pass. Do not depend on the retired task or reuse any historical ID. Never edit integrated tasks or weaken criteria to hide failures.',
+    JSON.stringify({ request, revision, currentTasks: snapshot.tasks, retiredTaskIds: (snapshot.retiredTasks ?? []).map(item => item.task.definition.id) })
   ].join("\n\n");
 }
 
 export function directorRepairPrompt(response: string, error: string, approvedCheckIds: readonly string[], objective: string, currentTasks: readonly { definition: FactoryTaskDefinition; status: string; attempts: number }[] = [], request?: string): string {
   return [
-    "Repair the rejected plan JSON. This is a format/contract correction, not a new planning or repository research task. Do not use tools. Preserve the intended tasks and objective. Return exactly one complete JSON object with tasks, no explanations or reasoning.",
+    "Repair the rejected plan JSON. This is a format/contract correction, not a new planning or repository research task. Do not use tools. Preserve the intended tasks and objective. Return exactly one complete JSON object with tasks; preserve the replacement object when repairing a task replacement. No explanations or reasoning.",
     "Required task fields: id, title, instruction, dependencies, allowedPaths, criteria, maxAttempts. Each criterion has id, description, proof; proof is either {\"kind\":\"manual\"} or {\"kind\":\"check\",\"checkId\":\"registered-id\"}. Use 1–5 attempts, ASCII identifiers and safe repository-relative paths.",
     approvedCheckIds.length ? "Allowed check IDs: " + JSON.stringify(approvedCheckIds) : "No checks registered: all proofs must be manual.",
     "Objective and existing task identities (data): " + JSON.stringify({ objective, request, existing: currentTasks.map(task => ({ id: task.definition.id, status: task.status, attempts: task.attempts })) }),

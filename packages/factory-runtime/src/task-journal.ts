@@ -1,4 +1,4 @@
-import type { FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryGateEvidence, FactoryJudgeEvidence, FactorySnapshot, FactoryTaskDefinition, FactoryTaskState, FactoryWorkerProfile } from "@kripl/core";
+import type { FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryGateEvidence, FactoryJudgeEvidence, FactorySnapshot, FactoryTaskDefinition, FactoryTaskState, FactoryWorkerProfile, FactoryTaskReplacement, FactoryCriticStage, FactoryRetiredTask, FactoryCriterion } from "@kripl/core";
 import { factoryTaskAttemptLimit, factoryCriticBlocks } from "@kripl/core";
 import { createHash } from "node:crypto";
 
@@ -58,10 +58,90 @@ function validateGraph(tasks: FactoryTaskDefinition[]): void {
   ensure(queue.length === tasks.length, "Task graph contains a cycle");
 }
 
-export function revisedTaskStates(state: FactorySnapshot, definitions: FactoryTaskDefinition[]): FactoryTaskState[] {
+function preservesCriterion(criteria: readonly FactoryCriterion[], criterion: FactoryCriterion): boolean {
+  return criteria.some(next => next.id === criterion.id && next.description === criterion.description && next.proof.kind === criterion.proof.kind && (next.proof.kind === "manual" || (criterion.proof.kind === "check" && next.proof.checkId === criterion.proof.checkId)));
+}
+
+function assertRetiredObligations(tasks: readonly FactoryTaskState[], retired: readonly FactoryRetiredTask[]): void {
+  const active = new Map(tasks.map(task => [task.definition.id, task.definition]));
+  const replacements = new Map(retired.map(item => [item.task.definition.id, item.completionTaskId]));
+  const resolve = (id: string): string => {
+    const seen = new Set<string>();
+    while (replacements.has(id)) {
+      ensure(!seen.has(id), "Replacement history contains a cycle");
+      seen.add(id);
+      id = replacements.get(id)!;
+    }
+    ensure(active.has(id), "Replacement obligation is missing");
+    return id;
+  };
+  for (const item of retired) {
+    const completionId = resolve(item.completionTaskId);
+    const completion = active.get(completionId)!;
+    ensure(item.task.definition.criteria.every(criterion => preservesCriterion(completion.criteria, criterion)), "Replacement completion must preserve every original criterion and proof");
+    const ancestors = new Set<string>();
+    const pending = [...completion.dependencies];
+    while (pending.length) {
+      const id = pending.pop()!;
+      if (ancestors.has(id)) continue;
+      ancestors.add(id);
+      pending.push(...active.get(id)!.dependencies);
+    }
+    for (const id of [...item.task.definition.dependencies, ...item.replacementIds]) {
+      const required = resolve(id);
+      ensure(required === completionId || ancestors.has(required), "Replacement completion must retain all original prerequisites and replacement tasks");
+    }
+  }
+}
+
+export function revisedTaskStates(state: FactorySnapshot, definitions: FactoryTaskDefinition[], replacement?: FactoryTaskReplacement): FactoryTaskState[] {
   ensure(definitions.length > 0 && unique(definitions.map(task => task.id)), "Empty or duplicate plan revision");
   ensure(!state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Cannot revise plan during an active attempt");
+  const retiredIds = new Set((state.retiredTasks ?? []).map(item => item.task.definition.id));
+  ensure(definitions.every(task => !retiredIds.has(task.id)), "Retired task IDs cannot be reused");
   const tasks = structuredClone(state.tasks);
+  if (replacement) {
+    ensure(nonempty(replacement.reason) && replacement.reason.length <= 2048 && definitions.length <= 8, "Invalid replacement explanation or size");
+    const old = tasks.find(task => task.definition.id === replacement.taskId);
+    ensure(old && ["queued", "held", "failed", "rejected", "cancelled"].includes(old.status), "Only unfinished tasks can be replaced");
+    const existing = new Set(tasks.map(task => task.definition.id));
+    ensure(definitions.every(task => !existing.has(task.id) && !task.dependencies.includes(old.definition.id)), "Replacement requires fresh IDs and cannot depend on retired task");
+    const completion = definitions.find(task => task.id === replacement.completionTaskId);
+    ensure(completion, "Replacement completion task is missing");
+    ensure(old.definition.criteria.every(criterion => preservesCriterion(completion.criteria, criterion)), "Replacement completion must preserve every original criterion and proof");
+    if (definitions.length === 1) {
+      ensure(completion.instruction.trim() !== old.definition.instruction.trim() || JSON.stringify(completion.allowedPaths) !== JSON.stringify(old.definition.allowedPaths) || JSON.stringify(completion.criteria) !== JSON.stringify(old.definition.criteria), "Replacement must materially change the implementation strategy");
+    }
+    const originalPrerequisites = old.definition.dependencies;
+    const completionDependencies = definitions.filter(task => task.id !== completion.id).map(task => task.id);
+    const fresh = definitions.map(definition => ({
+      definition: {
+        ...definition,
+        dependencies: [...new Set([...definition.dependencies, ...originalPrerequisites, ...(definition.id === completion.id ? completionDependencies : [])])]
+      },
+      status: "queued" as const,
+      attempts: 0
+    }));
+    const remaining = tasks.filter(task => task !== old);
+    for (const task of remaining) {
+      if (!task.definition.dependencies.includes(old.definition.id)) continue;
+      ensure(task.status !== "integrated", "Cannot change dependencies of an integrated task");
+      task.definition.dependencies = [...new Set(task.definition.dependencies.map(id => id === old.definition.id ? completion.id : id))];
+      if (task.candidateRevision) {
+        delete task.candidateRevision;
+        delete task.manualApproval;
+        delete task.gate;
+        delete task.judge;
+        delete task.reviewDiagnostic;
+        task.reason = "Previous candidate invalidated by a changed prerequisite";
+      }
+    }
+    remaining.splice(tasks.indexOf(old), 0, ...fresh);
+    ensure(remaining.length <= 100, "Active task limit exceeded");
+    validateGraph(remaining.map(task => task.definition));
+    assertRetiredObligations(remaining, [...(state.retiredTasks ?? []), { task: old, replacementIds: definitions.map(task => task.id), completionTaskId: completion.id, reason: replacement.reason }]);
+    return remaining;
+  }
   for (const definition of definitions) {
     const index = tasks.findIndex(task => task.definition.id === definition.id);
     if (index < 0) tasks.push({ definition, status: "queued", attempts: 0 });
@@ -73,6 +153,7 @@ export function revisedTaskStates(state: FactorySnapshot, definitions: FactoryTa
   }
   ensure(tasks.length <= 100, "Task limit exceeded");
   validateGraph(tasks.map(task => task.definition));
+  assertRetiredObligations(tasks, state.retiredTasks ?? []);
   return tasks;
 }
 
@@ -110,13 +191,19 @@ function retryFeedback(task: FactoryTaskState): string | undefined {
     const criterion = task.definition.criteria.find(item => item.id === result.criterionId);
     return criterion?.proof.kind !== "manual";
   }).map(result => "Gate: " + (task.definition.criteria.find(item => item.id === result.criterionId)?.description ?? result.criterionId) + " — " + result.status);
-  const feedback = [task.reason, ...(task.judge?.findings ?? []), task.reviewDiagnostic?.error, task.recoveryDiagnostic, ...criteria].filter(Boolean).join("\n");
+  const feedback = [task.reason, task.workerDiagnostic, ...(task.judge?.findings ?? []), task.reviewDiagnostic?.error, task.recoveryDiagnostic, ...criteria].filter(Boolean).join("\n");
   return (feedback || task.retryFeedback)?.slice(0, 32768);
 }
 
 export const CRITIC_STAGE_LIMITS = { plan: 6, product: 4 } as const;
 export const CRITIC_REPAIR_LIMIT = 4;
 export const CRITIC_FINAL_LIMIT = 4;
+
+export function criticWindowAttempts(state: FactorySnapshot, stage: FactoryCriticStage | "repair" | "final"): number {
+  const key = criticPlanKey(state.tasks);
+  const window = stage === "repair" ? state.criticRepairWindow : stage === "final" ? state.criticFinalWindow : state.criticAttemptWindows?.[stage];
+  return window?.key === key ? window.count : 0;
+}
 
 export function criticProbeKey(probe: import("@kripl/core").FactoryCriticProbeRequest): string {
   return JSON.stringify([probe.checkId, probe.input ?? null]);
@@ -200,7 +287,9 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     case "critic.started": {
       ensure(criticIdle(state) && state.tasks.length > 0 && (event.stage === "plan" || event.stage === "product") && (event.stage !== "product" || state.tasks.every(task => task.status === "integrated")), "Invalid Critic stage");
       const attempts = state.criticAttempts ?? { plan: 0, product: 0 };
-      ensure(attempts[event.stage] < CRITIC_STAGE_LIMITS[event.stage], "Critic audit limit reached");
+      const count = criticWindowAttempts(state, event.stage);
+      ensure(count < CRITIC_STAGE_LIMITS[event.stage], "Critic audit limit reached for unchanged plan");
+      state.criticAttemptWindows = { ...state.criticAttemptWindows, [event.stage]: { key: criticPlanKey(state.tasks), count: count + 1 } };
       state.criticAttempts = { ...attempts, [event.stage]: attempts[event.stage] + 1 };
       delete state.criticDiagnostic;
       return;
@@ -243,12 +332,14 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       delete state.criticDiagnostic;
       return;
     case "critic.repair-started":
-      ensure(criticIdle(state) && (state.criticRepairs ?? 0) < CRITIC_REPAIR_LIMIT, "Critic repair limit reached");
+      ensure(criticIdle(state) && criticWindowAttempts(state, "repair") < CRITIC_REPAIR_LIMIT, "Critic repair limit reached");
+      state.criticRepairWindow = { key: criticPlanKey(state.tasks), count: criticWindowAttempts(state, "repair") + 1 };
       state.criticRepairs = (state.criticRepairs ?? 0) + 1;
       delete state.criticDiagnostic;
       return;
     case "critic.final-started":
-      ensure(criticIdle(state) && !state.criticProductStale && state.criticProduct && !factoryCriticBlocks(state.criticProduct) && state.criticProduct.planKey === criticPlanKey(state.tasks) && state.tasks.every(task => task.status === "integrated") && (state.criticFinalAttempts ?? 0) < CRITIC_FINAL_LIMIT, "Final Judge review limit or boundary");
+      ensure(criticIdle(state) && !state.criticProductStale && state.criticProduct && !factoryCriticBlocks(state.criticProduct) && state.criticProduct.planKey === criticPlanKey(state.tasks) && state.tasks.every(task => task.status === "integrated") && criticWindowAttempts(state, "final") < CRITIC_FINAL_LIMIT, "Final Judge review limit or boundary");
+      state.criticFinalWindow = { key: criticPlanKey(state.tasks), count: criticWindowAttempts(state, "final") + 1 };
       state.criticFinalAttempts = (state.criticFinalAttempts ?? 0) + 1;
       delete state.criticDiagnostic;
       return;
@@ -334,13 +425,22 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     }
     case "plan.revision-proposed":
       ensure(state.tasks.length > 0 && !state.pendingPlanRevision && nonempty(event.proposal.request) && event.proposal.request.length <= 32768, "Invalid or pending plan revision");
-      revisedTaskStates(state, event.proposal.tasks);
+      revisedTaskStates(state, event.proposal.tasks, event.proposal.replacement);
       delete state.lastPlanDiagnostic;
       state.pendingPlanRevision = event.proposal;
       return;
     case "plan.revision-accepted":
       ensure(state.pendingPlanRevision, "No pending plan revision");
-      state.tasks = revisedTaskStates(state, state.pendingPlanRevision.tasks);
+      const proposal = state.pendingPlanRevision;
+      const revised = revisedTaskStates(state, proposal.tasks, proposal.replacement);
+      if (proposal.replacement) {
+        const old = state.tasks.find(task => task.definition.id === proposal.replacement!.taskId)!;
+        state.retiredTasks = [...(state.retiredTasks ?? []), {
+          task: structuredClone(old), replacementIds: proposal.tasks.map(task => task.id),
+          completionTaskId: proposal.replacement.completionTaskId, reason: proposal.replacement.reason
+        }];
+      }
+      state.tasks = revised;
       delete state.pendingPlanRevision;
       return;
     case "plan.revision-discarded":
@@ -349,6 +449,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       return;
     case "tasks.added":
       ensure(!state.pendingPlanRevision && event.tasks.length > 0, "Empty task batch or pending revision");
+      ensure(event.tasks.every(task => !state.retiredTasks?.some(item => item.task.definition.id === task.id)), "Retired task IDs cannot be reused");
       validateGraph([...state.tasks.map(task => task.definition), ...event.tasks]);
       delete state.lastPlanDiagnostic;
       state.tasks.push(...event.tasks.map(definition => ({ definition, status: "queued" as const, attempts: 0 })));
@@ -377,12 +478,20 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
   if (event.type === "task.retried") {
     ensure(state.phase === "running" && ["rejected", "failed", "held"].includes(task.status) && task.attempts < factoryTaskAttemptLimit(task), "Task cannot be retried");
     const feedback = retryFeedback(task);
-    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts, ...(task.assignedWorkerId ? { assignedWorkerId: task.assignedWorkerId } : {}), ...(task.extraAttempts ? { extraAttempts: task.extraAttempts } : {}), ...(task.replanAttempts ? { replanAttempts: task.replanAttempts } : {}), ...(feedback ? { retryFeedback: feedback } : {}) };
+    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts, ...(task.assignedWorkerId ? { assignedWorkerId: task.assignedWorkerId } : {}), ...(task.extraAttempts ? { extraAttempts: task.extraAttempts } : {}), ...(task.replanAttempts ? { replanAttempts: task.replanAttempts } : {}), ...(task.graphRecoveryFailures ? { graphRecoveryFailures: task.graphRecoveryFailures } : {}), ...(feedback ? { retryFeedback: feedback } : {}) };
     return;
   }
   if (event.type === "task.cancelled") {
     ensure(["queued", "held", "failed", "rejected"].includes(task.status), "Task cannot be cancelled by journal");
     task.status = "cancelled";
+    return;
+  }
+  if (event.type === "task.graph-recovery-failed") {
+    ensure(state.phase === "running" && state.definition.autonomy !== "strict-plan" && state.autoConfirmRequests === true && state.autonomousAcceptance === true && !state.pendingPlanRevision, "Automatic graph recovery is not authorized");
+    ensure(!state.tasks.some(item => ["running", "submitted", "review", "verified"].includes(item.status)) && ["queued", "held", "failed", "rejected", "cancelled"].includes(task.status), "Graph recovery requires an idle unfinished task");
+    ensure(nonempty(event.reason) && event.reason.length <= 2048, "Invalid graph recovery diagnostic");
+    task.graphRecoveryFailures = (task.graphRecoveryFailures ?? 0) + 1;
+    task.recoveryDiagnostic = event.reason;
     return;
   }
   if (event.type === "task.replan-attempted" || event.type === "task.replanned" || event.type === "task.replan-failed") {
@@ -400,7 +509,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       } else {
         ensure(nonempty(event.instruction) && event.instruction.length <= 32768 && event.instruction !== task.definition.instruction, "Invalid or unchanged recovery instruction");
         const feedback = retryFeedback(task);
-        state.tasks[state.tasks.indexOf(task)] = { definition: { ...task.definition, instruction: event.instruction }, status: "queued", attempts: task.attempts, extraAttempts: 2, replanAttempts: task.replanAttempts!, ...(task.assignedWorkerId ? { assignedWorkerId: task.assignedWorkerId } : {}), ...(feedback ? { retryFeedback: feedback } : {}) };
+        state.tasks[state.tasks.indexOf(task)] = { definition: { ...task.definition, instruction: event.instruction }, status: "queued", attempts: task.attempts, extraAttempts: 2, replanAttempts: task.replanAttempts!, ...(task.graphRecoveryFailures ? { graphRecoveryFailures: task.graphRecoveryFailures } : {}), ...(task.assignedWorkerId ? { assignedWorkerId: task.assignedWorkerId } : {}), ...(feedback ? { retryFeedback: feedback } : {}) };
       }
     }
     return;
@@ -410,6 +519,10 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     case "task.submitted":
       ensure(task.status === "running" && revision(event.revision), "Invalid candidate submission");
       task.candidateRevision = event.revision;
+      if (event.workerDiagnostic !== undefined) {
+        ensure(nonempty(event.workerDiagnostic) && event.workerDiagnostic.length <= 4096, "Invalid worker diagnostic");
+        task.workerDiagnostic = event.workerDiagnostic;
+      }
       task.status = "submitted";
       return;
     case "task.manual-approved": {
@@ -423,6 +536,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     }
     case "task.recheck":
       ensure(state.phase === "running" && !state.pendingPlanRevision && task.status === "held" && task.candidateRevision && !state.tasks.some(t => ["running", "submitted", "review", "verified"].includes(t.status)), "Candidate cannot be rechecked");
+      ensure(task.definition.dependencies.every(id => state.tasks.some(item => item.definition.id === id && item.status === "integrated")), "Candidate dependencies are not integrated");
       task.status = "submitted";
       task.rechecks = (task.rechecks ?? 0) + 1;
       delete task.reason;

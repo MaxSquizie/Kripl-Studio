@@ -250,7 +250,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   function editTask(task?: FactoryTaskDefinition) {
     if (!snapshot) return;
     let number = 1;
-    while (snapshot.tasks.some(item => item.definition.id === "task-" + number)) number++;
+    while (snapshot.tasks.some(item => item.definition.id === "task-" + number) || snapshot.retiredTasks?.some(item => item.task.definition.id === "task-" + number)) number++;
     detailVersion.current++;
     setDetail(null);
     setTaskEditor(task ? structuredClone(task) : {
@@ -302,7 +302,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const roleTooltip = (role: "director" | "judge" | "critic") => [config?.models.find(item => item.id === (activity?.role === role ? activity.modelId : config?.coordinator.roles[role]?.modelId))?.connection.modelId ?? "Automatic", activity?.role === role ? activityLabel(activity) : ""].filter(Boolean).join(" · ");
   const visibleChanges = changes.filter(change => !workerFilter || change.workerId === workerFilter);
   const config = view?.configuration;
-  const taskName = (id: string) => snapshot?.tasks.find(task => task.definition.id === id)?.definition.title ?? id;
+  const taskName = (id: string) => snapshot?.tasks.find(task => task.definition.id === id)?.definition.title ?? snapshot?.retiredTasks?.find(item => item.task.definition.id === id)?.task.definition.title ?? id;
 
   return (
     <div className="workspace factory-workspace" hidden={!active}>
@@ -398,11 +398,12 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
               <div className="factory-heading"><span>Tasks</span><button className="icon-button" title="Add task" disabled={!editableTasks} onClick={() => editTask()}>+</button></div>
               {snapshot.tasks.length === 0 && <p className="sidebar-note">No plan yet.</p>}
               {snapshot.tasks.map(task => <div className="factory-task" key={task.definition.id}>
-                <button className="factory-row factory-task-open" title={task.status + (task.assignedWorkerId ? " · " + workerName(task.assignedWorkerId) : "") + " · attempts " + task.attempts + "/" + factoryTaskAttemptLimit(task) + (task.definition.dependencies.length ? "\nDepends on: " + task.definition.dependencies.map(taskName).join(", ") : "")} onClick={() => { detailVersion.current++; setDetail({ title: task.definition.title, kind: "text", taskId: task.definition.id, text: [task.definition.instruction, "Write scope: " + task.definition.allowedPaths.join(", "), "Acceptance criteria:", ...task.definition.criteria.map(c => "• " + c.description + " (" + (task.gate?.results.find(r => r.criterionId === c.id)?.status ?? "pending") + ")"), ...(task.judge?.semanticProofs ?? []).map(p => "Judge · " + p.criterionId + ": " + p.rationale), ...(task.judge?.findings ?? []), task.reason ?? "", ...(task.recoveryDiagnostic ? ["Recovery: " + task.recoveryDiagnostic] : []), ...(task.reviewDiagnostic ? ["Judge validation: " + task.reviewDiagnostic.error, task.reviewDiagnostic.response] : [])].join("\n\n") }); }}><Status value={task.status}/><span>{task.definition.title}</span></button>
+                <button className="factory-row factory-task-open" title={task.status + (task.assignedWorkerId ? " · " + workerName(task.assignedWorkerId) : "") + " · attempts " + task.attempts + "/" + factoryTaskAttemptLimit(task) + (task.definition.dependencies.length ? "\nDepends on: " + task.definition.dependencies.map(taskName).join(", ") : "")} onClick={() => { detailVersion.current++; setDetail({ title: task.definition.title, kind: "text", taskId: task.definition.id, text: [task.definition.instruction, "Write scope: " + task.definition.allowedPaths.join(", "), "Acceptance criteria:", ...task.definition.criteria.map(c => "• " + c.description + " (" + (task.gate?.results.find(r => r.criterionId === c.id)?.status ?? "pending") + ")"), ...(task.judge?.semanticProofs ?? []).map(p => "Judge · " + p.criterionId + ": " + p.rationale), ...(task.judge?.findings ?? []), task.reason ?? "", ...(task.workerDiagnostic ? ["Worker: " + task.workerDiagnostic] : []), ...(task.recoveryDiagnostic ? ["Recovery: " + task.recoveryDiagnostic] : []), ...(task.reviewDiagnostic ? ["Judge validation: " + task.reviewDiagnostic.error, task.reviewDiagnostic.response] : [])].join("\n\n") }); }}><Status value={task.status}/><span>{task.definition.title}</span></button>
                 {canApproveCandidate(task) && !fullAuto && phase === "running" && <button className="factory-text-action" disabled={disabled || Boolean(task.manualApproval)} onClick={() => approveCandidate(task)}>{task.manualApproval ? "Approved · Run" : snapshot.autonomousAcceptance ? "Approve manually" : "Approve candidate"}</button>}
                 {["held", "failed", "rejected"].includes(task.status) && task.attempts < factoryTaskAttemptLimit(task) && phase === "running" && <button className="factory-text-action" disabled={disabled} onClick={() => { if (!canApproveCandidate(task) || window.confirm("Discard the current candidate and spend another Worker attempt?")) command("retry", { taskId: task.definition.id }); }}>Retry</button>}
               </div>)}
             </section>
+            {Boolean(snapshot.retiredTasks?.length) && <section className="factory-revision"><div className="factory-heading"><span>Replaced tasks · {snapshot.retiredTasks?.length}</span></div>{snapshot.retiredTasks?.map(item => <button key={item.task.definition.id} className="factory-row" title={item.reason} onClick={() => { detailVersion.current++; setDetail({ title: "Replaced · " + item.task.definition.title, kind: "text", text: JSON.stringify(item, null, 2) }); }}><span title="Replaced">↪</span><span>{item.task.definition.title} · {item.replacementIds.length} replacement tasks</span></button>)}</section>}
             {snapshot.phase === "draft" && snapshot.tasks.length === 0 && (snapshot.planDiscovery || snapshot.lastPlanDiagnostic) && <div className="factory-heading"><span>Planning</span><button className="factory-text-action" disabled={disabled || view.run.budget.uncertain > 0 || view.run.budget.reserved > 0} onClick={() => { if (window.confirm("Discard saved discovery and rejected plan? Spent token budget is not restored.")) command("reset-planning"); }}>Start fresh</button></div>}
             {snapshot.planDiscovery && snapshot.tasks.length === 0 && <div className="factory-heading"><span>Repository review saved</span><button className="factory-text-action" onClick={() => { detailVersion.current++; setDetail({ title: "Director discovery", kind: "text", text: snapshot.planDiscovery!.summary }); }}>View</button></div>}
             {snapshot.lastPlanDiagnostic && <section className="factory-revision">
@@ -412,7 +413,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             </section>}
             {pendingRevision && <section className="factory-revision">
               <div className="factory-heading"><span>Proposed plan revision</span></div>
-              <p>{pendingRevision.request}</p>
+              <p>{pendingRevision.request}</p>{pendingRevision.replacement && <p>Replace {taskName(pendingRevision.replacement.taskId)} → {pendingRevision.replacement.completionTaskId}: {pendingRevision.replacement.reason}</p>}
               {pendingRevision.tasks.map(task => <button key={task.id} className="factory-row" onClick={() => { detailVersion.current++; setDetail({ title: task.title, kind: "text", text: JSON.stringify(task, null, 2) }); }}><span>{snapshot.tasks.some(item => item.definition.id === task.id) ? "M" : "A"}</span><span>{task.title}</span></button>)}
               <div className="factory-actions factory-form-actions"><button disabled={disabled} onClick={() => command("discard-revision")}>Discard</button><button className="factory-accent" disabled={disabled} onClick={() => command("apply-revision")}>Apply revision</button></div>
             </section>}

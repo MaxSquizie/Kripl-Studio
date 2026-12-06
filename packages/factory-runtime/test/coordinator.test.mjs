@@ -33,13 +33,13 @@ async function fixture(t, options = {}) {
     await writeFile(docPath, "Changed original");
   }
   const definition = { id: "run", name: "Run", repositoryPath: source, baseRevision: base, objective: "Create two files", autonomy: options.autonomy ?? "plan-first", documents: attached };
-  store.create(definition, { totalTokens: options.totalTokens ?? 1000, perTaskTokens: 500 });
+  store.create(definition, { totalTokens: options.totalTokens ?? 1000, perTaskTokens: options.perTaskTokens ?? 500 });
   if (options.recover) {
     store.append("run", 0, { type: "run.auto-confirm", enabled: true });
     store.append("run", 1, { type: "run.autonomous-acceptance", enabled: true });
   }
   if (options.critic) store.append("run", store.get("run").snapshot.sequence, { type: "run.critic-enabled" });
-  const checks = ["a", "b", ...(options.critic ? ["c"] : [])].map(id => ({
+  const checks = ["a", "b", ...(options.critic ? ["c"] : []), ...(options.decompose ? ["part", "tail"] : [])].map(id => ({
     id, executable: process.execPath, timeoutMs: 10000,
     args: ["-e", "if(require('node:fs').readFileSync('" + id + ".txt','utf8')!=='" + id + "\\n')process.exit(2)"]
   }));
@@ -81,6 +81,15 @@ async function fixture(t, options = {}) {
           directorPrompts.push(message);
           if (options.critic && message.includes("Resolve material Critic findings")) {
             response = JSON.stringify({ tasks: [{ id: "c", title: "Handle boundary input", instruction: "Create c.txt for boundary handling", dependencies: ["a", "b"], allowedPaths: ["c.txt"], criteria: [{ id: "c", description: "Boundary handling", proof: { kind: "check", checkId: "c" } }], maxAttempts: 2 }] });
+          } else if (options.decompose && message.includes("Recover this exhausted task")) {
+            if (message.includes("That shortcut is allowed only once") && !options.perTaskTokens) response = JSON.stringify({ instruction: "Try a narrower implementation of the second file" });
+            else response = JSON.stringify({
+              replacement: { taskId: "b", completionTaskId: "b-accept", reason: "Split the repeatedly failing implementation into preparation and completion" },
+              tasks: [
+                { id: "b-part", title: "Prepare second file", instruction: "Create a validated intermediate artifact", dependencies: [], allowedPaths: ["part.txt"], criteria: [{ id: "part", description: "Intermediate artifact", proof: { kind: "check", checkId: "part" } }], maxAttempts: 2 },
+                { ...plan.tasks[1], id: "b-accept", instruction: "Use the intermediate artifact to finish the second file", dependencies: [] }
+              ]
+            });
           } else if (options.recoverExhausted && message.includes("Recover this exhausted task")) {
             response = JSON.stringify({ instruction: "Create the file using the exact expected bytes" });
           } else if (options.staged && directorCalls === 1) {
@@ -93,6 +102,7 @@ async function fixture(t, options = {}) {
             assert.match(message, /Use a more precise instruction/);
             response = JSON.stringify({ tasks: [{ ...plan.tasks[1], instruction: "Create second file precisely" }] });
           } else if (options.manual) response = JSON.stringify({ tasks: plan.tasks.map(task => ({ ...task, criteria: [{ id: "manual", description: "Inspect actual file", proof: { kind: "manual" } }] })) });
+          else if (options.decompose) response = JSON.stringify({ tasks: [...plan.tasks, { id: "tail", title: "Downstream", instruction: "Consume the second file", dependencies: ["b"], allowedPaths: ["tail.txt"], criteria: [{ id: "tail", description: "Downstream file", proof: { kind: "check", checkId: "tail" } }], maxAttempts: 2 }] });
           else response = JSON.stringify(options.independent ? { tasks: plan.tasks.map(task => ({ ...task, dependencies: [], ...(options.overlap ? { allowedPaths: ["a.txt", "b.txt"] } : {}) })) } : plan);
         } else if (launch.role === "worker") {
           const data = JSON.parse(message.slice(message.indexOf("\n") + 1));
@@ -106,6 +116,8 @@ async function fixture(t, options = {}) {
             }
           }
           if (id === "b" && !options.independent) assert.equal(await readFile(join(path, "a.txt"), "utf8"), "a\n");
+          if (id === "b-accept") assert.equal(await readFile(join(path, "part.txt"), "utf8"), "part\n");
+          if (id === "tail") assert.equal(await readFile(join(path, "b.txt"), "utf8"), "b\n");
           if (options.rejectFirst && launches.filter(item => item.role === "worker").length === 2) assert.match(data.feedback, /Improve implementation/);
           activeWorkers++;
           peakWorkers = Math.max(peakWorkers, activeWorkers);
@@ -117,7 +129,8 @@ async function fixture(t, options = {}) {
                 await Promise.race([workersReady, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Workers did not overlap")), 5000); })]);
               } finally { clearTimeout(timer); }
             }
-            await writeFile(join(path, id + ".txt"), (options.badWorker || (options.recoverExhausted && launches.filter(item => item.role === "worker").length <= 2)) ? "incorrect\n" : id + "\n");
+            const file = id === "b-accept" ? "b" : id === "b-part" ? "part" : id;
+            await writeFile(join(path, file + ".txt"), (options.badWorker || (options.decompose && id === "b") || (options.recoverExhausted && launches.filter(item => item.role === "worker").length <= 2)) ? "incorrect\n" : file + "\n");
           } finally { activeWorkers--; }
           response = "Implemented " + id;
         } else if (launch.role === "critic") {
@@ -137,7 +150,7 @@ async function fixture(t, options = {}) {
             else response = JSON.stringify(valid);
           } else response = JSON.stringify(options.rejectFirst && judgeCalls === 1 ? { verdict: "reject", findings: ["Improve implementation"] } : { verdict: "accept", findings: [] });
         }
-        emit({ type: "agent.usage", ...(options.unknownWorkerUsage && launch.role === "worker" ? {} : { totalTokens: 10 }) });
+        emit({ type: "agent.usage", ...(options.unknownWorkerUsage && launch.role === "worker" ? {} : { totalTokens: options.decompose && options.perTaskTokens && launch.role === "worker" && message.includes('"id":"b"') ? 35 : 10 }) });
         emit({ type: "agent.status", status: "ready" });
       },
       async getSessionSnapshot() { return { sessionId: launch.agentId, messageCount: message ? 2 : 0, messages: message ? [{ role: "user", text: message }, { role: "assistant", text: response }] : [] }; },
@@ -148,7 +161,7 @@ async function fixture(t, options = {}) {
   }};
   const turns = new FactoryAgentTurnExecutor(host, undefined, undefined, options.recover === true);
   const config = { reservationTokens: 50, timeoutMs: 10000 };
-  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b", ...(options.critic ? ["c"] : [])], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: options.staged === true, roles: { director: config, worker: config, judge: config, ...(options.critic ? { critic: config } : {}) } }, options.noDocumentStore ? undefined : documents);
+  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b", ...(options.critic ? ["c"] : []), ...(options.decompose ? ["part", "tail"] : [])], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: options.staged === true, roles: { director: config, worker: config, judge: config, ...(options.critic ? { critic: config } : {}) } }, options.noDocumentStore ? undefined : documents);
   return { store, workspace, coordinator, launches, directorPrompts, judgePrompts, git, base, peak: () => peakWorkers };
 }
 
@@ -540,3 +553,31 @@ test("Critic prevents completion after a real failing input experiment, adds cor
   assert.equal(f.launches.filter(item => item.role === "critic").length, 6);
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
 });
+
+
+for (const options of [{}, { perTaskTokens: 70 }]) {
+  test("autonomous graph recovery preserves integrated work and original criteria after " + (options.perTaskTokens ? "per-task budget exhaustion" : "all retry and quick recovery attempts fail"), async t => {
+    const f = await fixture(t, { recover: true, decompose: true, autonomy: "autonomous", totalTokens: 2000, ...options });
+    await f.coordinator.proposePlan();
+    await f.coordinator.step();
+    const original = f.store.get("run").snapshot.tasks.find(task => task.definition.id === "a");
+    assert.equal(original.status, "integrated");
+    const result = await f.coordinator.runUntilBlocked();
+    assert.equal(result.kind, "completed", result.reason);
+    const snapshot = result.snapshot.snapshot;
+    assert.deepEqual(snapshot.tasks.map(task => task.definition.id), ["a", "b-part", "b-accept", "tail"]);
+    assert.deepEqual(snapshot.tasks[0], original);
+    assert.ok(snapshot.tasks.every(task => task.status === "integrated"));
+    assert.deepEqual(snapshot.tasks.find(task => task.definition.id === "b-accept").definition.criteria, plan.tasks[1].criteria);
+    assert.deepEqual(snapshot.tasks.find(task => task.definition.id === "tail").definition.dependencies, ["b-accept"]);
+    assert.ok(snapshot.tasks.find(task => task.definition.id === "b-accept").definition.dependencies.includes("b-part"));
+    assert.ok(snapshot.tasks.find(task => task.definition.id === "b-part").definition.dependencies.includes("a"));
+    const retired = snapshot.retiredTasks[0];
+    assert.equal(retired.task.definition.id, "b");
+    assert.equal(retired.task.attempts, options.perTaskTokens ? 1 : 4);
+    assert.equal(retired.completionTaskId, "b-accept");
+    assert.equal(f.store.submittedCandidates("run").filter(item => item.taskId === "b").length, retired.task.attempts);
+    assert.ok(result.snapshot.budget.spent > 0);
+    assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  });
+}

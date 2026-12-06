@@ -334,7 +334,8 @@ export class FactorySqliteStore {
   submittedCandidates(runId: string): FactoryCandidateRecord[] {
     return this.transaction(() => {
       const journal = this.loadJournal(runId, this.runRow(runId));
-      const definitions = new Map(journal.snapshot().tasks.map(task => [task.definition.id, task.definition]));
+      const snapshot = journal.snapshot();
+      const definitions = new Map([...snapshot.tasks, ...(snapshot.retiredTasks ?? []).map(item => item.task)].map(task => [task.definition.id, task.definition]));
       const workers = new Map<string, string>();
       const candidates: FactoryCandidateRecord[] = [];
       for (const { event } of journal.events()) {

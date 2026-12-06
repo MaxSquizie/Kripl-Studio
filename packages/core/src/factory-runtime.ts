@@ -146,3 +146,8 @@ export interface FactoryStoredRun {
   limits: FactoryBudgetLimits;
   budget: FactoryBudgetSnapshot;
 }
+
+export interface FactoryReservationRecord extends FactoryTokenReservation {
+  state: "open" | "uncertain" | "settled";
+  actualTokens?: number;
+}

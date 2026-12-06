@@ -98,9 +98,11 @@ test("recovery pauses run, fences active tasks and retains unknown spend", t => 
   assert.equal(recovered.snapshot.tasks[1].status, "queued");
   assert.equal(recovered.budget.reserved, 20);
   assert.equal(recovered.budget.uncertain, 1);
+  assert.deepEqual(b.listReservations("run"), [{ id: "r1", tokens: 20, state: "uncertain", attempt: { taskId: "a", attemptId: "attempt-a" } }]);
   assert.throws(() => b.append("run", 4, { type: "run.resumed" }), /Unreconciled/);
   assert.throws(() => b.append("run", 4, { type: "task.submitted", taskId: "a", attemptId: "attempt-a", revision: base }), /Invalid candidate/);
   assert.equal(b.settle("run", "r1", 15).spent, 15);
+  assert.deepEqual(b.listReservations("run"), [{ id: "r1", tokens: 20, state: "settled", actualTokens: 15, attempt: { taskId: "a", attemptId: "attempt-a" } }]);
   b.append("run", 4, { type: "run.resumed" });
   b.append("run", 5, { type: "task.retried", taskId: "a" });
   assert.throws(() => b.append("run", 6, { type: "task.started", taskId: "a", attemptId: "attempt-a", workerId: "worker" }), /reused attempt/);

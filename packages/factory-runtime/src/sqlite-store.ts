@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation } from "@kripl/core";
+import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord } from "@kripl/core";
 import { FactoryTaskJournal } from "./task-journal.js";
 
 const SCHEMA_VERSION = 1;
@@ -105,6 +105,27 @@ export class FactorySqliteStore {
       ensure(typeof row.id === "string", "Invalid stored run ID");
       return row.id;
     });
+  }
+
+  listReservations(runId: string): FactoryReservationRecord[] {
+    return this.transaction(() => {
+      this.runRow(runId);
+      return this.db.prepare("SELECT id, task_id, attempt_id, reserved, actual, state FROM token_reservations WHERE run_id = ? ORDER BY rowid")
+        .all(runId).map(row => {
+          const { id, task_id, attempt_id, state } = row;
+          ensure(typeof id === "string", "Invalid reservation identity");
+          ensure(state === "open" || state === "uncertain" || state === "settled", "Invalid reservation state");
+          ensure((task_id === null && attempt_id === null) ||
+            (typeof task_id === "string" && typeof attempt_id === "string"), "Invalid reservation scope");
+          ensure((state === "settled") === (row.actual !== null), "Invalid reservation usage");
+          const record: FactoryReservationRecord = { id, tokens: integer(row.reserved), state };
+          if (typeof task_id === "string" && typeof attempt_id === "string") {
+            record.attempt = { taskId: task_id, attemptId: attempt_id };
+          }
+          if (row.actual !== null) record.actualTokens = integer(row.actual);
+          return record;
+        });
+    }, false);
   }
 
   append(runId: string, expectedSequence: number, event: FactoryEvent, timestamp = Date.now()): FactoryStoredRun {

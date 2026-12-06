@@ -1,8 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
-import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent } from "@kripl/core";
+import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent, FactoryRunConfiguration } from "@kripl/core";
 import { FactoryTaskJournal, assertIntegrationEvidence } from "./task-journal.js";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const CACHE_LIMIT = 16;
 const MAX_TOKENS = 1_000_000_000_000;
 
@@ -79,6 +79,15 @@ export class FactorySqliteStore {
             PRAGMA user_version = 2;
           `);
         }
+        if (version < 3) {
+          this.db.exec(`
+            CREATE TABLE factory_run_configurations (
+              run_id TEXT PRIMARY KEY NOT NULL REFERENCES factory_runs(id),
+              configuration TEXT NOT NULL
+            ) STRICT;
+            PRAGMA user_version = 3;
+          `);
+        }
       });
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
@@ -92,7 +101,7 @@ export class FactorySqliteStore {
     this.db.close();
   }
 
-  create(definition: FactoryDefinition, limits: FactoryBudgetLimits): FactoryStoredRun {
+  create(definition: FactoryDefinition, limits: FactoryBudgetLimits, configuration?: FactoryRunConfiguration): FactoryStoredRun {
     ensure(tokens(limits.totalTokens) && (limits.perTaskTokens === undefined ||
       (tokens(limits.perTaskTokens) && limits.perTaskTokens <= limits.totalTokens)), "Invalid token limits");
     const journal = new FactoryTaskJournal(definition);
@@ -100,6 +109,7 @@ export class FactorySqliteStore {
     return this.transaction(() => {
       this.db.prepare("INSERT INTO factory_runs(id, definition, total_limit, task_limit) VALUES (?, ?, ?, ?)")
         .run(definition.id, JSON.stringify(journal.snapshot().definition), limits.totalTokens, limits.perTaskTokens ?? null);
+      if (configuration) this.db.prepare("INSERT INTO factory_run_configurations(run_id, configuration) VALUES (?, ?)").run(definition.id, JSON.stringify(configuration));
       this.remember(definition.id, journal);
       return this.readRun(definition.id);
     });
@@ -107,6 +117,14 @@ export class FactorySqliteStore {
 
   get(runId: string): FactoryStoredRun {
     return this.transaction(() => this.readRun(runId), false);
+  }
+
+  configuration(runId: string): FactoryRunConfiguration | null {
+    return this.transaction(() => {
+      this.runRow(runId);
+      const row = this.db.prepare("SELECT configuration FROM factory_run_configurations WHERE run_id = ?").get(runId);
+      return row ? decode<FactoryRunConfiguration>(row.configuration) : null;
+    }, false);
   }
 
   listIds(): string[] {

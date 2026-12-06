@@ -73,7 +73,7 @@ test("uncertain usage blocks starting a draft and stale attempts cannot resume",
 test("migrates schema v1 without losing existing journal", t => {
   const f = fixture(t);
   const raw = new DatabaseSync(f.path);
-  raw.exec("DROP TABLE factory_integration_intents; PRAGMA user_version = 1;");
+  raw.exec("DROP TABLE factory_run_configurations; DROP TABLE factory_integration_intents; PRAGMA user_version = 1;");
   raw.close();
   const store = f.reopen();
   assert.equal(store.get("run").snapshot.sequence, 6);

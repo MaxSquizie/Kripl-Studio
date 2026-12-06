@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, lstat } from "node:fs/promises";
 
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -200,6 +200,29 @@ export class FactoryGitWorkspace {
     await git(repository, ["update-ref", RESULT_REF, baseRevision, "0".repeat(baseRevision.length)], hooks);
     await git(repository, ["remote", "remove", "origin"], hooks);
     return new FactoryGitWorkspace(root, repository, hooks, baseRevision);
+  }
+
+  static async reopen(rootPath: string, storageRoot: string, baseRevision: string): Promise<FactoryGitWorkspace> {
+    oid(baseRevision);
+    const storage = await realpath(storageRoot);
+    const root = await realpath(rootPath);
+    ensure(within(storage, root) && relative(storage, root).split(sep).length === 1 &&
+      /^factory-[a-zA-Z0-9]+$/.test(relative(storage, root)), "Invalid factory workspace root");
+    const repository = join(root, "repository");
+    const hooks = join(root, "hooks");
+    for (const path of [repository, hooks, join(repository, ".git")]) {
+      const info = await lstat(path);
+      ensure(info.isDirectory() && !info.isSymbolicLink() && relative(path, await realpath(path)) === "", "Invalid factory repository storage");
+    }
+    const workspace = new FactoryGitWorkspace(root, repository, hooks, baseRevision);
+    const actualRoot = await workspace.text(["rev-parse", "--show-toplevel"]);
+    ensure(relative(repository, await realpath(actualRoot)) === "", "Factory repository root mismatch");
+    const common = await workspace.text(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    ensure(relative(join(repository, ".git"), await realpath(common)) === "", "Factory Git directory mismatch");
+    ensure(!(await workspace.text(["remote"])), "Factory repository has unexpected remotes");
+    const result = await workspace.head();
+    ensure(await workspace.text(["merge-base", baseRevision, result]) === baseRevision, "Factory result does not descend from base");
+    return workspace;
   }
 
   resultRevision(): Promise<string> {

@@ -149,3 +149,16 @@ test("storage inside source is refused", async t => {
   await assert.rejects(FactoryGitWorkspace.create(f.source, join(f.source, "unsafe"), f.base), /outside the source/);
   await assert.rejects(stat(join(f.source, "unsafe")), /ENOENT/);
 });
+
+test("reopen preserves committed result and refuses unrelated or invalid storage", async t => {
+  const f = await fixture(t);
+  const c = await candidate(f.workspace, "a", "a.txt", "persisted\n");
+  const head = await integrate(f.workspace, c);
+  const reopened = await FactoryGitWorkspace.reopen(f.workspace.root, f.storage, f.base);
+  assert.equal(await reopened.resultRevision(), head);
+  const next = await reopened.createAttempt("next", "attempt-next", ["src/"]);
+  assert.equal(await readFile(join(next.path, "src", "a.txt"), "utf8"), "persisted\n");
+  await assert.rejects(FactoryGitWorkspace.reopen(f.source, f.storage, f.base), /workspace root/);
+  git(join(f.workspace.root, "repository"), "remote", "add", "unexpected", f.source);
+  await assert.rejects(FactoryGitWorkspace.reopen(f.workspace.root, f.storage, f.base), /unexpected remotes/);
+});

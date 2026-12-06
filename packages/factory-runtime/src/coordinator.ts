@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { FactoryEvent, FactoryGateEvidence, FactoryJudgeEvidence, FactoryModelLease, FactoryRole, FactoryStoredRun, FactoryTaskDefinition, FactoryTaskState } from "@kripl/core";
+import type { FactoryEvent, FactoryGateEvidence, FactoryJudgeEvidence, FactoryModelLease, FactoryRole, FactoryStoredRun, FactoryTaskDefinition, FactoryTaskState, FactoryCoordinatorSettings } from "@kripl/core";
 import type { FactoryAgentTurnExecutor, FactoryTurnResult } from "./agent-turn.js";
 import type { FactoryGateRunner } from "./gate-runner.js";
 import type { FactoryGitWorkspace } from "./git-workspace.js";
@@ -7,18 +7,7 @@ import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 import { directorPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
 
-export interface FactoryRoleSettings {
-  modelId?: string;
-  reservationTokens: number;
-  timeoutMs: number;
-  additionalInstructions?: string;
-}
-
-export interface FactoryCoordinatorSettings {
-  approvedCheckIds: string[];
-  roles: Record<"director" | "worker" | "judge", FactoryRoleSettings>;
-  maxPlanRepairs: number;
-}
+export type { FactoryRoleSettings, FactoryCoordinatorSettings } from "@kripl/core";
 
 export interface FactoryCoordinatorResult {
   kind: "progress" | "blocked" | "completed";

@@ -172,3 +172,23 @@ export interface FactoryAgentLaunch {
 export interface FactoryAgentHost {
   create(launch: FactoryAgentLaunch): Promise<AgentRuntime>;
 }
+
+export interface FactoryRoleSettings {
+  modelId?: string;
+  reservationTokens: number;
+  timeoutMs: number;
+  additionalInstructions?: string;
+}
+
+export interface FactoryCoordinatorSettings {
+  approvedCheckIds: string[];
+  roles: Record<"director" | "worker" | "judge", FactoryRoleSettings>;
+  maxPlanRepairs: number;
+}
+
+export interface FactoryRunConfiguration {
+  workspaceRoot: string;
+  models: FactoryModelProfile[];
+  resourceGroups: FactoryResourceGroup[];
+  coordinator: FactoryCoordinatorSettings;
+}

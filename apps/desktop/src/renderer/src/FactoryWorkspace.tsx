@@ -1,4 +1,4 @@
-import type { FactoryAutonomy, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
+import type { FactoryAutonomy, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExplorerHeader } from "./ExplorerHeader";
 import { DiffContent } from "./WorkspaceContent";
@@ -13,7 +13,8 @@ interface FactoryWorkspaceProps {
   onShowShortcuts(): void;
 }
 
-type Detail = { title: string; kind: "diff" | "text"; text: string };
+type Detail = { title: string; kind: "diff" | "text"; text: string; taskId?: string };
+type WorkerEditor = { id?: string; name: string; assignment: FactoryWorkerInput["assignment"]; modelId: string; instructions: string };
 type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; reservation: string; documents: FactoryDocument[] };
 const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", reservation: "8000", documents: [] });
 const statusSymbols: Record<string, string> = { integrated: "✓", verified: "✓", running: "●", submitted: "◉", review: "◉", held: "!", failed: "!", rejected: "!", cancelled: "×", queued: "○", draft: "○", paused: "Ⅱ", completed: "✓", stopped: "×" };
@@ -36,6 +37,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [ownerPlan, setOwnerPlan] = useState("");
+  const [workerEditor, setWorkerEditor] = useState<WorkerEditor | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [reason, setReason] = useState("");
@@ -68,6 +70,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     setView(null);
     setChanges([]);
     setWorkerFilter("");
+    setWorkerEditor(null);
     setDetail(null);
     setCreating(false);
     setReason("");
@@ -132,7 +135,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     });
   }
 
-  function command(kind: FactoryDesktopCommand["kind"], extra?: { taskId: string } | { text: string }) {
+  function command(kind: FactoryDesktopCommand["kind"], extra?: { taskId: string; workerId?: string | null } | { text: string } | { workerId?: string; worker: FactoryWorkerInput }) {
     if (!view) return;
     const id = view.run.snapshot.definition.id;
     const expectedSequence = view.run.snapshot.sequence;
@@ -143,10 +146,30 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         setView(result.view);
         setReason(result.reason ?? "");
         if (kind === "owner-plan") setOwnerPlan("");
+        if (kind === "save-worker") setWorkerEditor(null);
       }
       await refreshList();
       if (selectedRef.current === id) await loadRun(id);
     });
+  }
+
+  function editWorker(worker?: FactoryWorkerProfile) {
+    const names = new Set((view?.workers ?? []).map(item => item.name.toLowerCase()));
+    let n = 2;
+    while (names.has(("Worker " + n).toLowerCase())) n++;
+    setWorkerEditor(worker ? {
+      id: worker.id, name: worker.name, assignment: worker.assignment, modelId: worker.modelId ?? "", instructions: worker.additionalInstructions ?? ""
+    } : { name: "Worker " + n, assignment: "automatic", modelId: "", instructions: "" });
+  }
+
+  function saveWorker() {
+    if (!workerEditor?.name.trim()) return;
+    const worker: FactoryWorkerInput = {
+      name: workerEditor.name.trim(), assignment: workerEditor.assignment,
+      ...(workerEditor.modelId ? { modelId: workerEditor.modelId } : {}),
+      ...(workerEditor.instructions.trim() ? { additionalInstructions: workerEditor.instructions } : {})
+    };
+    command("save-worker", { ...(workerEditor.id ? { workerId: workerEditor.id } : {}), worker });
   }
 
   function openDiff(file: FactoryChangedFile) {
@@ -169,6 +192,10 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const phase = snapshot?.phase;
   const disabled = Boolean(busy || view?.recoveryRequired);
   const workers = [...new Set(changes.map(change => change.workerId))];
+  const roster = view?.workers ?? [];
+  const editableWorkers = Boolean(snapshot && !creating && !disabled && phase !== "completed" && phase !== "stopped" && !snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)));
+  const workerName = (id: string) => roster.find(worker => worker.id === id)?.name ?? "Worker " + id.slice(-6);
+  const detailTask = snapshot?.tasks.find(task => task.definition.id === detail?.taskId);
   const visibleChanges = changes.filter(change => !workerFilter || change.workerId === workerFilter);
   const config = view?.configuration;
   const taskName = (id: string) => snapshot?.tasks.find(task => task.definition.id === id)?.definition.title ?? id;
@@ -178,20 +205,35 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       <aside className="sidebar factory-left">
         <ExplorerHeader workspace={workspace} onRefresh={() => void execute("Refreshing", async () => { await refreshList(); if (selectedRef.current) await loadRun(selectedRef.current); })} onOpenWorkspace={onOpenWorkspace} onOpenSettings={onOpenSettings} onShowShortcuts={onShowShortcuts} />
         <section className="factory-section">
-          <div className="factory-heading"><span>Agents</span></div>
+          <div className="factory-heading"><span>Agents</span><button className="icon-button" title="Add agent" disabled={!editableWorkers} onClick={() => workerEditor ? setWorkerEditor(null) : editWorker()}>+</button></div>
           <div className="factory-scroll">
-            {config ? (["director", "worker", "judge"] as const).map(role => {
-              const setting = config.coordinator.roles[role];
-              const assigned = config.models.find(item => item.id === setting.modelId);
-              return <div key={role} className="factory-row" title={(assigned?.connection.modelId ?? "Automatic") + " · " + setting.reservationTokens + " reserved tokens per turn"}><span className="factory-role-mark">{role.slice(0, 1).toUpperCase()}</span><span>{role[0]!.toUpperCase() + role.slice(1)}</span></div>;
-            }) : <p className="sidebar-note">No fabric selected.</p>}
+            {config ? <>
+              <div className="factory-row" title={config.models.find(item => item.id === config.coordinator.roles.director.modelId)?.connection.modelId ?? "Automatic"}><span className="factory-role-mark">D</span><span>Director</span></div>
+              {roster.map(worker => {
+                const isDefault = worker.id === "worker-default";
+                const modelId = isDefault ? config.coordinator.roles.worker.modelId : worker.modelId;
+                const assigned = config.models.find(item => item.id === modelId);
+                const running = snapshot?.tasks.some(task => task.workerId === worker.id && task.status === "running");
+                const tooltip = [assigned?.connection.modelId ?? "Automatic model", worker.assignment === "manual" ? "Manual assignment only" : "Automatic assignment", running ? "Task in progress" : "", worker.additionalInstructions ?? ""].filter(Boolean).join("\n");
+                return <button key={worker.id} type="button" className="factory-row" title={tooltip} disabled={isDefault || !editableWorkers} onClick={() => editWorker(worker)}><span className={"factory-role-mark" + (running ? " factory-agent-working" : "")}>W</span><span>{worker.name}</span>{worker.assignment === "manual" && <span className="factory-worker-id" title="Manual assignment">M</span>}</button>;
+              })}
+              <div className="factory-row" title={config.models.find(item => item.id === config.coordinator.roles.judge.modelId)?.connection.modelId ?? "Automatic"}><span className="factory-role-mark">J</span><span>Judge</span></div>
+              {workerEditor && <form className="factory-worker-editor" onSubmit={event => { event.preventDefault(); saveWorker(); }}>
+                <label>Name<input autoFocus required maxLength={80} value={workerEditor.name} onChange={event => setWorkerEditor(current => current && ({ ...current, name: event.target.value }))}/></label>
+                <label>Role<span>Worker</span></label>
+                <label>Model<select value={workerEditor.modelId} onChange={event => setWorkerEditor(current => current && ({ ...current, modelId: event.target.value }))}><option value="">Automatic</option>{config.models.filter(item => item.roles.includes("worker") && item.capabilities.includes("tools")).map(item => <option key={item.id} value={item.id}>{item.connection.modelId}</option>)}</select></label>
+                <label className="factory-worker-checkbox"><input type="checkbox" checked={workerEditor.assignment === "automatic"} onChange={event => setWorkerEditor(current => current && ({ ...current, assignment: event.target.checked ? "automatic" : "manual" }))}/>Automatic assignment</label>
+                <textarea aria-label="Custom instructions" placeholder="Custom instructions (optional)" rows={3} maxLength={32768} value={workerEditor.instructions} onChange={event => setWorkerEditor(current => current && ({ ...current, instructions: event.target.value }))}/>
+                <div className="factory-actions factory-form-actions"><button type="button" onClick={() => setWorkerEditor(null)}>Cancel</button><button type="submit" className="factory-accent" disabled={!editableWorkers || !workerEditor.name.trim()}>{workerEditor.id ? "Save" : "Create"}</button></div>
+              </form>}
+            </> : <p className="sidebar-note">No fabric selected.</p>}
           </div>
         </section>
         <section className="factory-section">
-          <div className="factory-heading"><span>Changes</span>{workers.length > 1 && <select aria-label="Filter changes by worker" value={workerFilter} onChange={event => setWorkerFilter(event.target.value)}><option value="">All agents</option>{workers.map((id, i) => <option key={id} value={id}>Worker {i + 1}</option>)}</select>}</div>
+          <div className="factory-heading"><span>Changes</span>{workers.length > 1 && <select aria-label="Filter changes by worker" value={workerFilter} onChange={event => setWorkerFilter(event.target.value)}><option value="">All agents</option>{workers.map(id => <option key={id} value={id}>{workerName(id)}</option>)}</select>}</div>
           <div className="factory-scroll">
             {visibleChanges.length === 0 && <p className="sidebar-note">No submitted changes.</p>}
-            {visibleChanges.map(file => <button key={file.attemptId + ":" + file.path} type="button" className={"change-row status-" + file.status} title={file.path + "\n" + taskName(file.taskId) + " · " + file.workerId + "\n" + file.revision} onClick={() => openDiff(file)}><span className="change-status">{file.status[0]!.toUpperCase()}</span><span className="change-path">{file.path}</span>{workers.length > 1 && <span className="factory-worker-id">{workers.indexOf(file.workerId) + 1}</span>}</button>)}
+            {visibleChanges.map(file => <button key={file.attemptId + ":" + file.path} type="button" className={"change-row status-" + file.status} title={file.path + "\n" + taskName(file.taskId) + " · " + workerName(file.workerId) + "\n" + file.revision} onClick={() => openDiff(file)}><span className="change-status">{file.status[0]!.toUpperCase()}</span><span className="change-path">{file.path}</span>{workers.length > 1 && <span className="factory-worker-id" title={workerName(file.workerId)}>{workers.indexOf(file.workerId) + 1}</span>}</button>)}
           </div>
         </section>
       </aside>
@@ -209,7 +251,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
           </div>}
         </header>
         {error && <div className="factory-warning" role="alert">{error}</div>}
-        {detail ? <div className="factory-scroll factory-detail">{detail.kind === "diff" ? <DiffContent patch={detail.text} /> : <pre className="code-view">{detail.text}</pre>}</div> : creating ? (
+        {detail ? <div className="factory-scroll factory-detail">{detailTask?.status === "queued" && <div className="factory-assignment"><label>Assignee<select disabled={!editableWorkers} value={detailTask.assignedWorkerId ?? ""} onChange={event => command("assign-worker", { taskId: detailTask.definition.id, workerId: event.target.value || null })}><option value="">Automatic</option>{roster.map(worker => <option key={worker.id} value={worker.id}>{worker.name}</option>)}</select></label></div>}{detail.kind === "diff" ? <DiffContent patch={detail.text} /> : <pre className="code-view">{detail.text}</pre>}</div> : creating ? (
           <form className="factory-create" onSubmit={event => { event.preventDefault(); void create(); }}>
             <label>Name<input autoFocus required value={draft.name} onChange={event => setDraft(current => ({ ...current, name: event.target.value }))} /></label>
             <label>Objective<textarea required rows={7} value={draft.objective} onChange={event => setDraft(current => ({ ...current, objective: event.target.value }))} /></label>
@@ -231,7 +273,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
               <div className="factory-heading"><span>Tasks</span></div>
               {snapshot.tasks.length === 0 && <p className="sidebar-note">No plan yet.</p>}
               {snapshot.tasks.map(task => <div className="factory-task" key={task.definition.id}>
-                <button className="factory-row factory-task-open" title={task.status + " · attempts " + task.attempts + "/" + task.definition.maxAttempts + (task.definition.dependencies.length ? "\nDepends on: " + task.definition.dependencies.map(taskName).join(", ") : "")} onClick={() => { detailVersion.current++; setDetail({ title: task.definition.title, kind: "text", text: [task.definition.instruction, "Write scope: " + task.definition.allowedPaths.join(", "), "Acceptance criteria:", ...task.definition.criteria.map(c => "• " + c.description + " (" + (task.gate?.results.find(r => r.criterionId === c.id)?.status ?? "pending") + ")"), ...(task.judge?.findings ?? []), task.reason ?? ""].join("\n\n") }); }}><Status value={task.status}/><span>{task.definition.title}</span></button>
+                <button className="factory-row factory-task-open" title={task.status + (task.assignedWorkerId ? " · " + workerName(task.assignedWorkerId) : "") + " · attempts " + task.attempts + "/" + task.definition.maxAttempts + (task.definition.dependencies.length ? "\nDepends on: " + task.definition.dependencies.map(taskName).join(", ") : "")} onClick={() => { detailVersion.current++; setDetail({ title: task.definition.title, kind: "text", taskId: task.definition.id, text: [task.definition.instruction, "Write scope: " + task.definition.allowedPaths.join(", "), "Acceptance criteria:", ...task.definition.criteria.map(c => "• " + c.description + " (" + (task.gate?.results.find(r => r.criterionId === c.id)?.status ?? "pending") + ")"), ...(task.judge?.findings ?? []), task.reason ?? ""].join("\n\n") }); }}><Status value={task.status}/><span>{task.definition.title}</span></button>
                 {["held", "failed", "rejected"].includes(task.status) && task.attempts < task.definition.maxAttempts && phase === "running" && <button className="factory-text-action" disabled={disabled} onClick={() => command("retry", { taskId: task.definition.id })}>Retry</button>}
               </div>)}
             </section>
@@ -243,7 +285,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
 
       <aside className="session-rail factory-right">
         <section className="factory-fabrics">
-          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setCreating(true); setError(""); }}>+</button></div>
+          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setWorkerEditor(null); setCreating(true); setError(""); }}>+</button></div>
           {runs.length === 0 && <p className="sidebar-note">No fabrics for this project.</p>}
           <div className="factory-scroll">{runs.map(run => <button key={run.id} className={"factory-row factory-run-row" + (selectedId === run.id && !creating ? " selected" : "")} disabled={Boolean(busy)} onClick={() => selectRun(run.id)} title={run.name + " · " + run.phase + (run.recoveryRequired ? " · Recovery required" : "")}><Status value={run.phase}/><span>{run.name}</span></button>)}</div>
         </section>

@@ -106,6 +106,7 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
               if (launch.role === "director") answer = JSON.stringify({ tasks: [task] });
               else {
                 assert.equal(launch.role, "worker");
+                assert.match(launch.systemInstruction, /SPECIALIZED-IPC/);
                 await writeFile(join(workspace, "result.txt"), "Implemented");
                 answer = "Done";
               }
@@ -135,6 +136,11 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   const planned = await command("plan");
   assert.equal(planned.view.run.snapshot.phase, "draft");
   assert.equal(planned.view.run.snapshot.tasks.length, 1);
+  const named = await command("save-worker", { worker: { name: "Specialist", assignment: "manual", modelId: "local", additionalInstructions: "SPECIALIZED-IPC" } });
+  const worker = named.view.workers.find(item => item.name === "Specialist");
+  assert.ok(worker);
+  await assert.rejects(command("save-worker", { worker: { name: "Invalid", assignment: "manual", modelId: "unknown" } }), /eligible for worker/);
+  await command("assign-worker", { taskId: "task", workerId: worker.id });
   assert.equal((await command("approve")).view.run.snapshot.phase, "running");
   assert.equal((await command("pause")).view.run.snapshot.phase, "paused");
   assert.equal((await command("resume")).view.run.snapshot.phase, "running");
@@ -144,6 +150,7 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   const changes = await service.listChanges(id);
   assert.equal(changes.length, 1);
   assert.equal(changes[0].path, "result.txt");
+  assert.equal(changes[0].workerId, worker.id);
   assert.match(await service.fileDiff(id, changes[0].attemptId, "result.txt"), /\+Implemented/);
   await assert.rejects(service.fileDiff(id, changes[0].attemptId, "base.txt"), /not part of candidate/);
   await assert.rejects(service.fileDiff(id, "unknown", "result.txt"), /Unknown submitted attempt/);

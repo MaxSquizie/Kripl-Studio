@@ -2523,3 +2523,15 @@ button.factory-row:hover, .factory-row.selected { background: var(--bg-tinted); 
 .factory-fabrics { flex: 0 1 auto; min-height: 80px; max-height: 60%; display: flex; flex-direction: column; border-bottom: 1px solid var(--bg-overlay); }
 .factory-right { min-height: 0; }
 .factory-create .factory-heading { padding-left: 0; }
+
+.factory-worker-editor { display: flex; flex-direction: column; gap: 9px; margin: 6px 12px 10px; padding: 10px 0 0; border-top: 1px solid var(--bg-overlay); font-size: 12px; }
+.factory-worker-editor label, .factory-assignment label { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-secondary); min-width: 0; }
+.factory-worker-editor label > input:not([type="checkbox"]), .factory-worker-editor label > select { width: 65%; }
+.factory-worker-editor input:not([type="checkbox"]), .factory-worker-editor textarea, .factory-worker-editor select, .factory-assignment select { min-width: 0; padding: 4px 6px; border: 1px solid var(--bg-overlay); border-radius: 2px; color: var(--text-primary); background: var(--bg-surface); font: inherit; }
+.factory-worker-editor label.factory-worker-checkbox { justify-content: flex-start; }
+.factory-worker-editor textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+.factory-agent-working { color: var(--kripl-accent-bright); }
+.factory-row:disabled { cursor: default; }
+.factory-assignment { padding: 10px 14px; border-bottom: 1px solid var(--bg-overlay); font-size: 12px; }
+.factory-assignment label { justify-content: flex-start; }
+.factory-assignment select { max-width: 230px; }

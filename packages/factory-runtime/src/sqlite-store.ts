@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent, FactoryRunConfiguration } from "@kripl/core";
+import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent, FactoryRunConfiguration, FactoryCandidateRecord } from "@kripl/core";
 import { FactoryTaskJournal, assertIntegrationEvidence } from "./task-journal.js";
 
 const SCHEMA_VERSION = 3;
@@ -230,6 +230,25 @@ export class FactorySqliteStore {
       this.db.prepare("UPDATE token_reservations SET state = 'uncertain' WHERE run_id = ? AND id = ?").run(runId, reservationId);
       return this.readBudget(runId);
     });
+  }
+
+  submittedCandidates(runId: string): FactoryCandidateRecord[] {
+    return this.transaction(() => {
+      const journal = this.loadJournal(runId, this.runRow(runId));
+      const definitions = new Map(journal.snapshot().tasks.map(task => [task.definition.id, task.definition]));
+      const workers = new Map<string, string>();
+      const candidates: FactoryCandidateRecord[] = [];
+      for (const { event } of journal.events()) {
+        if (event.type === "task.started") workers.set(event.attemptId, event.workerId);
+        if (event.type === "task.submitted") {
+          const task = definitions.get(event.taskId);
+          const workerId = workers.get(event.attemptId);
+          ensure(task && workerId, "Missing candidate provenance");
+          candidates.push({ taskId: event.taskId, attemptId: event.attemptId, workerId, revision: event.revision, allowedPaths: [...task.allowedPaths] });
+        }
+      }
+      return candidates;
+    }, false);
   }
 
   expectedResultRevision(runId: string): string {

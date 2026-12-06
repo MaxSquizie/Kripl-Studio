@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, lstat } from "node:fs/promises";
 
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import type { FactoryGateEvidence, FactoryJudgeEvidence, FactoryTaskState } from "@kripl/core";
+import type { FactoryGateEvidence, FactoryJudgeEvidence, FactoryTaskState, FactoryCandidateRecord, FactoryChangedFile } from "@kripl/core";
 import { assertIntegrationEvidence } from "./task-journal.js";
 
 const exec = promisify(execFile);
@@ -279,6 +279,36 @@ export class FactoryGitWorkspace {
       const output = await this.run(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", candidate.baseRevision, candidate.revision, "--", path]);
       return output.toString("utf8");
     });
+  }
+
+  recordedChanges(candidate: FactoryCandidateRecord): Promise<FactoryChangedFile[]> {
+    return this.serial(async () => {
+      const base = await this.recordedBase(candidate.revision);
+      const changes = await this.changes(base, candidate.revision, scope(candidate.allowedPaths));
+      return changes.map(change => ({ ...change, taskId: candidate.taskId, attemptId: candidate.attemptId, workerId: candidate.workerId, revision: candidate.revision }));
+    });
+  }
+
+  recordedDiff(candidate: FactoryCandidateRecord, filePath: string): Promise<string> {
+    return this.serial(async () => {
+      const path = safePath(filePath);
+      const base = await this.recordedBase(candidate.revision);
+      const changes = await this.changes(base, candidate.revision, scope(candidate.allowedPaths));
+      ensure(changes.some(change => change.path === path), "File is not part of candidate");
+      const output = await this.run(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", base, candidate.revision, "--", path]);
+      return output.toString("utf8");
+    });
+  }
+
+  private async recordedBase(revision: string): Promise<string> {
+    oid(revision);
+    const refs = await this.text(["for-each-ref", "--points-at=" + revision, "--format=%(refname)", "refs/kripl/candidates/"]);
+    ensure(refs.split(/\r?\n/).some(ref => ref.startsWith("refs/kripl/candidates/")), "Recorded candidate ref is missing");
+    const parents = (await this.text(["rev-list", "--parents", "-n", "1", revision])).split(" ");
+    ensure(parents.length === 2 && parents[0] === revision, "Invalid candidate commit ancestry");
+    const base = oid(parents[1]!);
+    ensure(await this.text(["merge-base", this.baseRevision, base]) === this.baseRevision, "Candidate base does not descend from factory base");
+    return base;
   }
 
   prepareIntegration(candidateId: string, task: FactoryTaskState): Promise<FactoryIntegrationPreparation> {

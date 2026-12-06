@@ -234,6 +234,8 @@ export interface FactoryDesktopApi {
   pickFactoryDocuments(purpose: FactoryDocument["purpose"]): Promise<FactoryDocument[]>;
   readFactoryDocument(runId: string, documentId: string): Promise<FactoryDocumentText>;
   commandFactoryRun(runId: string, command: FactoryDesktopCommand): Promise<FactoryDesktopCommandResult>;
+  listFactoryChanges(runId: string): Promise<FactoryChangedFile[]>;
+  getFactoryFileDiff(runId: string, attemptId: string, path: string): Promise<string>;
 }
 
 export type FactoryDesktopCommand =
@@ -244,4 +246,21 @@ export type FactoryDesktopCommand =
 export interface FactoryDesktopCommandResult {
   view: FactoryRunView;
   reason?: string;
+}
+
+export interface FactoryCandidateRecord {
+  taskId: string;
+  attemptId: string;
+  workerId: string;
+  revision: string;
+  allowedPaths: string[];
+}
+
+export interface FactoryChangedFile {
+  taskId: string;
+  attemptId: string;
+  workerId: string;
+  revision: string;
+  path: string;
+  status: "added" | "modified" | "deleted";
 }

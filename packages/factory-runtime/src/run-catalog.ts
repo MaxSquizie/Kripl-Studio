@@ -165,6 +165,28 @@ export class FactoryRunCatalog {
     return workspace;
   }
 
+  private async openReadWorkspace(id: string): Promise<FactoryGitWorkspace> {
+    const run = this.store.get(id);
+    const config = this.store.configuration(id);
+    ensure(config, "Factory configuration missing");
+    return FactoryGitWorkspace.reopen(config.workspaceRoot, this.storageRoot, run.snapshot.definition.baseRevision);
+  }
+
+  async listChanges(id: string) {
+    const candidates = this.store.submittedCandidates(id);
+    if (!candidates.length) return [];
+    const workspace = await this.openReadWorkspace(id);
+    const result = [];
+    for (const candidate of candidates) result.push(...await workspace.recordedChanges(candidate));
+    return result;
+  }
+
+  async fileDiff(id: string, attemptId: string, path: string) {
+    const candidate = this.store.submittedCandidates(id).find(item => item.attemptId === attemptId);
+    ensure(candidate, "Unknown submitted attempt");
+    return (await this.openReadWorkspace(id)).recordedDiff(candidate, path);
+  }
+
   async readDocument(runId: string, documentId: string) {
     const document = this.store.get(runId).snapshot.definition.documents.find(item => item.id === documentId);
     ensure(document, "Unknown factory document");

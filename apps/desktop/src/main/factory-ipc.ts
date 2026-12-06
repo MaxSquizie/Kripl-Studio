@@ -116,6 +116,15 @@ export class FactoryDesktopService {
     return this.catalog.readDocument(identifier(runId), identifier(documentId));
   }
 
+  listChanges(runId: unknown) {
+    return this.catalog.listChanges(identifier(runId));
+  }
+
+  fileDiff(runId: unknown, attemptId: unknown, path: unknown) {
+    ensure(typeof path === "string" && path.length <= 32768, "Invalid file path");
+    return this.catalog.fileDiff(identifier(runId), identifier(attemptId), path);
+  }
+
   command(runId: unknown, value: unknown): Promise<FactoryDesktopCommandResult> {
     const id = identifier(runId);
     const command = parseCommand(value);

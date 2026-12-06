@@ -63,6 +63,7 @@ export interface FactoryJudgeEvidence {
   judgeId: string;
   verdict: "accept" | "reject" | "hold";
   findings: string[];
+  semanticProofs?: { criterionId: string; rationale: string }[];
 }
 
 export interface FactoryWorkerInput {
@@ -90,6 +91,8 @@ export interface FactoryTaskState {
   reason?: string;
   retryFeedback?: string;
   manualApproval?: { revision: string; criterionIds: string[] };
+  semanticReview?: boolean;
+  reviewDiagnostic?: { revision: string; response: string; error: string };
 }
 
 export interface FactoryPlanRevision {
@@ -123,6 +126,7 @@ export interface FactorySnapshot {
   tasks: FactoryTaskState[];
   workers?: FactoryWorkerProfile[];
   autoConfirmRequests?: boolean;
+  autonomousAcceptance?: boolean;
   checks?: FactoryConfiguredCheck[];
   pendingPlanRevision?: FactoryPlanRevision;
   lastPlanDiagnostic?: FactoryPlanDiagnostic;
@@ -146,6 +150,9 @@ export type FactoryEvent =
   | { type: "plan.revision-discarded" }
   | { type: "worker.saved"; worker: FactoryWorkerProfile }
   | { type: "run.auto-confirm"; enabled: boolean }
+  | { type: "run.autonomous-acceptance"; enabled: boolean }
+  | ({ type: "task.review-invalid"; revision: string; response: string; error: string } & Attempt)
+  | ({ type: "task.recheck" } & Attempt)
   | { type: "check.approved"; check: FactoryConfiguredCheck }
   | { type: "check.removed"; checkId: string }
   | { type: "task.assigned"; taskId: string; workerId: string | null }
@@ -345,7 +352,7 @@ export type FactoryDesktopCommand =
   | { kind: "approve-candidate"; expectedSequence: number; taskId: string; attemptId: string; revision: string }
   | { kind: "approve-check"; expectedSequence: number; check: FactoryCheckInput }
   | { kind: "remove-check"; expectedSequence: number; checkId: string }
-  | { kind: "auto-confirm"; expectedSequence: number; enabled: boolean }
+  | { kind: "auto-confirm" | "autonomous-acceptance"; expectedSequence: number; enabled: boolean }
   | { kind: "save-worker"; expectedSequence: number; workerId?: string; worker: FactoryWorkerInput }
   | { kind: "assign-worker"; expectedSequence: number; taskId: string; workerId: string | null };
 

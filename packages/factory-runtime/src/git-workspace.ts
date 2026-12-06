@@ -334,7 +334,7 @@ export class FactoryGitWorkspace {
       ensure(previousRevision !== candidate.revision, "Candidate already integrated");
       const ancestor = await this.text(["merge-base", previousRevision, candidate.revision]);
       ensure(ancestor === candidate.baseRevision, "Candidate base is stale or already integrated");
-      if (task.manualApproval) {
+      if (task.manualApproval || (task.semanticReview && previousRevision === candidate.baseRevision)) {
         ensure(previousRevision === candidate.baseRevision, "Manual approval requires the candidate to be based on the current result");
         const integration = { id: randomUUID(), candidateId, previousRevision, revision: candidate.revision };
         this.integrations.set(integration.id, integration);

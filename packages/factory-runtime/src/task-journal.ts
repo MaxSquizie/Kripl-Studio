@@ -74,7 +74,7 @@ export function revisedTaskStates(state: FactorySnapshot, definitions: FactoryTa
   return tasks;
 }
 
-function gatePassed(task: FactoryTaskState, evidence: FactoryGateEvidence, expected: string): boolean {
+function gatePassed(task: FactoryTaskState, evidence: FactoryGateEvidence, expected: string, semantic = false): boolean {
   ensure(revision(expected) && evidence.revision === expected, "Stale gate evidence");
   const ids = evidence.results.map(r => r.criterionId);
   ensure(unique(ids) && ids.length === task.definition.criteria.length, "Incomplete or duplicate gate evidence");
@@ -83,20 +83,23 @@ function gatePassed(task: FactoryTaskState, evidence: FactoryGateEvidence, expec
     const status = results.get(criterion.id);
     ensure(status === "passed" || status === "failed" || status === "unavailable", "Missing or invalid proof result");
   }
-  return task.definition.criteria.every(c => results.get(c.id) === "passed" && (c.proof.kind === "check" || (task.manualApproval?.revision === expected && task.manualApproval.criterionIds.includes(c.id))));
+  return task.definition.criteria.every(c => c.proof.kind === "check" ? results.get(c.id) === "passed" : (results.get(c.id) === "passed" && task.manualApproval?.revision === expected && task.manualApproval.criterionIds.includes(c.id)) || (semantic && results.get(c.id) === "unavailable"));
 }
 
-function validateJudge(task: FactoryTaskState, evidence: FactoryJudgeEvidence, expected: string): void {
+function validateJudge(task: FactoryTaskState, evidence: FactoryJudgeEvidence, expected: string, gate: FactoryGateEvidence): void {
   ensure(revision(expected) && evidence.revision === expected, "Stale judge evidence");
   ensure(nonempty(evidence.judgeId) && evidence.judgeId !== task.workerId, "Judge must be independent of worker");
   ensure(["accept", "reject", "hold"].includes(evidence.verdict), "Invalid verdict");
   ensure(evidence.findings.every(nonempty) && (evidence.verdict === "accept" || evidence.findings.length > 0), "Invalid findings");
+  const required = task.definition.criteria.filter(c => c.proof.kind === "manual" && gate.results.some(r => r.criterionId === c.id && r.status === "unavailable")).map(c => c.id);
+  const proofs = evidence.semanticProofs ?? [];
+  ensure(proofs.length === (evidence.verdict === "accept" && task.semanticReview ? required.length : 0) && unique(proofs.map(p => p.criterionId)) && proofs.every(p => required.includes(p.criterionId) && nonempty(p.rationale) && p.rationale.length <= 8192), "Missing or invalid semantic acceptance evidence");
 }
 
 export function assertIntegrationEvidence(task: FactoryTaskState, revision: string, gate: FactoryGateEvidence, judge: FactoryJudgeEvidence): void {
   ensure(task.status === "verified", "Task cannot be integrated");
-  ensure(gatePassed(task, gate, revision), "Integration proof failed");
-  validateJudge(task, judge, revision);
+  ensure(gatePassed(task, gate, revision, task.semanticReview === true), "Integration proof failed");
+  validateJudge(task, judge, revision, gate);
   ensure(judge.verdict === "accept", "Integration is not approved");
 }
 
@@ -166,6 +169,10 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(state.phase === "draft" && state.tasks.length === 0, "Checks are immutable after planning");
       ensure(state.checks?.some(item => item.id === event.checkId), "Unknown approved check");
       state.checks = state.checks!.filter(item => item.id !== event.checkId);
+      return;
+    case "run.autonomous-acceptance":
+      ensure(typeof event.enabled === "boolean" && !state.tasks.some(t => ["running", "submitted", "review", "verified"].includes(t.status)), "Cannot change acceptance policy during active attempt");
+      state.autonomousAcceptance = event.enabled;
       return;
     case "run.auto-confirm":
       ensure(typeof event.enabled === "boolean" && !state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Cannot change confirmation policy during an active attempt");
@@ -280,14 +287,27 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       task.manualApproval = { revision: event.revision, criterionIds: [...event.criterionIds] };
       return;
     }
+    case "task.recheck":
+      ensure(state.phase === "running" && !state.pendingPlanRevision && task.status === "held" && task.candidateRevision && !state.tasks.some(t => ["running", "submitted", "review", "verified"].includes(t.status)), "Candidate cannot be rechecked");
+      task.status = "submitted";
+      delete task.reason;
+      return;
+    case "task.review-invalid":
+      ensure((task.status === "review" || task.status === "verified") && revision(event.revision) && typeof event.response === "string" && event.response.length <= 512 * 1024 && nonempty(event.error) && event.error.length <= 2048, "Invalid review diagnostic");
+      task.reviewDiagnostic = { revision: event.revision, response: event.response, error: event.error };
+      return;
     case "task.gated":
       ensure((task.status === "submitted" || (task.status === "held" && task.manualApproval?.revision === task.candidateRevision)) && task.candidateRevision, "Task is not awaiting gate");
-      task.status = gatePassed(task, event.evidence, task.candidateRevision) ? "review" : "held";
+      if (state.autonomousAcceptance) task.semanticReview = true; else delete task.semanticReview;
+      task.status = gatePassed(task, event.evidence, task.candidateRevision, task.semanticReview === true) ? "review" : "held";
       task.gate = event.evidence;
       return;
     case "task.judged":
       ensure(task.status === "review" && task.candidateRevision, "Task is not awaiting review");
-      validateJudge(task, event.evidence, task.candidateRevision);
+      ensure(task.gate, "Gate evidence missing");
+      validateJudge(task, event.evidence, task.candidateRevision, task.gate);
+      delete task.reviewDiagnostic;
+      delete task.reason;
       task.judge = event.evidence;
       task.status = event.evidence.verdict === "accept" ? "verified" : event.evidence.verdict === "reject" ? "rejected" : "held";
       return;

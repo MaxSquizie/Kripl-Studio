@@ -82,6 +82,7 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
       return { kind: item.kind, expectedSequence, check: parseCheck(item.check) };
     case "remove-check":
       return { kind: item.kind, expectedSequence, checkId: identifier(item.checkId) };
+    case "autonomous-acceptance":
     case "auto-confirm":
       ensure(typeof item.enabled === "boolean", "Invalid confirmation policy");
       return { kind: item.kind, expectedSequence, enabled: item.enabled };
@@ -282,6 +283,10 @@ export class FactoryDesktopService {
         }
         if (command.kind === "remove-check") {
           this.store.append(id, command.expectedSequence, { type: "check.removed", checkId: command.checkId });
+          return { view: this.catalog.get(id) };
+        }
+        if (command.kind === "autonomous-acceptance") {
+          this.store.append(id, command.expectedSequence, { type: "run.autonomous-acceptance", enabled: command.enabled });
           return { view: this.catalog.get(id) };
         }
         if (command.kind === "auto-confirm") {

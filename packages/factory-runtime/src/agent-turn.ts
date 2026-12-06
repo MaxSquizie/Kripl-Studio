@@ -63,7 +63,7 @@ export class FactoryAgentTurnExecutor {
     const runtime = await this.host.create({
       agentId: request.agentId, role: request.role, model: structuredClone(request.model),
       systemInstruction: roleInstruction(request.role, request.additionalInstructions),
-      access: request.noTools && request.role === "director" ? "no-tools" : request.role === "worker" ? "worker" : "read-only",
+      access: request.noTools && (request.role === "director" || request.role === "judge") ? "no-tools" : request.role === "worker" ? "worker" : "read-only",
       ...(request.allowedPaths ? { allowedPaths: [...request.allowedPaths] } : {})
     }).catch(error => { this.observe?.(null, request.agentId); throw error; });
     const interactions = new AbortController();

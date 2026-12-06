@@ -7,7 +7,7 @@ import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 import type { FactoryDocumentStore } from "./document-store.js";
 import { factoryWorkers, DEFAULT_FACTORY_WORKER_ID } from "./task-journal.js";
-import { directorPrompt, directorDiscoveryPrompt, directorRepairPrompt, directorRevisionPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
+import { directorPrompt, directorDiscoveryPrompt, directorRepairPrompt, directorRevisionPrompt, judgePrompt, judgeRepairPrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
 
 export type { FactoryRoleSettings, FactoryCoordinatorSettings } from "@kripl/core";
 
@@ -222,12 +222,13 @@ export class FactoryCoordinator {
       this.append({ type: "run.completed" });
       return this.result("completed");
     }
-    const approved = run.snapshot.tasks.find(task => task.status === "held" && task.manualApproval && task.candidateRevision === task.manualApproval.revision);
+    const approved = run.snapshot.tasks.find(task => task.status === "held" && task.candidateRevision && (task.manualApproval?.revision === task.candidateRevision || (run.snapshot.autonomousAcceptance && task.definition.criteria.some(c => c.proof.kind === "manual")) || task.reviewDiagnostic));
     if (approved) {
       const record = this.store.submittedCandidates(this.runId).find(item => item.taskId === approved.definition.id && item.attemptId === approved.attemptId && item.revision === approved.candidateRevision);
       if (!record) return this.result("blocked", "Approved candidate record is missing");
       const candidate = await this.workspace.restoreCandidate(record);
       if (candidate.baseRevision !== await this.workspace.resultRevision()) return this.result("blocked", "Approved candidate is stale; retry against current result");
+      this.append({ type: "task.recheck", taskId: record.taskId, attemptId: record.attemptId });
       return this.verifyAndIntegrate(candidate, approved, { taskId: record.taskId, attemptId: record.attemptId });
     }
     const ready = run.snapshot.tasks.filter(task => task.status === "queued" && task.attempts < task.definition.maxAttempts && task.definition.dependencies.every(id =>
@@ -344,7 +345,7 @@ export class FactoryCoordinator {
         const onlyManual = manual.length > 0 && gate.evidence.results.every(r => r.status === "passed" || (r.status === "unavailable" && manual.includes(r.criterionId)));
         return this.result("blocked", onlyManual ? "Candidate awaits manual acceptance; inspect changes and approve without rerunning Worker" : "Candidate checks failed or are unavailable");
       }
-      const verdict = await this.review(task.definition, gate.evidence, candidate.changes.map(change => change.path), attempt);
+      const verdict = await this.review(task.definition, gate.evidence, candidate.changes.map(change => change.path), attempt, this.task(gated, attempt).semanticReview === true);
       const judged = this.append({ type: "task.judged", ...attempt, evidence: verdict });
       const verified = this.task(judged, attempt);
       if (verified.status === "rejected") return this.result("progress");
@@ -353,8 +354,8 @@ export class FactoryCoordinator {
       if (prepared.kind === "conflict") throw new Blocked("Integration conflict");
       const integration = prepared.integration;
       const integrationGate = integration.revision === candidate.revision ? gate : await this.gate.run(this.workspace, task.definition, integration.revision, verified.manualApproval);
-      if (integrationGate.evidence.results.some(result => result.status !== "passed")) throw new Blocked("Integration checks did not pass");
-      const integrationJudge = integration.revision === candidate.revision ? verdict : await this.review(task.definition, integrationGate.evidence, candidate.changes.map(change => change.path), attempt);
+      if (integrationGate.evidence.results.some(result => result.status !== "passed" && !(verified.semanticReview && result.status === "unavailable" && task.definition.criteria.some(c => c.id === result.criterionId && c.proof.kind === "manual")))) throw new Blocked("Integration checks did not pass");
+      const integrationJudge = integration.revision === candidate.revision ? verdict : await this.review(task.definition, integrationGate.evidence, candidate.changes.map(change => change.path), attempt, verified.semanticReview === true);
       if (integrationJudge.verdict !== "accept") throw new Blocked("Integrated revision was not accepted: " + integrationJudge.findings.join("; ").slice(0, 1000));
       this.store.prepareIntegration(this.runId, this.state().snapshot.sequence, {
         previousRevision: integration.previousRevision,
@@ -390,15 +391,24 @@ export class FactoryCoordinator {
     }
   }
 
-  private async review(task: FactoryTaskDefinition, evidence: FactoryGateEvidence, paths: string[], attempt: Attempt): Promise<FactoryJudgeEvidence> {
+  private async review(task: FactoryTaskDefinition, evidence: FactoryGateEvidence, paths: string[], attempt: Attempt, semantic = false): Promise<FactoryJudgeEvidence> {
+    const semanticIds = semantic ? task.criteria.filter(c => c.proof.kind === "manual" && evidence.results.some(r => r.criterionId === c.id && r.status === "unavailable")).map(c => c.id) : [];
     const judgeId = "judge-" + randomUUID();
-    const outcome = await this.inspectTurn("judge", evidence.revision, judgePrompt(this.state().snapshot.definition, task, evidence, paths, await this.loadDocumentContext()), attempt, judgeId);
-    this.requireCompleted(outcome);
-    try {
-      return parseJudgeVerdict(outcome.result.text, evidence.revision, judgeId);
-    } catch {
-      throw new Blocked("Judge returned an invalid verdict");
+    let prompt = judgePrompt(this.state().snapshot.definition, task, evidence, paths, await this.loadDocumentContext(), semanticIds);
+    for (let repair = 0; repair <= 1; repair++) {
+      const outcome = await this.inspectTurn("judge", evidence.revision, prompt, attempt, judgeId, repair > 0);
+      this.requireCompleted(outcome);
+      try {
+        return parseJudgeVerdict(outcome.result.text, evidence.revision, judgeId, semanticIds);
+      } catch (error) {
+        const reason = (error instanceof Error ? error.message : "Invalid review").slice(0, 2048);
+        const response = outcome.result.text.slice(0, 512 * 1024);
+        this.append({ type: "task.review-invalid", ...attempt, revision: evidence.revision, response, error: reason });
+        if (repair === 1) throw new Blocked("Judge verdict rejected: " + reason);
+        prompt = judgeRepairPrompt(response, reason, semanticIds);
+      }
     }
+    throw new Blocked("Judge repair limit reached");
   }
 
   private async inspectTurn(role: "director" | "judge", revision: string, prompt: string, attempt?: Attempt, agentId = role + "-" + randomUUID(), noTools = false): Promise<TurnOutcome> {

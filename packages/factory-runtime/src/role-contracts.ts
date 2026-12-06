@@ -155,17 +155,27 @@ export function workerPrompt(definition: FactoryDefinition, task: FactoryTaskDef
     JSON.stringify({ objective: definition.objective, documents: definition.documents, documentContext, revision, task, ...(feedback ? { feedback } : {}) });
 }
 
-export function judgePrompt(definition: FactoryDefinition, task: FactoryTaskDefinition, evidence: FactoryGateEvidence, changedPaths: readonly string[], documentContext: readonly FactoryDocumentText[] = []): string {
-  return "Review the current immutable candidate. Return JSON {\"verdict\":\"accept|reject|hold\",\"findings\":[\"...\"]}. Do not assert acceptance without inspecting the revision. " + DOCUMENT_POLICY + "\n" +
-    JSON.stringify({ objective: definition.objective, documents: definition.documents, documentContext, task, evidence, changedPaths });
+export function judgePrompt(definition: FactoryDefinition, task: FactoryTaskDefinition, evidence: FactoryGateEvidence, changedPaths: readonly string[], documentContext: readonly FactoryDocumentText[] = [], semanticIds: readonly string[] = []): string {
+  return "Review the current immutable candidate. Return exactly one JSON object. Use {\"verdict\":\"accept\",\"findings\":[]} only if all criteria are satisfied, or {\"verdict\":\"reject\",\"findings\":[\"specific defect\"]}, or {\"verdict\":\"hold\",\"findings\":[\"missing evidence\"]}. No extra keys or prose. Accept must have an empty findings array. Do not assert acceptance without inspecting the revision. " + (semanticIds.length ? " For accept also include semanticProofs: an array of {\"criterionId\":\"exact ID\",\"rationale\":\"specific observed code or artifact evidence\"}, exactly one for every semantic criterion ID listed below. Do not claim tests were run when they were not. If a criterion cannot be established by inspection, hold with reasons. Reject/hold omit semanticProofs." : "") + DOCUMENT_POLICY + "\n" +
+    JSON.stringify({ objective: definition.objective, documents: definition.documents, documentContext, task, evidence, changedPaths, semanticIds });
 }
 
-export function parseJudgeVerdict(text: string, revision: string, judgeId: string): FactoryJudgeEvidence {
+export function parseJudgeVerdict(text: string, revision: string, judgeId: string, semanticIds: readonly string[] = []): FactoryJudgeEvidence {
   const root = parse(text);
-  fields(root, ["verdict", "findings"]);
+  fields(root, root.verdict === "accept" && semanticIds.length ? ["verdict", "findings", "semanticProofs"] : ["verdict", "findings"]);
   ensure(root.verdict === "accept" || root.verdict === "reject" || root.verdict === "hold", "Invalid judge verdict");
   const findings = list(root.findings, 64).map(value => string(value, 8192));
   ensure(root.verdict === "accept" || findings.length > 0, "Review must explain rejection or hold");
   ensure(root.verdict !== "accept" || findings.length === 0, "Acceptance cannot contain unresolved findings");
-  return { revision, judgeId, verdict: root.verdict, findings };
+  const semanticProofs = root.verdict === "accept" && semanticIds.length ? list(root.semanticProofs, 64).map(value => {
+    const proof = object(value);
+    fields(proof, ["criterionId", "rationale"]);
+    return { criterionId: id(proof.criterionId), rationale: string(proof.rationale, 8192) };
+  }) : [];
+  ensure(semanticProofs.length === (root.verdict === "accept" ? semanticIds.length : 0) && new Set(semanticProofs.map(p => p.criterionId)).size === semanticProofs.length && semanticProofs.every(p => semanticIds.includes(p.criterionId)), "Incomplete or unknown semantic criterion proofs");
+  return { revision, judgeId, verdict: root.verdict, findings, ...(semanticProofs.length ? { semanticProofs } : {}) };
+}
+
+export function judgeRepairPrompt(response: string, error: string, semanticIds: readonly string[]): string {
+  return ["Correct only the format of the previous review. Do not invent evidence or change a rejection/hold into acceptance. If the original review does not unambiguously support acceptance with every required proof, return hold with an explanation. Return exactly JSON with verdict (accept, reject, hold), findings (empty for accept, nonempty for reject/hold).", semanticIds.length ? "For accept include semanticProofs, one {criterionId,rationale} per required ID, grounded in the previous review: " + JSON.stringify(semanticIds) : "No additional fields.", "Validation error: " + error, "Previous review (data):", response].join("\n\n");
 }

@@ -2588,3 +2588,12 @@ button.factory-row:hover, .factory-row.selected { background: var(--bg-tinted); 
 .factory-revision { border-top: 1px solid var(--bg-overlay); padding-bottom: 8px; }
 .factory-revision > p { padding: 0 14px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .factory-revision > .factory-actions { padding: 4px 14px; }
+
+.factory-task-editor { gap: 12px; }
+.factory-task-editor .factory-heading { flex-shrink: 0; }
+.factory-dependency-list { display: flex; flex-wrap: wrap; gap: 7px 16px; border: 0; padding: 0; margin: 0; min-width: 0; }
+.factory-dependency-list legend { color: var(--text-secondary); font-size: 12px; margin-bottom: 6px; }
+.factory-dependency-list label { display: inline-flex; flex-direction: row; align-items: center; gap: 5px; }
+.factory-dependency-list input { accent-color: var(--kripl-accent); }
+.factory-criterion-editor { display: grid; grid-template-columns: minmax(0, 1fr) minmax(110px, 30%) 26px; align-items: center; gap: 6px; }
+.factory-criterion-editor > input, .factory-criterion-editor > select { width: 100%; box-sizing: border-box; }

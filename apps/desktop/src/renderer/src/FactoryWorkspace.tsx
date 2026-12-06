@@ -1,7 +1,8 @@
-import type { FactoryAutonomy, FactoryCheckInput, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
+import type { FactoryAutonomy, FactoryCheckInput, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryTaskDefinition, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExplorerHeader } from "./ExplorerHeader";
 import { DiffContent } from "./WorkspaceContent";
+import { FactoryTaskEditor } from "./FactoryTaskEditor";
 
 interface FactoryWorkspaceProps {
   active: boolean;
@@ -41,6 +42,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const [directorRequest, setDirectorRequest] = useState("");
   const [workerEditor, setWorkerEditor] = useState<WorkerEditor | null>(null);
   const [checkEditor, setCheckEditor] = useState<CheckEditor | null>(null);
+  const [taskEditor, setTaskEditor] = useState<FactoryTaskDefinition | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [reason, setReason] = useState("");
@@ -76,6 +78,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     setDirectorRequest("");
     setWorkerEditor(null);
     setCheckEditor(null);
+    setTaskEditor(null);
     setDetail(null);
     setCreating(false);
     setReason("");
@@ -156,6 +159,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         setView(result.view);
         setReason(result.reason ?? "");
         if (kind === "owner-plan") setOwnerPlan("");
+        if ((kind === "owner-plan" || kind === "owner-revision") && !result.reason) setTaskEditor(null);
         if ((kind === "replan" || kind === "owner-revision") && !result.reason) setDirectorRequest("");
         if (kind === "save-worker") setWorkerEditor(null);
         if (kind === "approve-check" && !result.reason) setCheckEditor(null);
@@ -213,7 +217,20 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     command("save-worker", { ...(workerEditor.id ? { workerId: workerEditor.id } : {}), worker });
   }
 
+  function editTask(task?: FactoryTaskDefinition) {
+    if (!snapshot) return;
+    let number = 1;
+    while (snapshot.tasks.some(item => item.definition.id === "task-" + number)) number++;
+    detailVersion.current++;
+    setDetail(null);
+    setTaskEditor(task ? structuredClone(task) : {
+      id: "task-" + number, title: "", instruction: "", dependencies: [], allowedPaths: [],
+      criteria: [{ id: "criterion-1", description: "", proof: { kind: "manual" } }], maxAttempts: 2
+    });
+  }
+
   function openDiff(file: FactoryChangedFile) {
+    setTaskEditor(null);
     const id = selectedRef.current;
     const version = ++detailVersion.current;
     void window.kripl.getFactoryFileDiff(id, file.attemptId, file.path).then(text => {
@@ -222,6 +239,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   }
 
   function openDocument(document: FactoryDocument) {
+    setTaskEditor(null);
     const id = selectedRef.current;
     const version = ++detailVersion.current;
     void window.kripl.readFactoryDocument(id, document.id).then(result => {
@@ -240,6 +258,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const workers = [...new Set(changes.map(change => change.workerId))];
   const roster = view?.workers ?? [];
   const editableWorkers = Boolean(snapshot && !creating && !disabled && phase !== "completed" && phase !== "stopped" && !snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)));
+  const editableTasks = editableWorkers && !pendingRevision && view?.run.budget.reserved === 0 && view?.run.budget.uncertain === 0;
   const workerName = (id: string) => roster.find(worker => worker.id === id)?.name ?? "Worker " + id.slice(-6);
   const detailTask = snapshot?.tasks.find(task => task.definition.id === detail?.taskId);
   const roleTooltip = (role: "director" | "judge") => [config?.models.find(item => item.id === (activity?.role === role ? activity.modelId : config?.coordinator.roles[role].modelId))?.connection.modelId ?? "Automatic", activity?.role === role ? activity.phase : ""].filter(Boolean).join(" · ");
@@ -288,8 +307,8 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
 
       <main className="factory-center">
         <header className="factory-toolbar">
-          <span className="factory-toolbar-title">{detail ? detail.title : creating ? "New fabric" : snapshot?.definition.name ?? "Factory"}</span>
-          {detail ? <button className="icon-button" title="Close detail" onClick={() => { detailVersion.current++; setDetail(null); }}>×</button> : snapshot && !creating && <div className="factory-actions">
+          <span className="factory-toolbar-title">{detail ? detail.title : creating ? "New fabric" : taskEditor ? (snapshot?.tasks.some(task => task.definition.id === taskEditor.id) ? "Edit task" : "New task") : snapshot?.definition.name ?? "Factory"}</span>
+          {detail ? <div className="factory-actions">{editableTasks && detailTask?.status === "queued" && detailTask.attempts === 0 && <button onClick={() => editTask(detailTask.definition)}>Edit task</button>}<button className="icon-button" title="Close detail" onClick={() => { detailVersion.current++; setDetail(null); }}>×</button></div> : snapshot && !creating && !taskEditor && <div className="factory-actions">
             {(busy || execution) && <span className="factory-busy" title={execution?.control ? "Waiting for current task to finish" : undefined}>{execution?.control === "pause" ? "Pausing" : execution?.control === "stop" ? "Stopping" : execution?.kind === "run" ? "Running" : busy || execution?.kind}…</span>}
             {phase === "draft" && snapshot.tasks.length === 0 && snapshot.definition.autonomy !== "strict-plan" && <button disabled={disabled || Boolean(checkEditor)} onClick={() => command(snapshot.definition.autonomy === "autonomous" ? "run" : "plan")}>{snapshot.definition.autonomy === "autonomous" ? "Run" : "Plan"}</button>}
             {phase === "draft" && snapshot.tasks.length > 0 && <button disabled={disabled || Boolean(pendingRevision)} onClick={() => command("approve")}>Approve plan</button>}
@@ -312,7 +331,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             {draft.documents.map(doc => <div className="factory-row" key={doc.id}><span title={doc.purpose}>{doc.name}</span><button type="button" className="icon-button" title="Remove document" onClick={() => setDraft(current => ({ ...current, documents: current.documents.filter(item => item.id !== doc.id) }))}>×</button></div>)}
             <div className="factory-actions factory-form-actions"><button type="button" disabled={Boolean(busy)} onClick={() => setCreating(false)}>Cancel</button><button type="submit" className="factory-accent" disabled={Boolean(busy || !model || !workspace?.gitRepository)}>Create</button></div>
           </form>
-        ) : snapshot && view ? (
+        ) : taskEditor && snapshot ? <FactoryTaskEditor key={taskEditor.id} initial={taskEditor} tasks={snapshot.tasks} checks={snapshot.checks ?? []} disabled={!editableTasks} onCancel={() => setTaskEditor(null)} onSave={task => command(snapshot.tasks.length ? "owner-revision" : "owner-plan", { text: JSON.stringify({ tasks: [task] }) })}/> : snapshot && view ? (
           <div className="factory-scroll factory-execution">
             <section className="factory-objective"><p>{snapshot.definition.objective}</p>
               <div className="factory-documents">{snapshot.definition.documents.map(doc => <button key={doc.id} title={doc.purpose + " · " + doc.digest} onClick={() => openDocument(doc)}>{doc.name}</button>)}</div>
@@ -332,7 +351,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             {view.recoveryRequired && <p className="factory-warning">Interrupted fabric. Recovery required before execution.</p>}
             {reason && <p className="factory-warning" role="status">{reason}</p>}
             <section>
-              <div className="factory-heading"><span>Tasks</span></div>
+              <div className="factory-heading"><span>Tasks</span><button className="icon-button" title="Add task" disabled={!editableTasks} onClick={() => editTask()}>+</button></div>
               {snapshot.tasks.length === 0 && <p className="sidebar-note">No plan yet.</p>}
               {snapshot.tasks.map(task => <div className="factory-task" key={task.definition.id}>
                 <button className="factory-row factory-task-open" title={task.status + (task.assignedWorkerId ? " · " + workerName(task.assignedWorkerId) : "") + " · attempts " + task.attempts + "/" + task.definition.maxAttempts + (task.definition.dependencies.length ? "\nDepends on: " + task.definition.dependencies.map(taskName).join(", ") : "")} onClick={() => { detailVersion.current++; setDetail({ title: task.definition.title, kind: "text", taskId: task.definition.id, text: [task.definition.instruction, "Write scope: " + task.definition.allowedPaths.join(", "), "Acceptance criteria:", ...task.definition.criteria.map(c => "• " + c.description + " (" + (task.gate?.results.find(r => r.criterionId === c.id)?.status ?? "pending") + ")"), ...(task.judge?.findings ?? []), task.reason ?? ""].join("\n\n") }); }}><Status value={task.status}/><span>{task.definition.title}</span></button>
@@ -348,16 +367,16 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             {phase === "draft" && snapshot.definition.autonomy === "strict-plan" && snapshot.tasks.length === 0 && <section className="factory-owner-plan"><label>Owner plan (JSON)<textarea rows={7} value={ownerPlan} onChange={event => setOwnerPlan(event.target.value)} /></label><button className="factory-text-action" disabled={disabled || !ownerPlan.trim()} onClick={() => command("owner-plan", { text: ownerPlan })}>Submit plan</button></section>}
           </div>
         ) : <div className="factory-empty"><p>{workspace?.gitRepository ? "Create or select a fabric." : "Open a Git project to use Factory."}</p></div>}
-        {snapshot && !creating && !detail && snapshot.tasks.length > 0 && phase !== "completed" && phase !== "stopped" && !pendingRevision && <form className="factory-director-input" onSubmit={event => { event.preventDefault(); command(snapshot.definition.autonomy === "strict-plan" ? "owner-revision" : "replan", { text: directorRequest }); }}>
+        {snapshot && !creating && !detail && !taskEditor && snapshot.tasks.length > 0 && phase !== "completed" && phase !== "stopped" && !pendingRevision && <form className="factory-director-input" onSubmit={event => { event.preventDefault(); command(snapshot.definition.autonomy === "strict-plan" ? "owner-revision" : "replan", { text: directorRequest }); }}>
           <textarea aria-label="Revise plan" rows={2} placeholder={snapshot.definition.autonomy === "strict-plan" ? "Owner plan revision (JSON)" : "Ask Director to revise the plan…"} value={directorRequest} maxLength={snapshot.definition.autonomy === "strict-plan" ? 524288 : 32768} onChange={event => setDirectorRequest(event.target.value)} />
           <button type="submit" className="factory-text-action" disabled={disabled || !directorRequest.trim()}>Revise</button>
         </form>}
-        {snapshot && view && !creating && !detail && <footer className="factory-resources" title={"Spent: " + view.run.budget.spent + " · Reserved: " + view.run.budget.reserved + " · Remaining: " + view.run.budget.remaining + " · Uncertain reservations: " + view.run.budget.uncertain}><span>{view.run.budget.spent.toLocaleString()} / {view.run.budget.limit.toLocaleString()} tokens</span><span className="factory-resource-track"><i style={{ width: Math.min(100, (view.run.budget.spent + view.run.budget.reserved) / view.run.budget.limit * 100) + "%" }}/></span>{view.run.budget.uncertain > 0 && <span className="factory-warning-inline">Usage unresolved</span>}<label className="factory-auto-confirm" title="Automatically allow workspace read/write requests within task scope; explicit denials and acceptance checks remain enforced. Keeps the computer awake during execution."><input type="checkbox" checked={snapshot.autoConfirmRequests === true} disabled={disabled || phase === "completed" || phase === "stopped"} onChange={event => { if (!event.target.checked || window.confirm("Allow routine workspace requests automatically for this fabric and keep the computer awake during execution? Explicit denials and acceptance checks still apply.")) command("auto-confirm", { enabled: event.target.checked }); }}/>Auto-confirm requests</label></footer>}
+        {snapshot && view && !creating && !detail && !taskEditor && <footer className="factory-resources" title={"Spent: " + view.run.budget.spent + " · Reserved: " + view.run.budget.reserved + " · Remaining: " + view.run.budget.remaining + " · Uncertain reservations: " + view.run.budget.uncertain}><span>{view.run.budget.spent.toLocaleString()} / {view.run.budget.limit.toLocaleString()} tokens</span><span className="factory-resource-track"><i style={{ width: Math.min(100, (view.run.budget.spent + view.run.budget.reserved) / view.run.budget.limit * 100) + "%" }}/></span>{view.run.budget.uncertain > 0 && <span className="factory-warning-inline">Usage unresolved</span>}<label className="factory-auto-confirm" title="Automatically allow workspace read/write requests within task scope; explicit denials and acceptance checks remain enforced. Keeps the computer awake during execution."><input type="checkbox" checked={snapshot.autoConfirmRequests === true} disabled={disabled || phase === "completed" || phase === "stopped"} onChange={event => { if (!event.target.checked || window.confirm("Allow routine workspace requests automatically for this fabric and keep the computer awake during execution? Explicit denials and acceptance checks still apply.")) command("auto-confirm", { enabled: event.target.checked }); }}/>Auto-confirm requests</label></footer>}
       </main>
 
       <aside className="session-rail factory-right">
         <section className="factory-fabrics">
-          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || execution || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setWorkerEditor(null); setCheckEditor(null); setCreating(true); setError(""); }}>+</button></div>
+          <div className="factory-heading"><span>Fabrics</span><button className="icon-button" title="New fabric" disabled={Boolean(busy || execution || !workspace?.gitRepository)} onClick={() => { detailVersion.current++; setDetail(null); setWorkerEditor(null); setCheckEditor(null); setTaskEditor(null); setCreating(true); setError(""); }}>+</button></div>
           {runs.length === 0 && <p className="sidebar-note">No fabrics for this project.</p>}
           <div className="factory-scroll">{runs.map(run => <button key={run.id} className={"factory-row factory-run-row" + (selectedId === run.id && !creating ? " selected" : "")} disabled={Boolean(busy || execution)} onClick={() => selectRun(run.id)} title={run.name + " · " + run.phase + (run.recoveryRequired ? " · Recovery required" : "")}><Status value={run.phase}/><span>{run.name}</span></button>)}</div>
         </section>

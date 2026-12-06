@@ -11,6 +11,7 @@ import { buildSync } from "esbuild";
 const compiled = buildSync({
   entryPoints: [fileURLToPath(new URL("../src/main/factory-ipc.ts", import.meta.url))],
   alias: {
+    "@kripl/core": fileURLToPath(new URL("../../../packages/core/src/index.ts", import.meta.url)),
     "@kripl/factory-runtime": fileURLToPath(new URL("../../../packages/factory-runtime/src/index.ts", import.meta.url)),
     "@kripl/local-openai-provider": fileURLToPath(new URL("../../../packages/local-openai-provider/src/endpoint-policy.ts", import.meta.url))
   },

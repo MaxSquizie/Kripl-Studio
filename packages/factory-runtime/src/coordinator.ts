@@ -74,7 +74,7 @@ export class FactoryCoordinator {
         const documentContext = await this.loadDocumentContext();
         let diagnostic = run.snapshot.lastPlanDiagnostic?.kind === "plan" && run.snapshot.lastPlanDiagnostic.revision === revision ? run.snapshot.lastPlanDiagnostic : undefined;
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
-          const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds) : directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, undefined, documentContext, (run.snapshot.checks ?? []).map(({ id, description }) => ({ id, description })));
+          const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds, run.snapshot.definition.objective) : directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, undefined, documentContext, (run.snapshot.checks ?? []).map(({ id, description }) => ({ id, description })));
           const outcome = await this.inspectTurn("director", revision, prompt, undefined, undefined, Boolean(diagnostic));
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];
@@ -107,7 +107,7 @@ export class FactoryCoordinator {
         const documentContext = await this.loadDocumentContext();
         let diagnostic: ReturnType<FactoryCoordinator["recordPlanFailure"]> | undefined;
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
-          const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds) : directorRevisionPrompt(run.snapshot, request, revision, this.settings.approvedCheckIds, documentContext);
+          const prompt = diagnostic ? directorRepairPrompt(diagnostic.response, diagnostic.error, this.settings.approvedCheckIds, run.snapshot.definition.objective, run.snapshot.tasks, request) : directorRevisionPrompt(run.snapshot, request, revision, this.settings.approvedCheckIds, documentContext);
           const outcome = await this.inspectTurn("director", revision, prompt, undefined, undefined, Boolean(diagnostic));
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];

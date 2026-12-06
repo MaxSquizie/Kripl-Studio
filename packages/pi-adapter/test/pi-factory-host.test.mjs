@@ -26,6 +26,9 @@ test("factory RPC arguments and environment opt into restricted mode without aff
   assert.equal(args[args.indexOf("--tools") + 1], "read,ls");
   const workerArgs = piRpcArguments({ agentDir: "agent", factoryAccess: "worker" });
   assert.equal(workerArgs[workerArgs.indexOf("--tools") + 1], "read,ls,write,edit");
+  const repairArgs = piRpcArguments({ agentDir: "agent", factoryAccess: "no-tools" });
+  assert.ok(repairArgs.includes("--no-tools"));
+  assert.ok(!repairArgs.includes("--tools"));
   const env = createPiEnvironment({ agentDir: "agent", factoryAccess: "worker", toolBridge: { baseUrl: "http://localhost", token: "secret" } });
   assert.equal(env.PI_OFFLINE, "1");
   assert.equal(env.KRIPL_TOOL_BRIDGE_TOKEN, undefined);
@@ -49,8 +52,8 @@ test("auto-confirmed real Pi worker can write only assigned paths and Judge has 
       for await (const chunk of req) text += chunk;
       const body = JSON.parse(text);
       requests.push(body);
-      const names = body.tools.map(tool => tool.function.name).sort();
-      assert.deepEqual(names, mode === "worker" ? ["edit", "ls", "read", "write"] : ["ls", "read"]);
+      const names = (body.tools ?? []).map(tool => tool.function.name).sort();
+      assert.deepEqual(names, mode === "worker" ? ["edit", "ls", "read", "write"] : mode === "judge" ? ["ls", "read"] : []);
       assert.ok(JSON.stringify(body.messages).includes("Factory role instruction"));
       index++;
       if (mode === "worker" && index <= 2) {
@@ -71,7 +74,7 @@ test("auto-confirmed real Pi worker can write only assigned paths and Judge has 
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const host = new PiFactoryAgentHost({ storageRoot: join(root, "sessions"), permissionPolicy: { ...policy, rules: { ...policy.rules, "filesystem.write.workspace": "ask" } }, autoConfirmRequests: true });
-  const model = { id: "fixture", connection: { endpoint: "http://127.0.0.1:" + server.address().port + "/v1", modelId: "fixture" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["worker", "judge"], capabilities: ["tools"] };
+  const model = { id: "fixture", connection: { endpoint: "http://127.0.0.1:" + server.address().port + "/v1", modelId: "fixture" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["worker", "judge", "director"], capabilities: ["tools"] };
   const agents = [];
   t.after(async () => {
     for (const agent of agents) await agent.dispose();
@@ -112,6 +115,8 @@ test("auto-confirmed real Pi worker can write only assigned paths and Judge has 
   mode = "judge";
   index = 0;
   await run("judge", "read-only", []);
+  mode = "repair";
+  await run("director", "no-tools", []);
   assert.deepEqual(failures, []);
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 5);
 });

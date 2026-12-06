@@ -49,6 +49,12 @@ function runtime(mode = "normal") {
         emit({ type: "agent.interaction", request: { id: "i", kind: "confirm", title: "Permission" } });
         return;
       }
+      if (mode === "telemetry") {
+        emit({ type: "agent.stream", channel: "thinking", phase: "delta", contentIndex: 0, delta: "hidden thinking" });
+        emit({ type: "agent.stream", channel: "text", phase: "delta", contentIndex: 1, delta: "result" });
+        emit({ type: "agent.tool", phase: "started", callId: "call", name: "read" });
+        emit({ type: "agent.tool", phase: "completed", callId: "call", name: "read" });
+      }
       emit({ type: "agent.usage", totalTokens: 10 });
       emit({ type: "agent.usage", ...(mode === "unknown" ? {} : { totalTokens: 5 }) });
       emit({ type: "agent.status", status: "ready" });
@@ -115,4 +121,22 @@ test("expired owner request cannot respond to a disposed agent", async () => {
   resolve(true);
   await new Promise(done => setImmediate(done));
   assert.equal(responded, false);
+});
+
+test("live activity reflects actual stream and tool events, without exposing thinking text", async () => {
+  const observations = [];
+  const agent = runtime("telemetry");
+  const executor = new FactoryAgentTurnExecutor({ async create() { return agent; } }, (activity, id) => {
+    assert.equal(id, request.agentId);
+    observations.push(activity);
+  });
+  assert.equal((await executor.run(request)).status, "completed");
+  const tool = observations.find(activity => activity?.currentTool === "read");
+  assert.equal(tool.stage, "tool");
+  assert.equal(tool.responseTail, "result");
+  assert.equal(tool.generatedChars, "hidden thinkingresult".length);
+  assert.ok(tool.lastProgressAt >= tool.startedAt);
+  assert.ok(observations.some(activity => activity?.reportedTokens === 15));
+  assert.ok(!JSON.stringify(observations).includes("hidden thinking"));
+  assert.equal(observations.at(-1), null);
 });

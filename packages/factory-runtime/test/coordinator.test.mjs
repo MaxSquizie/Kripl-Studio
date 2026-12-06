@@ -44,6 +44,7 @@ async function fixture(t, options = {}) {
   models.setAvailable("local", true);
   const launches = [];
   let directorCalls = 0;
+  const directorPrompts = [];
   let judgeCalls = 0;
   let activeWorkers = 0;
   let peakWorkers = 0;
@@ -65,11 +66,14 @@ async function fixture(t, options = {}) {
         emit({ type: "agent.status", status: "running" });
         if (launch.role === "director") {
           directorCalls++;
-          if (options.revision && directorCalls > 1) {
+          directorPrompts.push(message);
+          if (options.invalidAllPlans || (options.invalidFirstPlan && directorCalls === 1)) {
+            response = JSON.stringify({ tasks: [{ ...plan.tasks[0], criteria: [{ id: "c", description: "File content", proof: { kind: "check", checkId: "not-approved" } }] }] });
+          } else if (options.revision && directorCalls > 1) {
             assert.match(message, /Revise the existing plan/);
             assert.match(message, /Use a more precise instruction/);
             response = JSON.stringify({ tasks: [{ ...plan.tasks[1], instruction: "Create second file precisely" }] });
-          } else response = options.invalidFirstPlan && directorCalls === 1 ? "invalid" : JSON.stringify(options.independent ? { tasks: plan.tasks.map(task => ({ ...task, dependencies: [], ...(options.overlap ? { allowedPaths: ["a.txt", "b.txt"] } : {}) })) } : plan);
+          } else response = JSON.stringify(options.independent ? { tasks: plan.tasks.map(task => ({ ...task, dependencies: [], ...(options.overlap ? { allowedPaths: ["a.txt", "b.txt"] } : {}) })) } : plan);
         } else if (launch.role === "worker") {
           const data = JSON.parse(message.slice(message.indexOf("\n") + 1));
           const id = data.task.id;
@@ -104,7 +108,7 @@ async function fixture(t, options = {}) {
   const turns = new FactoryAgentTurnExecutor(host);
   const config = { reservationTokens: 50, timeoutMs: 10000 };
   const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, maxParallelWorkers: slots, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
-  return { store, workspace, coordinator, launches, git, base, peak: () => peakWorkers };
+  return { store, workspace, coordinator, launches, directorPrompts, git, base, peak: () => peakWorkers };
 }
 
 test("complete plan-first factory uses real Git, SQLite and gate checks with independent runtime sessions", async t => {
@@ -119,7 +123,12 @@ test("complete plan-first factory uses real Git, SQLite and gate checks with ind
   assert.equal(result.snapshot.budget.spent, 80);
   assert.equal(result.snapshot.budget.reserved, 0);
   assert.equal(f.launches.filter(item => item.role === "judge").length, 4);
-  assert.ok(f.launches.filter(item => item.role !== "worker").every(item => item.access === "read-only"));
+  assert.ok(f.launches.filter(item => item.role === "judge").every(item => item.access === "read-only"));
+  assert.deepEqual(f.launches.filter(item => item.role === "director").map(item => item.access), ["read-only", "no-tools"]);
+  assert.match(f.directorPrompts[1], /tasks\[0\]: criteria\[0\]: Unknown approved check ID: not-approved/);
+  assert.match(f.directorPrompts[1], /Rejected output/);
+  assert.match(f.directorPrompts[1], /Create first file/);
+  assert.equal(result.snapshot.snapshot.lastPlanDiagnostic, undefined);
   assert.equal(f.store.pendingIntegration("run"), null);
   const inspection = await f.workspace.createInspection(await f.workspace.resultRevision());
   assert.equal(await readFile(join(inspection.path, "a.txt"), "utf8"), "a\n");
@@ -316,4 +325,25 @@ test("owner revision validates full graph and discard leaves original plan intac
   assert.deepEqual(f.store.get("run").snapshot.tasks, original);
   await f.coordinator.start(true);
   assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+});
+
+test("invalid plans retain actual rejected JSON and field error across reopen and retry without repository tools", async t => {
+  const f = await fixture(t, { invalidAllPlans: true });
+  const first = await f.coordinator.proposePlan();
+  assert.equal(first.kind, "blocked");
+  assert.match(first.reason, /Unknown approved check ID: not-approved/);
+  assert.equal(first.snapshot.snapshot.tasks.length, 0);
+  assert.equal(first.snapshot.budget.spent, 20);
+  const diagnostic = first.snapshot.snapshot.lastPlanDiagnostic;
+  assert.equal(diagnostic.attempt, 2);
+  assert.equal(diagnostic.tokens, 10);
+  assert.equal(JSON.parse(diagnostic.response).tasks[0].criteria[0].proof.checkId, "not-approved");
+  const reopened = new FactorySqliteStore(join(f.workspace.root, "..", "..", "factory.sqlite"));
+  try {
+    assert.deepEqual(reopened.get("run").snapshot.lastPlanDiagnostic, diagnostic);
+  } finally { reopened.close(); }
+  await f.coordinator.proposePlan();
+  assert.deepEqual(f.launches.map(launch => launch.access), ["read-only", "no-tools", "no-tools", "no-tools"]);
+  assert.ok(f.directorPrompts[2].includes(diagnostic.response));
+  assert.equal(f.store.get("run").snapshot.tasks.length, 0);
 });

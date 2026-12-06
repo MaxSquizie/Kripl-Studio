@@ -39,11 +39,16 @@ async function fixture(t, options = {}) {
     args: ["-e", "if(require('node:fs').readFileSync('" + id + ".txt','utf8')!=='" + id + "\\n')process.exit(2)"]
   }));
   const gate = new FactoryGateRunner(checks);
-  const models = new FactoryModelPool([{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }], [{ id: "gpu", maxConcurrent: 1 }]);
+  const slots = options.slots ?? 1;
+  const models = new FactoryModelPool([{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: slots, roles: ["director", "worker", "judge"], capabilities: ["tools"] }], [{ id: "gpu", maxConcurrent: slots }]);
   models.setAvailable("local", true);
   const launches = [];
   let directorCalls = 0;
   let judgeCalls = 0;
+  let activeWorkers = 0;
+  let peakWorkers = 0;
+  let releaseWorkers;
+  const workersReady = new Promise(resolve => { releaseWorkers = resolve; });
   const host = { async create(launch) {
     launches.push(launch);
     let listener = () => {};
@@ -60,15 +65,27 @@ async function fixture(t, options = {}) {
         emit({ type: "agent.status", status: "running" });
         if (launch.role === "director") {
           directorCalls++;
-          response = options.invalidFirstPlan && directorCalls === 1 ? "invalid" : JSON.stringify(plan);
+          response = options.invalidFirstPlan && directorCalls === 1 ? "invalid" : JSON.stringify(options.independent ? { tasks: plan.tasks.map(task => ({ ...task, dependencies: [], ...(options.overlap ? { allowedPaths: ["a.txt", "b.txt"] } : {}) })) } : plan);
         } else if (launch.role === "worker") {
           const data = JSON.parse(message.slice(message.indexOf("\n") + 1));
           const id = data.task.id;
-          if (id === "b") assert.equal(await readFile(join(path, "a.txt"), "utf8"), "a\n");
+          if (id === "b" && !options.independent) assert.equal(await readFile(join(path, "a.txt"), "utf8"), "a\n");
           if (options.rejectFirst && launches.filter(item => item.role === "worker").length === 2) assert.match(data.feedback, /Improve implementation/);
-          await writeFile(join(path, id + ".txt"), options.badWorker ? "incorrect\n" : id + "\n");
+          activeWorkers++;
+          peakWorkers = Math.max(peakWorkers, activeWorkers);
+          try {
+            if (options.requireOverlap) {
+              if (activeWorkers === 2) releaseWorkers();
+              let timer;
+              try {
+                await Promise.race([workersReady, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Workers did not overlap")), 5000); })]);
+              } finally { clearTimeout(timer); }
+            }
+            await writeFile(join(path, id + ".txt"), options.badWorker ? "incorrect\n" : id + "\n");
+          } finally { activeWorkers--; }
           response = "Implemented " + id;
         } else {
+          assert.equal(activeWorkers, 0);
           judgeCalls++;
           response = JSON.stringify(options.rejectFirst && judgeCalls === 1 ? { verdict: "reject", findings: ["Improve implementation"] } : { verdict: "accept", findings: [] });
         }
@@ -82,8 +99,8 @@ async function fixture(t, options = {}) {
   }};
   const turns = new FactoryAgentTurnExecutor(host);
   const config = { reservationTokens: 50, timeoutMs: 10000 };
-  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
-  return { store, workspace, coordinator, launches, git, base };
+  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, maxParallelWorkers: slots, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
+  return { store, workspace, coordinator, launches, git, base, peak: () => peakWorkers };
 }
 
 test("complete plan-first factory uses real Git, SQLite and gate checks with independent runtime sessions", async t => {
@@ -214,4 +231,49 @@ test("continuous coordinator stops at a task boundary without dispatching depend
   assert.deepEqual(stopped.snapshot.snapshot.tasks.map(task => task.status), ["integrated", "queued"]);
   assert.equal(f.launches.filter(item => item.role === "worker").length, 1);
   assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+});
+
+async function secondWorker(f) {
+  f.store.append("run", f.store.get("run").snapshot.sequence, { type: "worker.saved", worker: { id: "second", name: "Second worker", assignment: "automatic" } });
+}
+
+test("independent workers really overlap, then both revisions are verified and integrated in order", async t => {
+  const f = await fixture(t, { independent: true, slots: 2, requireOverlap: true });
+  await f.coordinator.proposePlan();
+  await secondWorker(f);
+  await f.coordinator.start(true);
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed");
+  assert.equal(f.peak(), 2);
+  assert.deepEqual(result.snapshot.snapshot.tasks.map(task => task.status), ["integrated", "integrated"]);
+  assert.deepEqual(f.launches.map(launch => launch.role), ["director", "worker", "worker", "judge", "judge", "judge", "judge"]);
+  const inspection = await f.workspace.createInspection(await f.workspace.resultRevision());
+  assert.equal(await readFile(join(inspection.path, "a.txt"), "utf8"), "a\n");
+  assert.equal(await readFile(join(inspection.path, "b.txt"), "utf8"), "b\n");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("overlapping write scopes and dependency edges prevent concurrent dispatch", async t => {
+  for (const options of [{ independent: true, overlap: true }, { independent: false }]) {
+    const f = await fixture(t, { ...options, slots: 2 });
+    await f.coordinator.proposePlan();
+    await secondWorker(f);
+    await f.coordinator.start(true);
+    assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+    assert.equal(f.peak(), 1);
+  }
+});
+
+test("uncertain parallel usage waits for every worker and blocks all integration", async t => {
+  const f = await fixture(t, { independent: true, slots: 2, requireOverlap: true, unknownWorkerUsage: true });
+  await f.coordinator.proposePlan();
+  await secondWorker(f);
+  await f.coordinator.start(true);
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "blocked");
+  assert.equal(f.peak(), 2);
+  assert.equal(result.snapshot.budget.uncertain, 2);
+  assert.deepEqual(result.snapshot.snapshot.tasks.map(task => task.status), ["held", "held"]);
+  assert.equal(await f.workspace.resultRevision(), f.base);
+  assert.equal(f.launches.filter(launch => launch.role === "judge").length, 0);
 });

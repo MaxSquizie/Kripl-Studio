@@ -151,7 +151,7 @@ export class FactoryCoordinator {
       this.append({ type: "run.completed" });
       return this.result("completed");
     }
-    const ready = run.snapshot.tasks.filter(task => task.status === "queued" && task.definition.dependencies.every(id =>
+    const ready = run.snapshot.tasks.filter(task => task.status === "queued" && task.attempts < task.definition.maxAttempts && task.definition.dependencies.every(id =>
       run.snapshot.tasks.some(dep => dep.definition.id === id && dep.status === "integrated")));
     if (!ready.length) {
       const rejected = run.snapshot.tasks.find(task => task.status === "rejected" && task.attempts < task.definition.maxAttempts);
@@ -171,12 +171,18 @@ export class FactoryCoordinator {
     const jobs: Job[] = [];
     const occupied = new Set<string>();
     let budget = run.budget.remaining;
+    const reservedByTask = new Map<string, number>();
+    if (run.limits.perTaskTokens !== undefined) {
+      for (const reservation of this.store.listReservations(this.runId)) {
+        if (reservation.attempt) reservedByTask.set(reservation.attempt.taskId, (reservedByTask.get(reservation.attempt.taskId) ?? 0) + (reservation.actualTokens ?? reservation.tokens));
+      }
+    }
     for (const task of ready) {
       if (jobs.length >= maxWorkers || stopRequested()) break;
       if (jobs.some(job => scopesOverlap(job.task.definition.allowedPaths, task.definition.allowedPaths))) continue;
       const dispatch = this.selectWorker(this.state(), task, occupied);
       if (!dispatch) continue;
-      if (dispatch.settings.reservationTokens > budget) {
+      if (dispatch.settings.reservationTokens > budget || (run.limits.perTaskTokens !== undefined && dispatch.settings.reservationTokens > run.limits.perTaskTokens - (reservedByTask.get(task.definition.id) ?? 0))) {
         this.models.release(dispatch.lease.id);
         continue;
       }

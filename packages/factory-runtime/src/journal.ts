@@ -34,6 +34,7 @@ export interface FabricState {
   intents: Record<string, IntegrationIntent>;
   evidence: EvidenceRecord[];
   tokenUsage: number;
+  tokenOverrun: number;
 }
 
 export type FactoryEvent =
@@ -53,7 +54,8 @@ export type FactoryEvent =
   | { kind: "integration_intent_recorded"; intent: IntegrationIntent }
   | { kind: "integration_completed"; taskId: string; attemptId: string; revision: string }
   | { kind: "task_failed"; taskId: string; attemptId: string; attemptNo: number; reason: string }
-  | { kind: "token_usage_recorded"; taskId: string; attemptId: string; tokens: number };
+  | { kind: "token_usage_recorded"; taskId: string; attemptId: string; tokens: number }
+  | { kind: "token_overrun_recorded"; taskId: string; attemptId: string; tokens: number; overrun: number };
 
 export function emptyFabricState(): FabricState {
   return {
@@ -64,7 +66,8 @@ export function emptyFabricState(): FabricState {
     candidates: {},
     intents: {},
     evidence: [],
-    tokenUsage: 0
+    tokenUsage: 0,
+    tokenOverrun: 0
   };
 }
 
@@ -409,6 +412,20 @@ function applyTokenUsageRecorded(state: FabricState, event: Extract<FactoryEvent
   state.tokenUsage += event.tokens;
 }
 
+function applyTokenOverrunRecorded(state: FabricState, event: Extract<FactoryEvent, { kind: "token_overrun_recorded" }>): void {
+  requireRun(state);
+  const task = requireTask(state, event.taskId);
+  assertKnownAttempt(task, event.attemptId);
+  if (!Number.isInteger(event.tokens) || event.tokens < 0) {
+    throw new FactoryJournalError("token overrun usage must be a non-negative integer");
+  }
+  if (!Number.isInteger(event.overrun) || event.overrun <= 0) {
+    throw new FactoryJournalError("token overrun must be a positive integer");
+  }
+  state.tokenUsage += event.tokens;
+  state.tokenOverrun += event.overrun;
+}
+
 export function applyEvent(state: FabricState, event: FactoryEvent): FabricState {
   const next = structuredClone(state);
   switch (event.kind) {
@@ -441,6 +458,9 @@ export function applyEvent(state: FabricState, event: FactoryEvent): FabricState
       break;
     case "token_usage_recorded":
       applyTokenUsageRecorded(next, event);
+      break;
+    case "token_overrun_recorded":
+      applyTokenOverrunRecorded(next, event);
       break;
     default: {
       const exhaustive: never = event;

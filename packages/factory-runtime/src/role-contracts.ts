@@ -179,3 +179,11 @@ export function parseJudgeVerdict(text: string, revision: string, judgeId: strin
 export function judgeRepairPrompt(response: string, error: string, semanticIds: readonly string[]): string {
   return ["Correct only the format of the previous review. Do not invent evidence or change a rejection/hold into acceptance. If the original review does not unambiguously support acceptance with every required proof, return hold with an explanation. Return exactly JSON with verdict (accept, reject, hold), findings (empty for accept, nonempty for reject/hold).", semanticIds.length ? "For accept include semanticProofs, one {criterionId,rationale} per required ID, grounded in the previous review: " + JSON.stringify(semanticIds) : "No additional fields.", "Validation error: " + error, "Previous review (data):", response].join("\n\n");
 }
+
+export function judgeFormatEvidence(text: string, revision: string, judgeId: string, semanticIds: readonly string[]): FactoryJudgeEvidence | null {
+  try {
+    const root = parse(text);
+    const projected = { verdict: root.verdict, findings: root.findings, ...(root.verdict === "accept" && semanticIds.length ? { semanticProofs: root.semanticProofs } : {}) };
+    return parseJudgeVerdict(JSON.stringify(projected), revision, judgeId, semanticIds);
+  } catch { return null; }
+}

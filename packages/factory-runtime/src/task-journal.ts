@@ -325,6 +325,8 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(state.phase === "running" && task.status === "verified" && revision(event.revision), "Task cannot be integrated");
       assertIntegrationEvidence(task, event.revision, event.gate, event.judge);
       task.integrationRevision = event.revision;
+      delete task.reviewDiagnostic;
+      delete task.reason;
       task.status = "integrated";
       return;
   }

@@ -7,7 +7,7 @@ import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 import type { FactoryDocumentStore } from "./document-store.js";
 import { factoryWorkers, DEFAULT_FACTORY_WORKER_ID } from "./task-journal.js";
-import { directorPrompt, directorDiscoveryPrompt, directorRepairPrompt, directorRevisionPrompt, judgePrompt, judgeRepairPrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
+import { directorPrompt, directorDiscoveryPrompt, directorRepairPrompt, directorRevisionPrompt, judgePrompt, judgeRepairPrompt, judgeFormatEvidence, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
 
 export type { FactoryRoleSettings, FactoryCoordinatorSettings } from "@kripl/core";
 
@@ -222,12 +222,12 @@ export class FactoryCoordinator {
       this.append({ type: "run.completed" });
       return this.result("completed");
     }
-    const approved = run.snapshot.tasks.find(task => task.status === "held" && task.candidateRevision && (task.manualApproval?.revision === task.candidateRevision || (run.snapshot.autonomousAcceptance && task.definition.criteria.some(c => c.proof.kind === "manual")) || task.reviewDiagnostic));
+    const approved = run.snapshot.tasks.find(task => task.status === "held" && task.candidateRevision && (task.manualApproval?.revision === task.candidateRevision || (run.snapshot.autonomousAcceptance && task.definition.criteria.some(c => c.proof.kind === "manual") && task.gate?.results.every(r => r.status === "passed" || (r.status === "unavailable" && task.definition.criteria.some(c => c.id === r.criterionId && c.proof.kind === "manual")))) || task.reviewDiagnostic));
     if (approved) {
       const record = this.store.submittedCandidates(this.runId).find(item => item.taskId === approved.definition.id && item.attemptId === approved.attemptId && item.revision === approved.candidateRevision);
       if (!record) return this.result("blocked", "Approved candidate record is missing");
       const candidate = await this.workspace.restoreCandidate(record);
-      if (candidate.baseRevision !== await this.workspace.resultRevision()) return this.result("blocked", "Approved candidate is stale; retry against current result");
+      if (approved.manualApproval && candidate.baseRevision !== await this.workspace.resultRevision()) return this.result("blocked", "Approved candidate is stale; retry against current result");
       this.append({ type: "task.recheck", taskId: record.taskId, attemptId: record.attemptId });
       return this.verifyAndIntegrate(candidate, approved, { taskId: record.taskId, attemptId: record.attemptId });
     }
@@ -394,18 +394,24 @@ export class FactoryCoordinator {
   private async review(task: FactoryTaskDefinition, evidence: FactoryGateEvidence, paths: string[], attempt: Attempt, semantic = false): Promise<FactoryJudgeEvidence> {
     const semanticIds = semantic ? task.criteria.filter(c => c.proof.kind === "manual" && evidence.results.some(r => r.criterionId === c.id && r.status === "unavailable")).map(c => c.id) : [];
     const judgeId = "judge-" + randomUUID();
-    let prompt = judgePrompt(this.state().snapshot.definition, task, evidence, paths, await this.loadDocumentContext(), semanticIds);
+    const initialPrompt = judgePrompt(this.state().snapshot.definition, task, evidence, paths, await this.loadDocumentContext(), semanticIds);
+    let prompt = initialPrompt;
+    let formatEvidence: FactoryJudgeEvidence | null = null;
     for (let repair = 0; repair <= 1; repair++) {
-      const outcome = await this.inspectTurn("judge", evidence.revision, prompt, attempt, judgeId, repair > 0);
+      const outcome = await this.inspectTurn("judge", evidence.revision, prompt, attempt, judgeId, repair > 0 && formatEvidence !== null);
       this.requireCompleted(outcome);
       try {
-        return parseJudgeVerdict(outcome.result.text, evidence.revision, judgeId, semanticIds);
+        const verdict = parseJudgeVerdict(outcome.result.text, evidence.revision, judgeId, semanticIds);
+        if (formatEvidence && verdict.verdict === "accept" && (formatEvidence.verdict !== "accept" || JSON.stringify(formatEvidence.semanticProofs ?? []) !== JSON.stringify(verdict.semanticProofs ?? []))) throw new Error("Format repair cannot create or change acceptance evidence");
+        return verdict;
       } catch (error) {
         const reason = (error instanceof Error ? error.message : "Invalid review").slice(0, 2048);
         const response = outcome.result.text.slice(0, 512 * 1024);
         this.append({ type: "task.review-invalid", ...attempt, revision: evidence.revision, response, error: reason });
         if (repair === 1) throw new Blocked("Judge verdict rejected: " + reason);
-        prompt = judgeRepairPrompt(response, reason, semanticIds);
+        formatEvidence = judgeFormatEvidence(response, evidence.revision, judgeId, semanticIds);
+        prompt = formatEvidence ? judgeRepairPrompt(response, reason, semanticIds) : initialPrompt + "\n\nPrevious review failed validation: " + reason + "\nInspect the revision again. Do not copy the previous decision; use the exact required JSON contract.";
+
       }
     }
     throw new Blocked("Judge repair limit reached");

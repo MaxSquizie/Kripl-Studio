@@ -46,6 +46,7 @@ async function fixture(t, options = {}) {
   let directorCalls = 0;
   const directorPrompts = [];
   let judgeCalls = 0;
+  const judgePrompts = [];
   let activeWorkers = 0;
   let peakWorkers = 0;
   let releaseWorkers;
@@ -99,7 +100,14 @@ async function fixture(t, options = {}) {
         } else {
           assert.equal(activeWorkers, 0);
           judgeCalls++;
-          response = JSON.stringify(options.rejectFirst && judgeCalls === 1 ? { verdict: "reject", findings: ["Improve implementation"] } : { verdict: "accept", findings: [] });
+          judgePrompts.push(message);
+          if (options.semantic) {
+            const valid = { verdict: "accept", findings: [], semanticProofs: [{ criterionId: "manual", rationale: "Observed actual file content" }] };
+            if (options.invalidJudge && judgeCalls <= 2) response = JSON.stringify({ ...valid, semanticProofs: [] });
+            else if (options.invalidJudgeFormat && judgeCalls === 1) response = JSON.stringify({ ...valid, extra: true });
+            else if (options.semanticReject) response = JSON.stringify({ verdict: "reject", findings: ["Implementation incomplete"] });
+            else response = JSON.stringify(valid);
+          } else response = JSON.stringify(options.rejectFirst && judgeCalls === 1 ? { verdict: "reject", findings: ["Improve implementation"] } : { verdict: "accept", findings: [] });
         }
         emit({ type: "agent.usage", ...(options.unknownWorkerUsage && launch.role === "worker" ? {} : { totalTokens: 10 }) });
         emit({ type: "agent.status", status: "ready" });
@@ -112,7 +120,7 @@ async function fixture(t, options = {}) {
   const turns = new FactoryAgentTurnExecutor(host);
   const config = { reservationTokens: 50, timeoutMs: 10000 };
   const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: options.staged === true, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
-  return { store, workspace, coordinator, launches, directorPrompts, git, base, peak: () => peakWorkers };
+  return { store, workspace, coordinator, launches, directorPrompts, judgePrompts, git, base, peak: () => peakWorkers };
 }
 
 test("complete plan-first factory uses real Git, SQLite and gate checks with independent runtime sessions", async t => {
@@ -398,4 +406,56 @@ test("manual approval resumes a saved candidate without repeating the Worker or 
   const next = await f.coordinator.step();
   assert.equal(next.snapshot.snapshot.tasks[1].status, "held");
   assert.equal(f.launches.filter(launch => launch.role === "worker").length, 2);
+});
+
+test("opt-in semantic acceptance integrates without owner approval and preserves proof provenance", async t => {
+  const f = await fixture(t, { manual: true, semantic: true, autonomy: "autonomous", invalidJudgeFormat: true });
+  f.store.append("run", 0, { type: "run.autonomous-acceptance", enabled: true });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed");
+  assert.deepEqual(result.snapshot.snapshot.tasks.map(task => task.status), ["integrated", "integrated"]);
+  assert.deepEqual(f.launches.filter(launch => launch.role === "judge").map(launch => launch.access), ["read-only", "no-tools", "read-only"]);
+  assert.match(f.judgePrompts[1], /Unexpected or missing JSON fields/);
+  assert.match(f.judgePrompts[1], /Observed actual file content/);
+  for (const task of result.snapshot.snapshot.tasks) {
+    assert.equal(task.manualApproval, undefined);
+    assert.equal(task.gate.results[0].status, "unavailable");
+    assert.equal(task.judge.semanticProofs[0].criterionId, "manual");
+    assert.equal(task.integrationRevision, task.candidateRevision);
+    assert.equal(task.attempts, 1);
+  }
+});
+
+test("invalid semantic verdict retains diagnostics and Run rechecks the same candidate, not Worker", async t => {
+  const f = await fixture(t, { manual: true, semantic: true, autonomy: "autonomous", invalidJudge: true });
+  f.store.append("run", 0, { type: "run.autonomous-acceptance", enabled: true });
+  await f.coordinator.proposePlan();
+  const blocked = await f.coordinator.runUntilBlocked();
+  assert.equal(blocked.kind, "blocked");
+  assert.match(blocked.reason, /semantic criterion proofs/);
+  const held = blocked.snapshot.snapshot.tasks[0];
+  assert.equal(held.status, "held");
+  assert.equal(held.reviewDiagnostic.revision, held.candidateRevision);
+  assert.match(held.reviewDiagnostic.response, /semanticProofs/);
+  assert.equal(await f.workspace.resultRevision(), f.base);
+  const reopened = new FactorySqliteStore(join(f.workspace.root, "..", "..", "factory.sqlite"));
+  try { assert.deepEqual(reopened.get("run").snapshot.tasks[0].reviewDiagnostic, held.reviewDiagnostic); }
+  finally { reopened.close(); }
+  const continued = await f.coordinator.step();
+  assert.equal(continued.kind, "progress");
+  assert.equal(continued.snapshot.snapshot.tasks[0].status, "integrated");
+  assert.equal(continued.snapshot.snapshot.tasks[0].attempts, 1);
+  assert.equal(f.launches.filter(launch => launch.role === "worker").length, 1);
+});
+
+test("semantic acceptance never overrides a failed executable check", async t => {
+  const f = await fixture(t, { badWorker: true, autonomy: "autonomous" });
+  f.store.append("run", 0, { type: "run.autonomous-acceptance", enabled: true });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "blocked");
+  assert.equal(result.snapshot.snapshot.tasks[0].status, "held");
+  assert.equal(await f.workspace.resultRevision(), f.base);
+  assert.equal(f.launches.filter(launch => launch.role === "judge").length, 0);
 });

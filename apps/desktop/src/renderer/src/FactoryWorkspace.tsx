@@ -21,10 +21,10 @@ function canApproveCandidate(task: import("@kripl/core").FactoryTaskState): bool
 }
 
 type Detail = { title: string; kind: "diff" | "text" | "activity"; text: string; taskId?: string; agentId?: string };
-type CheckEditor = { description: string; executable: string; args: string; timeout: string };
+type CheckEditor = { description: string; executable: string; args: string; timeout: string; criticOnly: boolean; acceptsCriticInput: boolean };
 type WorkerEditor = { id?: string; name: string; assignment: FactoryWorkerInput["assignment"]; modelId: string; instructions: string };
-type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; reservation: string; slots: string; timeout: string; documents: FactoryDocument[] };
-const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", reservation: "8000", slots: "1", timeout: "20", documents: [] });
+type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; criticBudget: string; reservation: string; slots: string; timeout: string; documents: FactoryDocument[] };
+const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", criticBudget: "", reservation: "8000", slots: "1", timeout: "20", documents: [] });
 const statusSymbols: Record<string, string> = { integrated: "✓", verified: "✓", running: "●", submitted: "◉", review: "◉", held: "!", failed: "!", rejected: "!", cancelled: "×", queued: "○", draft: "○", paused: "Ⅱ", completed: "✓", stopped: "×" };
 
 function message(error: unknown): string {
@@ -145,6 +145,8 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       const totalTokens = Number(draft.budget);
       const reservationTokens = Number(draft.reservation);
       if (!Number.isSafeInteger(totalTokens) || !Number.isSafeInteger(reservationTokens) || reservationTokens <= 0 || totalTokens < reservationTokens) throw new Error("Enter valid token limits");
+      const criticTokenBudget = draft.criticBudget.trim() ? Number(draft.criticBudget) : Math.min(totalTokens, Math.max(reservationTokens, Math.floor(totalTokens / 4)));
+      if (!Number.isSafeInteger(criticTokenBudget) || criticTokenBudget < reservationTokens || criticTokenBudget > totalTokens) throw new Error("Critic budget must be between one reservation and the total budget");
       const baseRevision = await window.kripl.getFactoryBaseRevision(workspace.path);
       const slots = Number(draft.slots);
       if (!Number.isSafeInteger(slots) || slots < 1 || slots > 8) throw new Error("Parallel slots must be between 1 and 8");
@@ -154,9 +156,9 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       const next = await window.kripl.createFactoryRun({
         name: draft.name.trim(), objective: draft.objective.trim(), repositoryPath: workspace.path, baseRevision, autonomy: draft.autonomy, documents: draft.documents,
         limits: { totalTokens },
-        models: [{ id: "local", connection: model, resourceGroup: "local", maxConcurrent: slots, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
+        models: [{ id: "local", connection: model, resourceGroup: "local", maxConcurrent: slots, roles: ["director", "worker", "judge", "critic"], capabilities: ["tools"] }],
         resourceGroups: [{ id: "local", maxConcurrent: slots }],
-        coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: true, roles: { director: role, worker: role, judge: role } }
+        coordinator: { approvedCheckIds: [], criticTokenBudget, maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: true, roles: { director: role, worker: role, judge: role, critic: role } }
       });
       setDraft(emptyDraft());
       await refreshList();
@@ -199,7 +201,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       return;
     }
     const args = checkEditor.args.length ? checkEditor.args.split(/\r?\n/).filter(line => line.length > 0) : [];
-    command("approve-check", { check: { description: checkEditor.description.trim(), executable: checkEditor.executable, args, timeoutMs } });
+    command("approve-check", { check: { description: checkEditor.description.trim(), executable: checkEditor.executable, args, timeoutMs, ...(checkEditor.criticOnly ? { criticOnly: true } : {}), ...(checkEditor.acceptsCriticInput ? { acceptsCriticInput: true } : {}) } });
   }
 
   function respondConfirmation(confirmed: boolean) {
@@ -290,14 +292,14 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const pendingRevision = snapshot?.pendingPlanRevision;
   const fullAuto = snapshot?.autoConfirmRequests === true && snapshot.autonomousAcceptance === true;
   const autoRevision = fullAuto && snapshot?.definition.autonomy !== "strict-plan";
-  const editableChecks = Boolean(snapshot && phase === "draft" && !snapshot.tasks.length && !disabled);
+  const editableChecks = Boolean(snapshot && !disabled && ((phase === "draft" && !snapshot.tasks.length) || (snapshot.criticEnabled && ["draft", "running", "paused"].includes(phase ?? "") && !pendingRevision && !snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)))));
   const workers = [...new Set(changes.map(change => change.workerId))];
   const roster = view?.workers ?? [];
   const editableWorkers = Boolean(snapshot && !creating && !disabled && phase !== "completed" && phase !== "stopped" && !snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)));
   const editableTasks = editableWorkers && !pendingRevision && view?.run.budget.reserved === 0 && view?.run.budget.uncertain === 0;
   const workerName = (id: string) => roster.find(worker => worker.id === id)?.name ?? "Worker " + id.slice(-6);
   const detailTask = snapshot?.tasks.find(task => task.definition.id === detail?.taskId);
-  const roleTooltip = (role: "director" | "judge") => [config?.models.find(item => item.id === (activity?.role === role ? activity.modelId : config?.coordinator.roles[role].modelId))?.connection.modelId ?? "Automatic", activity?.role === role ? activityLabel(activity) : ""].filter(Boolean).join(" · ");
+  const roleTooltip = (role: "director" | "judge" | "critic") => [config?.models.find(item => item.id === (activity?.role === role ? activity.modelId : config?.coordinator.roles[role]?.modelId))?.connection.modelId ?? "Automatic", activity?.role === role ? activityLabel(activity) : ""].filter(Boolean).join(" · ");
   const visibleChanges = changes.filter(change => !workerFilter || change.workerId === workerFilter);
   const config = view?.configuration;
   const taskName = (id: string) => snapshot?.tasks.find(task => task.definition.id === id)?.definition.title ?? id;
@@ -321,6 +323,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
                 return <button key={worker.id} type="button" className="factory-row" title={tooltip} disabled={!workerActivity && (isDefault || !editableWorkers)} onClick={() => workerActivity ? openActivity(workerActivity, worker.name) : editWorker(worker)}><span className={"factory-role-mark" + (running ? " factory-agent-working" : "")}>W</span><span>{worker.name}</span>{workerActivity && <span className="factory-activity-label">{activityLabel(workerActivity)}</span>}{worker.assignment === "manual" && <span className="factory-worker-id" title="Manual assignment">M</span>}</button>;
               })}
               <button type="button" className="factory-row" title={roleTooltip("judge")} disabled={activity?.role !== "judge"} onClick={() => { if (activity?.role === "judge") openActivity(activity, "Judge"); }}><span className={"factory-role-mark" + (activity?.role === "judge" ? " factory-agent-working" : "")}>J</span><span>Judge</span>{activity?.role === "judge" && <span className="factory-activity-label">{activityLabel(activity)}</span>}</button>
+              {snapshot?.criticEnabled ? <button type="button" className="factory-row" title={roleTooltip("critic")} disabled={activity?.role !== "critic" && !snapshot.criticProduct && !snapshot.criticPlan} onClick={() => { if (activity?.role === "critic") openActivity(activity, "Critic"); else { detailVersion.current++; setDetail({ title: "Critic audit", kind: "text", text: JSON.stringify({ plan: snapshot.criticPlan, product: snapshot.criticProduct, finalJudge: snapshot.criticFinalJudge, diagnostic: snapshot.criticDiagnostic }, null, 2) }); } }}><span className={"factory-role-mark" + (activity?.role === "critic" ? " factory-agent-working" : "")}>C</span><span>Critic</span>{activity?.role === "critic" && <span className="factory-activity-label">{activityLabel(activity)}</span>}</button> : <button type="button" className="factory-row" disabled={!editableWorkers || Boolean(view?.run.budget.reserved || view?.run.budget.uncertain)} onClick={() => command("enable-critic")}><span className="factory-role-mark">C</span><span>Enable Critic</span></button>}
               {workerEditor && <form className="factory-worker-editor" onSubmit={event => { event.preventDefault(); saveWorker(); }}>
                 <label>Name<input autoFocus required maxLength={80} value={workerEditor.name} onChange={event => setWorkerEditor(current => current && ({ ...current, name: event.target.value }))}/></label>
                 <label>Role<span>Worker</span></label>
@@ -360,6 +363,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             <label>Name<input autoFocus required value={draft.name} onChange={event => setDraft(current => ({ ...current, name: event.target.value }))} /></label>
             <label>Objective<textarea required rows={7} value={draft.objective} onChange={event => setDraft(current => ({ ...current, objective: event.target.value }))} /></label>
             <label>Mode<select value={draft.autonomy} onChange={event => setDraft(current => ({ ...current, autonomy: event.target.value as FactoryAutonomy }))}><option value="plan-first">Plan first</option><option value="autonomous">Autonomous</option><option value="strict-plan">Strict plan</option></select></label>
+            <label>Critic token budget<input type="number" min="1" placeholder="25% of total (auto)" value={draft.criticBudget} onChange={event => setDraft(current => ({ ...current, criticBudget: event.target.value }))}/></label>
             <div className="factory-form-row"><label>Token budget<input type="number" min="1" value={draft.budget} onChange={event => setDraft(current => ({ ...current, budget: event.target.value }))} /></label><label>Reservation / turn<input type="number" min="1" value={draft.reservation} onChange={event => setDraft(current => ({ ...current, reservation: event.target.value }))} /></label></div>
             <label>Turn timeout (minutes)<input type="number" min="1" max="30" value={draft.timeout} onChange={event => setDraft(current => ({ ...current, timeout: event.target.value }))}/></label>
             <label title="Set only if your server supports concurrent inference; parallel workers require Auto-confirm and additional automatic workers.">Parallel slots<input type="number" min="1" max="8" value={draft.slots} onChange={event => setDraft(current => ({ ...current, slots: event.target.value }))}/></label>
@@ -368,25 +372,28 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             {draft.documents.map(doc => <div className="factory-row" key={doc.id}><span title={doc.purpose}>{doc.name}</span><button type="button" className="icon-button" title="Remove document" onClick={() => setDraft(current => ({ ...current, documents: current.documents.filter(item => item.id !== doc.id) }))}>×</button></div>)}
             <div className="factory-actions factory-form-actions"><button type="button" disabled={Boolean(busy)} onClick={() => setCreating(false)}>Cancel</button><button type="submit" className="factory-accent" disabled={Boolean(busy || !model || !workspace?.gitRepository)}>Create</button></div>
           </form>
-        ) : taskEditor && snapshot ? <FactoryTaskEditor key={taskEditor.id} initial={taskEditor} tasks={snapshot.tasks} checks={snapshot.checks ?? []} disabled={!editableTasks} onCancel={() => setTaskEditor(null)} onSave={task => command(snapshot.tasks.length ? "owner-revision" : "owner-plan", { text: JSON.stringify({ tasks: [task] }) })}/> : snapshot && view ? (
+        ) : taskEditor && snapshot ? <FactoryTaskEditor key={taskEditor.id} initial={taskEditor} tasks={snapshot.tasks} checks={(snapshot.checks ?? []).filter(check => !check.criticOnly)} disabled={!editableTasks} onCancel={() => setTaskEditor(null)} onSave={task => command(snapshot.tasks.length ? "owner-revision" : "owner-plan", { text: JSON.stringify({ tasks: [task] }) })}/> : snapshot && view ? (
           <div className="factory-scroll factory-execution">
             <section className="factory-objective"><p>{snapshot.definition.objective}</p>
               <div className="factory-documents">{snapshot.definition.documents.map(doc => <button key={doc.id} title={doc.purpose + " · " + doc.digest} onClick={() => openDocument(doc)}>{doc.name}</button>)}</div>
             </section>
             <section className="factory-checks">
-              <div className="factory-heading"><span>Checks</span>{phase === "draft" && snapshot.tasks.length === 0 && <button className="icon-button" disabled={!editableChecks} title="Approve a verification command" onClick={() => setCheckEditor(current => current ? null : { description: "", executable: "", args: "", timeout: "120" })}>+</button>}</div>
+              <div className="factory-heading"><span>Checks</span>{editableChecks && <button className="icon-button" title="Approve a verification or Critic command" onClick={() => setCheckEditor(current => current ? null : { description: "", executable: "", args: "", timeout: "120", criticOnly: phase !== "draft" || snapshot.tasks.length > 0, acceptsCriticInput: false })}>+</button>}</div>
               {!(snapshot.checks ?? []).length && <p className="sidebar-note">{snapshot.autonomousAcceptance ? "No approved checks. Judge will assess semantic criteria; tests are not verified." : "No approved checks. Manual acceptance will require attention."}</p>}
-              {(snapshot.checks ?? []).map(check => <div className="factory-row factory-check-row" key={check.id} title={check.executable + "\n" + JSON.stringify(check.args) + "\n" + check.timeoutMs / 1000 + " s"}><span>{check.description}</span>{phase === "draft" && snapshot.tasks.length === 0 && <button className="icon-button" title="Remove approved check" disabled={!editableChecks} onClick={() => command("remove-check", { checkId: check.id })}>×</button>}</div>)}
+              {(snapshot.checks ?? []).map(check => <div className="factory-row factory-check-row" key={check.id} title={check.executable + "\n" + JSON.stringify(check.args) + "\n" + check.timeoutMs / 1000 + " s"}><span>{check.description}{check.criticOnly ? " · Critic" : ""}{check.acceptsCriticInput ? " · stdin" : ""}</span>{phase === "draft" && snapshot.tasks.length === 0 && <button className="icon-button" title="Remove approved check" disabled={!editableChecks} onClick={() => command("remove-check", { checkId: check.id })}>×</button>}</div>)}
               {checkEditor && editableChecks && <form className="factory-check-editor" onSubmit={event => { event.preventDefault(); saveCheck(); }}>
                 <label>Description<input required maxLength={512} value={checkEditor.description} onChange={event => setCheckEditor(current => current && ({ ...current, description: event.target.value }))}/></label>
                 <label>Executable<div className="factory-check-path"><span title={checkEditor.executable}>{checkEditor.executable || "Not selected"}</span><button type="button" className="factory-text-action" onClick={() => void execute("Selecting executable", async () => { const executable = await window.kripl.pickFactoryCheckExecutable(); if (executable) setCheckEditor(current => current && ({ ...current, executable })); })}>Browse…</button></div></label>
                 <label>Arguments (one per line)<textarea rows={3} value={checkEditor.args} onChange={event => setCheckEditor(current => current && ({ ...current, args: event.target.value }))}/></label>
+                <label className="factory-worker-checkbox"><input type="checkbox" checked={checkEditor.criticOnly} disabled={phase !== "draft" || snapshot.tasks.length > 0} onChange={event => setCheckEditor(current => current && ({ ...current, criticOnly: event.target.checked, acceptsCriticInput: event.target.checked && current.acceptsCriticInput }))}/>Critic-only experiment</label>
+                {checkEditor.criticOnly && <label className="factory-worker-checkbox"><input type="checkbox" checked={checkEditor.acceptsCriticInput} onChange={event => setCheckEditor(current => current && ({ ...current, acceptsCriticInput: event.target.checked }))}/>Allow generated test data on stdin (trusted input driver only)</label>}
                 <label>Timeout (seconds)<input type="number" min="1" max="1800" value={checkEditor.timeout} onChange={event => setCheckEditor(current => current && ({ ...current, timeout: event.target.value }))}/></label>
                 <div className="factory-actions factory-form-actions"><button type="button" onClick={() => setCheckEditor(null)}>Cancel</button><button type="submit" className="factory-accent" disabled={!checkEditor.description.trim() || !checkEditor.executable}>Approve</button></div>
               </form>}
             </section>
             {view.recoveryRequired && <p className="factory-warning">Interrupted fabric. Recovery required before execution.</p>}
             {reason && <p className="factory-warning" role="status">{reason}</p>}
+            {snapshot.criticEnabled && <section className="factory-revision"><div className="factory-heading"><span>Critic · quality audit</span><button className="factory-text-action" onClick={() => { detailVersion.current++; setDetail({ title: "Critic evidence", kind: "text", text: JSON.stringify({ plan: snapshot.criticPlan, product: snapshot.criticProduct, finalJudge: snapshot.criticFinalJudge, attempts: snapshot.criticAttempts, repairs: snapshot.criticRepairs, diagnostic: snapshot.criticDiagnostic }, null, 2) }); }}>Evidence</button></div><p>Critic budget: {(view.run.budget.criticSpent ?? 0).toLocaleString()} / {(config?.coordinator.criticTokenBudget ?? view.run.budget.limit).toLocaleString()} tokens</p><p>Plan: {snapshot.criticPlan ? snapshot.criticPlan.findings.filter(f => f.severity === "blocking").length + " blocking findings" : "Pending"} · Product: {snapshot.criticProduct ? snapshot.criticProduct.probes.filter(p => p.status !== "unavailable").length + " measured experiments, " + snapshot.criticProduct.probes.filter(p => p.status === "failed").length + " failed" : "Pending"} · Final Judge: {snapshot.criticFinalJudge?.verdict ?? "Pending"}</p>{snapshot.criticProduct?.limitations.map((item, index) => <p className="sidebar-note" key={index}>{item}</p>)}{snapshot.criticDiagnostic && <p className="factory-warning">{snapshot.criticDiagnostic}</p>}</section>}
             <section>
               <div className="factory-heading"><span>Tasks</span><button className="icon-button" title="Add task" disabled={!editableTasks} onClick={() => editTask()}>+</button></div>
               {snapshot.tasks.length === 0 && <p className="sidebar-note">No plan yet.</p>}

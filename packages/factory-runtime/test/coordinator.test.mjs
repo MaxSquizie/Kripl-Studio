@@ -38,13 +38,19 @@ async function fixture(t, options = {}) {
     store.append("run", 0, { type: "run.auto-confirm", enabled: true });
     store.append("run", 1, { type: "run.autonomous-acceptance", enabled: true });
   }
-  const checks = ["a", "b"].map(id => ({
+  if (options.critic) store.append("run", store.get("run").snapshot.sequence, { type: "run.critic-enabled" });
+  const checks = ["a", "b", ...(options.critic ? ["c"] : [])].map(id => ({
     id, executable: process.execPath, timeoutMs: 10000,
     args: ["-e", "if(require('node:fs').readFileSync('" + id + ".txt','utf8')!=='" + id + "\\n')process.exit(2)"]
   }));
+  if (options.critic) {
+    const probe = { id: "hostile-input", description: "Test boundary input", executable: process.execPath, args: ["-e", "const fs=require('node:fs');const input=fs.readFileSync(0,'utf8');if(input==='bad-input'&&!fs.existsSync('c.txt')){console.error('unhandled input');process.exit(3)}"], timeoutMs: 10000, criticOnly: true, acceptsCriticInput: true };
+    checks.push(probe);
+    store.append("run", store.get("run").snapshot.sequence, { type: "check.approved", check: probe });
+  }
   const gate = new FactoryGateRunner(checks);
   const slots = options.slots ?? 1;
-  const models = new FactoryModelPool([{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: slots, roles: ["director", "worker", "judge"], capabilities: ["tools"] }], [{ id: "gpu", maxConcurrent: slots }]);
+  const models = new FactoryModelPool([{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: slots, roles: ["director", "worker", "judge", ...(options.critic ? ["critic"] : [])], capabilities: ["tools"] }], [{ id: "gpu", maxConcurrent: slots }]);
   models.setAvailable("local", true);
   const launches = [];
   let directorCalls = 0;
@@ -73,7 +79,9 @@ async function fixture(t, options = {}) {
         if (launch.role === "director") {
           directorCalls++;
           directorPrompts.push(message);
-          if (options.recoverExhausted && message.includes("Recover this exhausted task")) {
+          if (options.critic && message.includes("Resolve material Critic findings")) {
+            response = JSON.stringify({ tasks: [{ id: "c", title: "Handle boundary input", instruction: "Create c.txt for boundary handling", dependencies: ["a", "b"], allowedPaths: ["c.txt"], criteria: [{ id: "c", description: "Boundary handling", proof: { kind: "check", checkId: "c" } }], maxAttempts: 2 }] });
+          } else if (options.recoverExhausted && message.includes("Recover this exhausted task")) {
             response = JSON.stringify({ instruction: "Create the file using the exact expected bytes" });
           } else if (options.staged && directorCalls === 1) {
             assert.match(message, /Discovery stage only/);
@@ -112,11 +120,16 @@ async function fixture(t, options = {}) {
             await writeFile(join(path, id + ".txt"), (options.badWorker || (options.recoverExhausted && launches.filter(item => item.role === "worker").length <= 2)) ? "incorrect\n" : id + "\n");
           } finally { activeWorkers--; }
           response = "Implemented " + id;
+        } else if (launch.role === "critic") {
+          assert.equal(launch.access, "read-only");
+          if (message.includes("Critic experiment design")) response = JSON.stringify({ probes: (await readFile(join(path, "c.txt"), "utf8").catch(() => null)) ? [] : [{ checkId: "hostile-input", scenario: "Unexpected input must be handled", expectedExitCode: 0, input: "bad-input" }] });
+          else response = JSON.stringify({ findings: [], limitations: [] });
         } else {
           assert.equal(activeWorkers, 0);
           judgeCalls++;
           judgePrompts.push(message);
-          if (options.semantic) {
+          if (options.critic && message.includes("Final product acceptance")) response = JSON.stringify({ verdict: "accept", findings: [], semanticProofs: [{ criterionId: "objective", rationale: "All files and boundary input checked" }] });
+          else if (options.semantic) {
             const valid = { verdict: "accept", findings: [], semanticProofs: [{ criterionId: "manual", rationale: "Observed actual file content" }] };
             if (options.invalidJudge && judgeCalls <= 2) response = JSON.stringify({ ...valid, semanticProofs: [] });
             else if (options.invalidJudgeFormat && judgeCalls === 1) response = JSON.stringify({ ...valid, extra: true });
@@ -135,7 +148,7 @@ async function fixture(t, options = {}) {
   }};
   const turns = new FactoryAgentTurnExecutor(host, undefined, undefined, options.recover === true);
   const config = { reservationTokens: 50, timeoutMs: 10000 };
-  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: options.staged === true, roles: { director: config, worker: config, judge: config } }, options.noDocumentStore ? undefined : documents);
+  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b", ...(options.critic ? ["c"] : [])], maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: options.staged === true, roles: { director: config, worker: config, judge: config, ...(options.critic ? { critic: config } : {}) } }, options.noDocumentStore ? undefined : documents);
   return { store, workspace, coordinator, launches, directorPrompts, judgePrompts, git, base, peak: () => peakWorkers };
 }
 
@@ -501,4 +514,29 @@ test("unattended interactions resolve without owner input and missing usage is e
   const reservations = f.store.listReservations("run").filter(item => item.estimatedTokens !== undefined);
   assert.equal(reservations.length, 2);
   assert.ok(reservations.every(item => item.actualTokens === undefined && item.estimatedTokens === 50));
+});
+
+
+test("Critic prevents completion after a real failing input experiment, adds corrective work, reruns the experiment and obtains final acceptance", async t => {
+  const f = await fixture(t, { critic: true, autonomy: "autonomous", recover: true, totalTokens: 2000 });
+  await f.coordinator.proposePlan();
+  await assert.rejects(async () => f.store.append("run", f.store.get("run").snapshot.sequence, { type: "task.started", taskId: "a", attemptId: "bypass", workerId: "worker-default" }), /requires Critic audit/);
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed");
+  const snapshot = result.snapshot.snapshot;
+  assert.deepEqual(snapshot.tasks.map(task => task.definition.id), ["a", "b", "c"]);
+  assert.equal(snapshot.criticRequiredProbes.length, 1);
+  assert.equal(snapshot.criticPendingProbes, undefined);
+  assert.ok(snapshot.tasks.every(task => task.status === "integrated"));
+  assert.equal(snapshot.criticProduct.probes[0].status, "passed");
+  assert.equal(snapshot.criticProduct.probes[0].exitCode, 0);
+  assert.equal(snapshot.criticProduct.probes[0].retest, true);
+  assert.equal(snapshot.criticProduct.probes[0].input, "bad-input");
+  assert.equal(result.snapshot.budget.criticSpent, 60);
+  assert.equal(snapshot.criticAttempts.product, 2);
+  assert.equal(snapshot.criticRepairs, 1);
+  assert.equal(snapshot.criticFinalJudge.verdict, "accept");
+  assert.equal(snapshot.criticFinalJudge.revision, await f.workspace.resultRevision());
+  assert.equal(f.launches.filter(item => item.role === "critic").length, 6);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
 });

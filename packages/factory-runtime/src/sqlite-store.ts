@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent, FactoryRunConfiguration, FactoryCandidateRecord } from "@kripl/core";
 import { FactoryTaskJournal, assertIntegrationEvidence } from "./task-journal.js";
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const CACHE_LIMIT = 16;
 const MAX_TOKENS = 1_000_000_000_000;
 
@@ -92,6 +92,10 @@ export class FactorySqliteStore {
           if (!this.db.prepare("PRAGMA table_info(token_reservations)").all().some(row => row.name === "estimated")) this.db.exec("ALTER TABLE token_reservations ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0 CHECK(estimated IN (0, 1))");
           this.db.exec("PRAGMA user_version = 4");
         }
+        if (version < 5) {
+          if (!this.db.prepare("PRAGMA table_info(token_reservations)").all().some(row => row.name === "role")) this.db.exec("ALTER TABLE token_reservations ADD COLUMN role TEXT CHECK(role IS NULL OR role = 'critic')");
+          this.db.exec("PRAGMA user_version = 5");
+        }
       });
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
@@ -114,6 +118,7 @@ export class FactorySqliteStore {
       this.db.prepare("INSERT INTO factory_runs(id, definition, total_limit, task_limit) VALUES (?, ?, ?, ?)")
         .run(definition.id, JSON.stringify(journal.snapshot().definition), limits.totalTokens, limits.perTaskTokens ?? null);
       if (configuration) this.db.prepare("INSERT INTO factory_run_configurations(run_id, configuration) VALUES (?, ?)").run(definition.id, JSON.stringify(configuration));
+      if (configuration?.coordinator.roles.critic) this.appendRecord(definition.id, journal, { type: "run.critic-enabled" }, Date.now());
       this.remember(definition.id, journal);
       return this.readRun(definition.id);
     });
@@ -129,6 +134,27 @@ export class FactorySqliteStore {
       const row = this.db.prepare("SELECT configuration FROM factory_run_configurations WHERE run_id = ?").get(runId);
       return row ? decode<FactoryRunConfiguration>(row.configuration) : null;
     }, false);
+  }
+
+  enableCritic(runId: string, expectedSequence: number): FactoryStoredRun {
+    return this.transaction(() => {
+      const journal = this.checkedJournal(runId, expectedSequence);
+      this.ensureNoIntegration(runId);
+      const budget = this.readBudget(runId);
+      ensure(budget.reserved === 0 && budget.uncertain === 0, "Unsettled token reservations");
+      const row = this.db.prepare("SELECT configuration FROM factory_run_configurations WHERE run_id = ?").get(runId);
+      ensure(row, "Factory configuration missing");
+      const config = decode<FactoryRunConfiguration>(row.configuration);
+      const { modelId, reservationTokens, timeoutMs } = config.coordinator.roles.director;
+      const settings = { reservationTokens, timeoutMs, ...(modelId ? { modelId } : {}) };
+      config.coordinator.roles.critic = settings;
+      config.coordinator.criticTokenBudget = Math.min(budget.limit, Math.max(reservationTokens, Math.floor(budget.limit / 4)));
+      config.models = config.models.map(model => model.roles.includes("director") && model.capabilities.includes("tools") && !model.roles.includes("critic") ? { ...model, roles: [...model.roles, "critic" as const] } : model);
+      ensure(config.models.some(model => model.roles.includes("critic") && (!settings.modelId || model.id === settings.modelId)), "No eligible Critic model");
+      this.appendRecord(runId, journal, { type: "run.critic-enabled" }, Date.now());
+      this.db.prepare("UPDATE factory_run_configurations SET configuration = ? WHERE run_id = ?").run(JSON.stringify(config), runId);
+      return this.readRun(runId);
+    });
   }
 
   listIds(): string[] {
@@ -156,7 +182,7 @@ export class FactorySqliteStore {
   listReservations(runId: string): FactoryReservationRecord[] {
     return this.transaction(() => {
       this.runRow(runId);
-      return this.db.prepare("SELECT id, task_id, attempt_id, reserved, actual, state, estimated FROM token_reservations WHERE run_id = ? ORDER BY rowid")
+      return this.db.prepare("SELECT id, task_id, attempt_id, reserved, actual, state, estimated, role FROM token_reservations WHERE run_id = ? ORDER BY rowid")
         .all(runId).map(row => {
           const { id, task_id, attempt_id, state } = row;
           ensure(typeof id === "string", "Invalid reservation identity");
@@ -164,7 +190,8 @@ export class FactorySqliteStore {
           ensure((task_id === null && attempt_id === null) ||
             (typeof task_id === "string" && typeof attempt_id === "string"), "Invalid reservation scope");
           ensure((state === "settled") === (row.actual !== null), "Invalid reservation usage");
-          const record: FactoryReservationRecord = { id, tokens: integer(row.reserved), state };
+          ensure(row.role === null || row.role === "critic", "Invalid reservation role");
+          const record: FactoryReservationRecord = { id, tokens: integer(row.reserved), state, ...(row.role === "critic" ? { role: "critic" as const } : {}) };
           if (typeof task_id === "string" && typeof attempt_id === "string") {
             record.attempt = { taskId: task_id, attemptId: attempt_id };
           }
@@ -196,8 +223,15 @@ export class FactorySqliteStore {
         const budget = this.readBudget(runId);
         ensure(budget.reserved === 0 && budget.uncertain === 0, "Unsettled token reservations");
       }
+      if (event.type === "critic.audited" || event.type === "critic.final-judged" || event.type === "critic.probe-recorded") {
+        const revision = event.type === "critic.audited" ? event.audit.revision : event.type === "critic.probe-recorded" ? event.revision : event.evidence.revision;
+        ensure(revision === this.resultHead(journal), "Critic or Judge evidence is stale");
+        ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");
+      }
       if (event.type === "run.completed") {
         ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");
+        const snapshot = journal.snapshot();
+        if (snapshot.criticEnabled) ensure(snapshot.criticProduct?.revision === this.resultHead(journal), "Product audit revision is stale");
       }
       this.appendRecord(runId, journal, event, timestamp);
       return this.readRun(runId);
@@ -234,8 +268,15 @@ export class FactorySqliteStore {
         }
       }
       ensure(reservation.tokens <= run.budget.remaining, "Factory token budget exhausted");
-      this.db.prepare("INSERT INTO token_reservations(run_id, id, task_id, attempt_id, reserved, state) VALUES (?, ?, ?, ?, ?, 'open')")
-        .run(runId, reservation.id, attempt?.taskId ?? null, attempt?.attemptId ?? null, reservation.tokens);
+      ensure(reservation.role === undefined || (reservation.role === "critic" && !attempt && run.snapshot.criticEnabled), "Invalid Critic reservation");
+      if (reservation.role === "critic") {
+        const row = this.db.prepare("SELECT configuration FROM factory_run_configurations WHERE run_id = ?").get(runId);
+        const config = row ? decode<FactoryRunConfiguration>(row.configuration) : undefined;
+        const cap = config?.coordinator.criticTokenBudget ?? run.budget.limit;
+        ensure(reservation.tokens <= cap - (run.budget.criticSpent ?? 0) - (run.budget.criticReserved ?? 0), "Critic token budget exhausted");
+      }
+      this.db.prepare("INSERT INTO token_reservations(run_id, id, task_id, attempt_id, reserved, state, role) VALUES (?, ?, ?, ?, ?, 'open', ?)")
+        .run(runId, reservation.id, attempt?.taskId ?? null, attempt?.attemptId ?? null, reservation.tokens, reservation.role ?? null);
       return this.readBudget(runId);
     });
   }
@@ -397,6 +438,8 @@ export class FactorySqliteStore {
     const sql = `SELECT
       COALESCE(SUM(CASE WHEN state = 'settled' THEN actual ELSE 0 END), 0) AS spent,
       COALESCE(SUM(CASE WHEN state = 'settled' AND estimated = 1 THEN actual ELSE 0 END), 0) AS estimated,
+      COALESCE(SUM(CASE WHEN state = 'settled' AND role = 'critic' THEN actual ELSE 0 END), 0) AS critic_spent,
+      COALESCE(SUM(CASE WHEN state <> 'settled' AND role = 'critic' THEN reserved ELSE 0 END), 0) AS critic_reserved,
       COALESCE(SUM(CASE WHEN state <> 'settled' THEN reserved ELSE 0 END), 0) AS reserved,
       COUNT(CASE WHEN state = 'uncertain' THEN 1 END) AS uncertain
       FROM token_reservations WHERE run_id = ?`;
@@ -408,7 +451,9 @@ export class FactorySqliteStore {
     const reserved = integer(row.reserved);
     ensure(Number.isSafeInteger(spent + reserved), "Token accounting overflow");
     const estimated = integer(row.estimated);
-    return { limit, spent, ...(estimated ? { estimated } : {}), reserved, uncertain: integer(row.uncertain), remaining: Math.max(0, limit - spent - reserved) };
+    const criticSpent = integer(row.critic_spent);
+    const criticReserved = integer(row.critic_reserved);
+    return { limit, spent, ...(estimated ? { estimated } : {}), ...(criticSpent ? { criticSpent } : {}), ...(criticReserved ? { criticReserved } : {}), reserved, uncertain: integer(row.uncertain), remaining: Math.max(0, limit - spent - reserved) };
   }
 
   private checkedJournal(runId: string, expectedSequence: number): FactoryTaskJournal {

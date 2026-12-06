@@ -2,7 +2,7 @@ import type { AgentInteractionRequest } from "./events.js";
 import type { AgentRuntime } from "./agent-runtime.js";
 import type { LocalModelSelection } from "./model-provider.js";
 
-export type FactoryRole = "director" | "worker" | "judge" | "researcher";
+export type FactoryRole = "director" | "worker" | "judge" | "researcher" | "critic";
 export type FactoryAutonomy = "autonomous" | "plan-first" | "strict-plan";
 export type FactoryPhase = "draft" | "running" | "paused" | "stopped" | "completed";
 export type FactoryTaskStatus = "queued" | "running" | "submitted" | "review" | "verified" | "held" | "rejected" | "failed" | "integrated" | "cancelled";
@@ -45,6 +45,8 @@ export interface FactoryApprovedCheck {
   executable: string;
   args: string[];
   timeoutMs: number;
+  criticOnly?: boolean;
+  acceptsCriticInput?: boolean;
 }
 
 export interface FactoryConfiguredCheck extends FactoryApprovedCheck {
@@ -126,6 +128,47 @@ export interface FactoryPlanDiagnostic {
   tokens: number | null;
 }
 
+export type FactoryCriticStage = "plan" | "product";
+
+export interface FactoryCriticFinding {
+  severity: "blocking" | "risk";
+  evidenceKind: "inspection" | "hypothesis";
+  title: string;
+  evidence: string;
+  reproduction: string;
+  impact: string;
+}
+
+export interface FactoryCriticProbeRequest {
+  checkId: string;
+  scenario: string;
+  expectedExitCode: number;
+  input?: string;
+}
+
+export interface FactoryCriticProbeEvidence extends FactoryCriticProbeRequest {
+  retest?: true;
+  status: "passed" | "failed" | "unavailable";
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  reason?: string;
+  durationMs: number;
+}
+
+export interface FactoryCriticAudit {
+  stage: FactoryCriticStage;
+  revision: string;
+  planKey: string;
+  findings: FactoryCriticFinding[];
+  limitations: string[];
+  probes: FactoryCriticProbeEvidence[];
+}
+
+export function factoryCriticBlocks(audit: FactoryCriticAudit): boolean {
+  return audit.findings.some(finding => finding.severity === "blocking") || audit.probes.some(probe => probe.status === "failed" || (probe.retest && probe.status === "unavailable"));
+}
+
 export interface FactorySnapshot {
   definition: FactoryDefinition;
   phase: FactoryPhase;
@@ -139,6 +182,17 @@ export interface FactorySnapshot {
   pendingPlanRevision?: FactoryPlanRevision;
   lastPlanDiagnostic?: FactoryPlanDiagnostic;
   planDiscovery?: FactoryPlanDiscovery;
+  criticEnabled?: true;
+  criticAttempts?: Record<FactoryCriticStage, number>;
+  criticRepairs?: number;
+  criticFinalAttempts?: number;
+  criticPlan?: FactoryCriticAudit;
+  criticProduct?: FactoryCriticAudit;
+  criticProductStale?: true;
+  criticRequiredProbes?: FactoryCriticProbeRequest[];
+  criticPendingProbes?: { revision: string; planKey: string; probes: FactoryCriticProbeEvidence[] };
+  criticFinalJudge?: FactoryJudgeEvidence & { planKey: string };
+  criticDiagnostic?: string;
 }
 
 type Attempt = { taskId: string; attemptId: string };
@@ -149,6 +203,14 @@ export type FactoryEvent =
   | { type: "run.stopped" }
   | { type: "run.completed" }
   | { type: "run.recovered" }
+  | { type: "run.critic-enabled" }
+  | { type: "critic.started"; stage: FactoryCriticStage }
+  | { type: "critic.audited"; audit: FactoryCriticAudit }
+  | { type: "critic.probe-recorded"; revision: string; planKey: string; probe: FactoryCriticProbeEvidence }
+  | { type: "critic.repair-started" }
+  | { type: "critic.final-started" }
+  | { type: "critic.final-judged"; evidence: FactoryJudgeEvidence & { planKey: string } }
+  | { type: "critic.diagnostic"; reason: string }
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
   | { type: "plan.reset" }
   | { type: "plan.discovered"; discovery: FactoryPlanDiscovery }
@@ -220,6 +282,7 @@ export interface FactoryBudgetLimits {
 export interface FactoryTokenReservation {
   id: string;
   tokens: number;
+  role?: "critic";
   attempt?: { taskId: string; attemptId: string };
 }
 
@@ -227,6 +290,8 @@ export interface FactoryBudgetSnapshot {
   limit: number;
   spent: number;
   estimated?: number;
+  criticSpent?: number;
+  criticReserved?: number;
   reserved: number;
   uncertain: number;
   remaining: number;
@@ -271,10 +336,11 @@ export interface FactoryRoleSettings {
 
 export interface FactoryCoordinatorSettings {
   approvedCheckIds: string[];
-  roles: Record<"director" | "worker" | "judge", FactoryRoleSettings>;
+  roles: Record<"director" | "worker" | "judge", FactoryRoleSettings> & { critic?: FactoryRoleSettings };
   maxPlanRepairs: number;
   maxParallelWorkers?: number;
   stagedPlanning?: boolean;
+  criticTokenBudget?: number;
 }
 
 export interface FactoryRunConfiguration {
@@ -359,7 +425,7 @@ export interface FactoryDesktopApi {
 }
 
 export type FactoryDesktopCommand =
-  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning" | "delete"; expectedSequence: number }
+  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning" | "delete" | "enable-critic"; expectedSequence: number }
   | { kind: "owner-plan" | "replan" | "owner-revision"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
   | { kind: "approve-candidate"; expectedSequence: number; taskId: string; attemptId: string; revision: string }

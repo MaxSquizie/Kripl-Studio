@@ -55,7 +55,8 @@ function parseCheck(value: unknown): FactoryCheckInput {
   ensure(typeof input.executable === "string" && input.executable.length <= 32768 && !input.executable.includes("\0") && isAbsolute(input.executable), "Select an absolute executable");
   ensure(Array.isArray(input.args) && input.args.length <= 64 && input.args.every(arg => typeof arg === "string" && arg.length <= 4096 && !arg.includes("\0")), "Invalid check arguments");
   ensure(typeof input.timeoutMs === "number" && Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0 && input.timeoutMs <= 30 * 60 * 1000, "Invalid check timeout");
-  return { description: input.description.trim(), executable: input.executable, args: [...input.args] as string[], timeoutMs: input.timeoutMs };
+  ensure((input.criticOnly === undefined || typeof input.criticOnly === "boolean") && (input.acceptsCriticInput === undefined || typeof input.acceptsCriticInput === "boolean") && (!input.acceptsCriticInput || input.criticOnly === true), "Invalid Critic check authorization");
+  return { description: input.description.trim(), executable: input.executable, args: [...input.args] as string[], timeoutMs: input.timeoutMs, ...(input.criticOnly === true ? { criticOnly: true } : {}), ...(input.acceptsCriticInput === true ? { acceptsCriticInput: true } : {}) };
 }
 
 function parseCommand(value: unknown): FactoryDesktopCommand {
@@ -64,7 +65,7 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(typeof item.expectedSequence === "number" && Number.isSafeInteger(item.expectedSequence) && item.expectedSequence >= 0, "Invalid factory sequence");
   const expectedSequence = item.expectedSequence;
   switch (item.kind) {
-    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning": case "delete":
+    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning": case "delete": case "enable-critic":
       return { kind: item.kind, expectedSequence };
     case "replan":
       ensure(typeof item.text === "string" && item.text.trim().length > 0 && item.text.length <= 32768, "Invalid Director request");
@@ -257,6 +258,10 @@ export class FactoryDesktopService {
         if (fullAuto && current.run.budget.uncertain > 0 && ["run", "step", "retry", "resume", "plan", "replan"].includes(command.kind)) {
           this.store.settleIdleUncertainEstimates(id);
         }
+        if (command.kind === "enable-critic") {
+          this.store.enableCritic(id, command.expectedSequence);
+          return { view: this.catalog.get(id) };
+        }
         if (command.kind === "approve-candidate") {
           const task = snapshot.tasks.find(item => item.definition.id === command.taskId && item.attemptId === command.attemptId && item.candidateRevision === command.revision);
           ensure(task && task.status === "held", "Stale or unavailable candidate");
@@ -276,7 +281,7 @@ export class FactoryDesktopService {
           return { view: this.catalog.get(id) };
         }
         if (command.kind === "approve-check") {
-          ensure(snapshot.phase === "draft" && snapshot.tasks.length === 0, "Checks are immutable after planning");
+          ensure((snapshot.phase === "draft" && snapshot.tasks.length === 0) || (snapshot.criticEnabled && command.check.criticOnly === true && ["draft", "running", "paused"].includes(snapshot.phase) && !snapshot.pendingPlanRevision && !snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status))), "Checks are immutable after planning");
           ensure(this.pickedExecutables.has(command.check.executable) && this.options.approveCheck, "Select an executable through the native picker");
           ensure(execution.checkExecutionAllowed?.() === true, "Command checks disabled by owner policy");
           const check: FactoryConfiguredCheck = { ...command.check, id: "check-" + randomUUID() };
@@ -328,7 +333,7 @@ export class FactoryDesktopService {
         }, (request, signal) => this.waitForConfirmation(id, request, signal), snapshot.autoConfirmRequests === true);
         const checks = snapshot.checks ?? [];
         const allowed = execution.checkExecutionAllowed?.() === true;
-        const coordinatorSettings = { ...configuration.coordinator, stagedPlanning: configuration.coordinator.stagedPlanning ?? true, approvedCheckIds: checks.map(check => check.id), maxParallelWorkers: snapshot.autoConfirmRequests === true ? configuration.coordinator.maxParallelWorkers ?? 1 : 1 };
+        const coordinatorSettings = { ...configuration.coordinator, stagedPlanning: configuration.coordinator.stagedPlanning ?? true, approvedCheckIds: checks.filter(check => !check.criticOnly).map(check => check.id), maxParallelWorkers: snapshot.autoConfirmRequests === true ? configuration.coordinator.maxParallelWorkers ?? 1 : 1 };
         const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner(allowed ? checks : [], () => execution.checkExecutionAllowed?.() === true), models, turns, coordinatorSettings, this.documents);
         if (command.kind === "owner-revision") {
           await coordinator.proposeOwnerRevision(command.text);
@@ -340,7 +345,7 @@ export class FactoryDesktopService {
           await coordinator.retry(command.taskId);
         } else if (command.kind === "plan" || command.kind === "step" || command.kind === "run" || command.kind === "replan") {
           const kind = command.kind;
-          if (checks.length && !allowed) return { view: this.catalog.get(id), reason: "Command checks disabled by owner policy" };
+          if (checks.some(check => !check.criticOnly) && !allowed) return { view: this.catalog.get(id), reason: "Command checks disabled by owner policy" };
           return await execution.withInference(async () => {
             const live: FactoryExecutionState = { id: randomUUID(), kind, startedAt: Date.now() };
             this.executions.set(id, live);

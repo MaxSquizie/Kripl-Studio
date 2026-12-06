@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
-import type { FactoryGateEvidence, FactoryTaskDefinition, FactoryApprovedCheck, FactoryTaskState } from "@kripl/core";
+import type { FactoryGateEvidence, FactoryTaskDefinition, FactoryApprovedCheck, FactoryTaskState, FactoryCriticProbeRequest, FactoryCriticProbeEvidence } from "@kripl/core";
 import type { FactoryGitWorkspace } from "./git-workspace.js";
 
 const exec = promisify(execFile);
@@ -18,6 +18,8 @@ export interface FactoryCheckResult {
   exitCode?: number;
   reason?: "not-approved" | "policy-denied" | "inspection-unavailable" | "process-error" | "inspection-changed" | "cleanup-failed";
   inspectionId?: string;
+  stdout?: string;
+  stderr?: string;
 }
 
 export interface FactoryGateReport {
@@ -28,7 +30,7 @@ export interface FactoryGateReport {
 function validate(check: FactoryApprovedCheck): void {
   if (!check.id.trim() || !isAbsolute(check.executable) || check.executable.includes("\0") ||
       !Array.isArray(check.args) || !check.args.every(arg => typeof arg === "string" && !arg.includes("\0")) ||
-      !Number.isSafeInteger(check.timeoutMs) || check.timeoutMs <= 0 || check.timeoutMs > MAX_TIMEOUT) {
+      !Number.isSafeInteger(check.timeoutMs) || check.timeoutMs <= 0 || check.timeoutMs > MAX_TIMEOUT || (check.criticOnly !== undefined && typeof check.criticOnly !== "boolean") || (check.acceptsCriticInput !== undefined && typeof check.acceptsCriticInput !== "boolean") || (check.acceptsCriticInput && !check.criticOnly)) {
     throw new Error("Invalid approved check");
   }
 }
@@ -65,7 +67,7 @@ export class FactoryGateRunner {
       let result = results.get(checkId);
       if (!result) {
         const check = this.approved.get(checkId);
-        result = check ? (this.canExecute() ? await this.execute(workspace, revision, check) : { checkId, status: "unavailable", durationMs: 0, reason: "policy-denied" })
+        result = check && !check.criticOnly ? (this.canExecute() ? await this.execute(workspace, revision, check) : { checkId, status: "unavailable", durationMs: 0, reason: "policy-denied" })
           : { checkId, status: "unavailable", durationMs: 0, reason: "not-approved" };
         results.set(checkId, result);
       }
@@ -74,7 +76,17 @@ export class FactoryGateRunner {
     return { evidence, checks: [...results.values()] };
   }
 
-  private async execute(workspace: FactoryGitWorkspace, revision: string, check: FactoryApprovedCheck): Promise<FactoryCheckResult> {
+  async runCriticProbe(workspace: FactoryGitWorkspace, revision: string, probe: FactoryCriticProbeRequest): Promise<FactoryCriticProbeEvidence> {
+    const check = this.approved.get(probe.checkId);
+    const unavailable = (reason: string): FactoryCriticProbeEvidence => ({ ...probe, status: "unavailable", durationMs: 0, reason });
+    if (!check || !this.canExecute()) return unavailable("Unapproved or disabled check");
+    if (probe.input !== undefined && (!check.acceptsCriticInput || typeof probe.input !== "string" || probe.input.length > 4096)) return unavailable("Input not authorized");
+    if (!Number.isSafeInteger(probe.expectedExitCode) || probe.expectedExitCode < 0 || probe.expectedExitCode > 255 || (!check.acceptsCriticInput && probe.expectedExitCode !== 0)) return unavailable("Invalid expectation");
+    const result = await this.execute(workspace, revision, check, { input: probe.input ?? "" });
+    return { ...probe, status: result.status === "unavailable" ? "unavailable" : result.exitCode === probe.expectedExitCode ? "passed" : "failed", durationMs: result.durationMs, ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}), ...(result.stdout !== undefined ? { stdout: result.stdout } : {}), ...(result.stderr !== undefined ? { stderr: result.stderr } : {}), ...(result.reason ? { reason: result.reason } : {}) };
+  }
+
+  private async execute(workspace: FactoryGitWorkspace, revision: string, check: FactoryApprovedCheck, probe?: { input: string }): Promise<FactoryCheckResult> {
     const start = Date.now();
     const result: FactoryCheckResult = { checkId: check.id, status: "unavailable", durationMs: 0 };
     try {
@@ -88,7 +100,7 @@ export class FactoryGateRunner {
       }
       if (!this.canExecute()) { result.reason = "policy-denied"; return result; }
       try {
-        await exec(check.executable, check.args, {
+        const execution = exec(check.executable, check.args, {
           cwd: inspection.path,
           env: checkEnvironment(),
           timeout: check.timeoutMs,
@@ -96,10 +108,17 @@ export class FactoryGateRunner {
           windowsHide: true,
           shell: false
         });
+        if (probe) {
+          execution.child.stdin?.on("error", () => {});
+          execution.child.stdin?.end(probe.input, "utf8");
+        }
+        const output = await execution;
+        if (probe) { result.stdout = output.stdout.slice(0, 4096); result.stderr = output.stderr.slice(0, 4096); }
         result.status = "passed";
         result.exitCode = 0;
       } catch (error) {
-        const info = error as { code?: unknown; killed?: boolean; signal?: unknown };
+        const info = error as { code?: unknown; killed?: boolean; signal?: unknown; stdout?: unknown; stderr?: unknown };
+        if (probe) { if (typeof info.stdout === "string") result.stdout = info.stdout.slice(0, 4096); if (typeof info.stderr === "string") result.stderr = info.stderr.slice(0, 4096); }
         if (typeof info?.code === "number" && Number.isSafeInteger(info.code) && !info.killed && !info.signal) {
           result.status = "failed";
           result.exitCode = info.code;

@@ -1,5 +1,6 @@
 import type { FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryGateEvidence, FactoryJudgeEvidence, FactorySnapshot, FactoryTaskDefinition, FactoryTaskState, FactoryWorkerProfile } from "@kripl/core";
-import { factoryTaskAttemptLimit } from "@kripl/core";
+import { factoryTaskAttemptLimit, factoryCriticBlocks } from "@kripl/core";
+import { createHash } from "node:crypto";
 
 function ensure(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -113,6 +114,32 @@ function retryFeedback(task: FactoryTaskState): string | undefined {
   return (feedback || task.retryFeedback)?.slice(0, 32768);
 }
 
+export const CRITIC_STAGE_LIMITS = { plan: 6, product: 4 } as const;
+export const CRITIC_REPAIR_LIMIT = 4;
+export const CRITIC_FINAL_LIMIT = 4;
+
+export function criticProbeKey(probe: import("@kripl/core").FactoryCriticProbeRequest): string {
+  return JSON.stringify([probe.checkId, probe.input ?? null]);
+}
+
+export function criticPlanKey(tasks: readonly FactoryTaskState[]): string {
+  return createHash("sha256").update(JSON.stringify(tasks.map(task => task.definition))).digest("hex");
+}
+
+function criticIdle(state: FactorySnapshot): boolean {
+  return state.criticEnabled === true && ["draft", "running", "paused"].includes(state.phase) && !state.pendingPlanRevision && !state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status));
+}
+
+function validateCriticAudit(state: FactorySnapshot, audit: import("@kripl/core").FactoryCriticAudit): void {
+  const validText = (value: string, limit: number) => nonempty(value) && value.length <= limit;
+  ensure(criticIdle(state) && ["plan", "product"].includes(audit.stage) && revision(audit.revision) && audit.planKey === criticPlanKey(state.tasks), "Invalid or stale Critic audit");
+  ensure((state.criticAttempts?.[audit.stage] ?? 0) > 0 && state.tasks.length > 0, "Critic audit not started");
+  ensure(audit.stage !== "product" || state.tasks.every(task => task.status === "integrated"), "Product audit requires integrated tasks");
+  ensure(Array.isArray(audit.findings) && audit.findings.length <= 24 && audit.findings.every(f => ["blocking", "risk"].includes(f.severity) && ["inspection", "hypothesis"].includes(f.evidenceKind) && (f.evidenceKind !== "hypothesis" || f.severity === "risk") && validText(f.title, 512) && validText(f.evidence, 4096) && validText(f.reproduction, 4096) && validText(f.impact, 2048)), "Invalid Critic findings");
+  ensure(Array.isArray(audit.limitations) && audit.limitations.length <= 24 && audit.limitations.every(value => validText(value, 2048)), "Invalid Critic limitations");
+  ensure(Array.isArray(audit.probes) && audit.probes.length <= 8 && (audit.stage === "product" || audit.probes.length === 0) && audit.probes.every(probe => validText(probe.checkId, 128) && validText(probe.scenario, 1024) && ["passed", "failed", "unavailable"].includes(probe.status) && Number.isSafeInteger(probe.expectedExitCode) && probe.expectedExitCode >= 0 && probe.expectedExitCode <= 255 && Number.isSafeInteger(probe.durationMs) && probe.durationMs >= 0 && (probe.input === undefined || typeof probe.input === "string" && probe.input.length <= 4096) && (probe.stdout === undefined || typeof probe.stdout === "string" && probe.stdout.length <= 4096) && (probe.stderr === undefined || typeof probe.stderr === "string" && probe.stderr.length <= 4096) && (probe.status === "unavailable" || Number.isSafeInteger(probe.exitCode) && (probe.status === "passed") === (probe.exitCode === probe.expectedExitCode))), "Invalid Critic probe evidence");
+}
+
 function ready(task: FactoryTaskState, tasks: FactoryTaskState[]): boolean {
   return task.status === "queued" && task.attempts < factoryTaskAttemptLimit(task) &&
     task.definition.dependencies.every(id => tasks.some(dep => dep.definition.id === id && dep.status === "integrated"));
@@ -160,12 +187,87 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       state.phase = "stopped";
       return;
     case "run.completed":
+      if (state.criticEnabled) ensure(!state.criticProductStale && state.criticProduct && !factoryCriticBlocks(state.criticProduct) && state.criticProduct.planKey === criticPlanKey(state.tasks) && state.criticFinalJudge?.verdict === "accept" && state.criticFinalJudge.revision === state.criticProduct.revision && state.criticFinalJudge.planKey === state.criticProduct.planKey, "Product requires Critic audit and final Judge acceptance");
       ensure(!state.pendingPlanRevision && state.phase === "running" && state.tasks.length > 0 && state.tasks.every(task => task.status === "integrated"), "Unfinished tasks or pending revision");
       state.phase = "completed";
       return;
+    case "run.critic-enabled":
+      ensure(!state.criticEnabled && !state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Critic already enabled or task active");
+      state.criticEnabled = true;
+      state.criticAttempts = { plan: 0, product: 0 };
+      state.criticRepairs = 0;
+      return;
+    case "critic.started": {
+      ensure(criticIdle(state) && state.tasks.length > 0 && (event.stage === "plan" || event.stage === "product") && (event.stage !== "product" || state.tasks.every(task => task.status === "integrated")), "Invalid Critic stage");
+      const attempts = state.criticAttempts ?? { plan: 0, product: 0 };
+      ensure(attempts[event.stage] < CRITIC_STAGE_LIMITS[event.stage], "Critic audit limit reached");
+      state.criticAttempts = { ...attempts, [event.stage]: attempts[event.stage] + 1 };
+      delete state.criticDiagnostic;
+      return;
+    }
+    case "critic.probe-recorded": {
+      const probe = event.probe;
+      validateCriticAudit(state, { stage: "product", revision: event.revision, planKey: event.planKey, findings: [], limitations: [], probes: [probe] });
+      ensure(probe.retest === undefined || probe.retest === true, "Invalid retest marker");
+      const check = state.checks?.find(item => item.id === probe.checkId);
+      ensure(check && (probe.input === undefined || check.acceptsCriticInput === true) && (check.acceptsCriticInput || probe.expectedExitCode === 0), "Unapproved Critic experiment");
+      const pending = state.criticPendingProbes;
+      const probes = pending?.revision === event.revision && pending.planKey === event.planKey ? pending.probes : [];
+      ensure(probes.length < 8 && !probes.some(item => criticProbeKey(item) === criticProbeKey(probe)), "Duplicate or excessive Critic experiments");
+      const required = state.criticRequiredProbes ?? [];
+      const prior = required.find(item => criticProbeKey(item) === criticProbeKey(probe));
+      if (prior) ensure(probe.retest && probe.expectedExitCode === prior.expectedExitCode, "Required experiment changed or not marked as a retest");
+      if (probe.status === "failed" && !prior) {
+        const { checkId, scenario, expectedExitCode, input } = probe;
+        ensure(required.length < 8, "Regression experiment limit reached");
+        state.criticRequiredProbes = [...required, { checkId, scenario, expectedExitCode, ...(input === undefined ? {} : { input }) }];
+      }
+      state.criticPendingProbes = { revision: event.revision, planKey: event.planKey, probes: [...probes, probe] };
+      return;
+    }
+    case "critic.audited":
+      validateCriticAudit(state, event.audit);
+      if (event.audit.stage === "plan") state.criticPlan = event.audit;
+      else {
+        const pending = state.criticPendingProbes;
+        const recorded = pending?.revision === event.audit.revision && pending.planKey === event.audit.planKey ? pending.probes : [];
+        ensure(JSON.stringify(recorded) === JSON.stringify(event.audit.probes), "Product audit must contain the recorded host experiments");
+        for (const prior of state.criticRequiredProbes ?? []) {
+          ensure(event.audit.probes.some(probe => criticProbeKey(probe) === criticProbeKey(prior) && probe.expectedExitCode === prior.expectedExitCode && (probe.retest || probe.status === "failed")), "Required failed experiment was not repeated");
+        }
+        state.criticProduct = event.audit;
+        delete state.criticProductStale;
+        delete state.criticPendingProbes;
+        delete state.criticFinalJudge;
+      }
+      delete state.criticDiagnostic;
+      return;
+    case "critic.repair-started":
+      ensure(criticIdle(state) && (state.criticRepairs ?? 0) < CRITIC_REPAIR_LIMIT, "Critic repair limit reached");
+      state.criticRepairs = (state.criticRepairs ?? 0) + 1;
+      delete state.criticDiagnostic;
+      return;
+    case "critic.final-started":
+      ensure(criticIdle(state) && !state.criticProductStale && state.criticProduct && !factoryCriticBlocks(state.criticProduct) && state.criticProduct.planKey === criticPlanKey(state.tasks) && state.tasks.every(task => task.status === "integrated") && (state.criticFinalAttempts ?? 0) < CRITIC_FINAL_LIMIT, "Final Judge review limit or boundary");
+      state.criticFinalAttempts = (state.criticFinalAttempts ?? 0) + 1;
+      delete state.criticDiagnostic;
+      return;
+    case "critic.final-judged": {
+      const evidence = event.evidence;
+      ensure((state.criticFinalAttempts ?? 0) > 0 && criticIdle(state) && !state.criticProductStale && state.criticProduct && !factoryCriticBlocks(state.criticProduct) && state.tasks.every(task => task.status === "integrated") && evidence.revision === state.criticProduct.revision && evidence.planKey === criticPlanKey(state.tasks) && evidence.planKey === state.criticProduct.planKey && nonempty(evidence.judgeId), "Invalid final review boundary");
+      ensure(["accept", "reject", "hold"].includes(evidence.verdict) && Array.isArray(evidence.findings) && evidence.findings.length <= 64 && evidence.findings.every(value => nonempty(value) && value.length <= 8192) && (evidence.verdict === "accept" ? evidence.findings.length === 0 && evidence.semanticProofs?.length === 1 && evidence.semanticProofs[0]?.criterionId === "objective" && nonempty(evidence.semanticProofs[0].rationale) : evidence.findings.length > 0 && !evidence.semanticProofs?.length), "Invalid final Judge evidence");
+      state.criticFinalJudge = evidence;
+      delete state.criticDiagnostic;
+      return;
+    }
+    case "critic.diagnostic":
+      ensure(criticIdle(state) && nonempty(event.reason) && event.reason.length <= 2048, "Invalid Critic diagnostic");
+      state.criticDiagnostic = event.reason;
+      return;
     case "check.approved": {
-      ensure(state.phase === "draft" && state.tasks.length === 0, "Checks are immutable after planning");
       const check = event.check;
+      ensure((state.phase === "draft" && state.tasks.length === 0) || (criticIdle(state) && check.criticOnly === true), "Checks are immutable after planning");
+      ensure((check.criticOnly === undefined || typeof check.criticOnly === "boolean") && (check.acceptsCriticInput === undefined || typeof check.acceptsCriticInput === "boolean") && (!check.acceptsCriticInput || check.criticOnly === true), "Invalid Critic check authorization");
       ensure(check && nonempty(check.id) && nonempty(check.description) && check.description.length <= 512 &&
         nonempty(check.executable) && Array.isArray(check.args) && check.args.length <= 64 &&
         check.args.every(arg => typeof arg === "string" && arg.length <= 4096 && !arg.includes("\0")) &&
@@ -173,6 +275,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       const checks = state.checks ?? [];
       ensure(checks.length < 32 && !checks.some(item => item.id === check.id || item.description === check.description), "Duplicate check or registry full");
       state.checks = [...checks, check];
+      if (check.criticOnly && state.criticProduct) { state.criticProductStale = true; delete state.criticFinalJudge; }
       return;
     }
     case "check.removed":
@@ -262,6 +365,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
   }
   if (event.type === "task.started") {
     ensure(!state.pendingPlanRevision && state.phase === "running" && ready(task, state.tasks), "Task cannot be dispatched");
+    if (state.criticEnabled) ensure(state.criticPlan && state.criticPlan.planKey === criticPlanKey(state.tasks) && !factoryCriticBlocks(state.criticPlan), "Task plan requires Critic audit");
     ensure(nonempty(event.attemptId) && nonempty(event.workerId) && !used.has(event.attemptId), "Invalid or reused attempt");
     ensure(!task.assignedWorkerId || task.assignedWorkerId === event.workerId, "Task assigned to another worker");
     task.attempts++;
@@ -394,6 +498,7 @@ export class FactoryTaskJournal {
 
   dispatchable(): FactoryTaskDefinition[] {
     if (this.state.phase !== "running" || this.state.pendingPlanRevision) return [];
+    if (this.state.criticEnabled && (!this.state.criticPlan || this.state.criticPlan.planKey !== criticPlanKey(this.state.tasks) || factoryCriticBlocks(this.state.criticPlan))) return [];
     return structuredClone(this.state.tasks.filter(task => ready(task, this.state.tasks)).map(task => task.definition));
   }
 

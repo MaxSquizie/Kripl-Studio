@@ -9,7 +9,7 @@ import { FactoryModelPool } from "./model-pool.js";
 import { factoryWorkers } from "./task-journal.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 
-const ROLES = ["director", "worker", "judge", "researcher"] as const;
+const ROLES = ["director", "worker", "judge", "researcher", "critic"] as const;
 const CAPABILITIES = ["tools", "images", "structured-output"] as const;
 
 function ensure(condition: unknown, message: string): asserts condition {
@@ -100,18 +100,21 @@ export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest 
   const roles = record(coordinator.roles);
   const approvedCheckIds = list(coordinator.approvedCheckIds, 128).map(identifier);
   ensure(new Set(approvedCheckIds).size === approvedCheckIds.length, "Duplicate approved check ID");
+  ensure(coordinator.criticTokenBudget === undefined || roles.critic !== undefined, "Critic budget requires a Critic role");
   const roleConfigs = {
     director: roleSettings(roles.director, models, "director"),
     worker: roleSettings(roles.worker, models, "worker"),
-    judge: roleSettings(roles.judge, models, "judge")
+    judge: roleSettings(roles.judge, models, "judge"),
+    ...(roles.critic === undefined ? {} : { critic: roleSettings(roles.critic, models, "critic") })
   };
+  const criticTokenBudget = roleConfigs.critic ? integer(coordinator.criticTokenBudget ?? Math.min(totalTokens, Math.max(roleConfigs.critic.reservationTokens, Math.floor(totalTokens / 4))), roleConfigs.critic.reservationTokens, totalTokens) : undefined;
   ensure(Object.values(roleConfigs).every(role => role.reservationTokens <= totalTokens) &&
     (perTaskTokens === undefined || roleConfigs.worker.reservationTokens <= perTaskTokens && roleConfigs.judge.reservationTokens <= perTaskTokens), "Role reservation exceeds budget");
   return {
     name: str(request.name, 256), repositoryPath, baseRevision, objective: str(request.objective, 65536), autonomy: request.autonomy as FactoryAutonomy,
     documents, limits: { totalTokens, ...(perTaskTokens === undefined ? {} : { perTaskTokens }) },
     models, resourceGroups,
-    coordinator: { approvedCheckIds, roles: roleConfigs, maxPlanRepairs: integer(coordinator.maxPlanRepairs, 0, 3), ...(typeof coordinator.stagedPlanning === "boolean" ? { stagedPlanning: coordinator.stagedPlanning } : {}), ...(coordinator.maxParallelWorkers === undefined ? {} : { maxParallelWorkers: integer(coordinator.maxParallelWorkers, 1, 8) }) }
+    coordinator: { approvedCheckIds, roles: roleConfigs, ...(criticTokenBudget === undefined ? {} : { criticTokenBudget }), maxPlanRepairs: integer(coordinator.maxPlanRepairs, 0, 3), ...(typeof coordinator.stagedPlanning === "boolean" ? { stagedPlanning: coordinator.stagedPlanning } : {}), ...(coordinator.maxParallelWorkers === undefined ? {} : { maxParallelWorkers: integer(coordinator.maxParallelWorkers, 1, 8) }) }
   };
 }
 

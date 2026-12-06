@@ -61,6 +61,7 @@ export interface FactoryTaskState {
   gate?: FactoryGateEvidence;
   judge?: FactoryJudgeEvidence;
   reason?: string;
+  retryFeedback?: string;
 }
 
 export interface FactorySnapshot {

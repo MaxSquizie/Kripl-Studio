@@ -214,6 +214,18 @@ export class FactorySqliteStore {
     });
   }
 
+  expectedResultRevision(runId: string): string {
+    return this.transaction(() => {
+      const journal = this.loadJournal(runId, this.runRow(runId));
+      return this.resultHead(journal);
+    }, false);
+  }
+
+  private resultHead(journal: FactoryTaskJournal): string {
+    const latest = journal.events().filter(record => record.event.type === "task.integrated").at(-1)?.event;
+    return latest?.type === "task.integrated" ? latest.revision : journal.snapshot().definition.baseRevision;
+  }
+
   pendingIntegration(runId: string): FactoryIntegrationIntent | null {
     return this.transaction(() => {
       this.runRow(runId);
@@ -227,8 +239,7 @@ export class FactorySqliteStore {
       this.ensureNoIntegration(runId);
       const snapshot = journal.snapshot();
       ensure(snapshot.phase === "running", "Factory is not running");
-      const latest = journal.events().filter(record => record.event.type === "task.integrated").at(-1)?.event;
-      const previous = latest?.type === "task.integrated" ? latest.revision : snapshot.definition.baseRevision;
+      const previous = this.resultHead(journal);
       ensure(intent.previousRevision === previous && intent.event.revision !== previous, "Integration base mismatch");
       const event = intent.event;
       ensure(event.type === "task.integrated", "Invalid integration event");

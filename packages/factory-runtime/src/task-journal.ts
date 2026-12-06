@@ -125,7 +125,8 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
   }
   if (event.type === "task.retried") {
     ensure(state.phase === "running" && ["rejected", "failed", "held"].includes(task.status) && task.attempts < task.definition.maxAttempts, "Task cannot be retried");
-    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts };
+    const feedback = task.judge?.findings.join("\n") || task.reason || task.retryFeedback;
+    state.tasks[state.tasks.indexOf(task)] = { definition: task.definition, status: "queued", attempts: task.attempts, ...(feedback ? { retryFeedback: feedback.slice(0, 32768) } : {}) };
     return;
   }
   if (event.type === "task.cancelled") {

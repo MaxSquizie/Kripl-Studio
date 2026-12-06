@@ -1,0 +1,138 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FactoryCoordinator, FactoryAgentTurnExecutor, FactorySqliteStore, FactoryGitWorkspace, FactoryGateRunner, FactoryModelPool } from "../dist/index.js";
+
+const plan = { tasks: [
+  { id: "a", title: "First", instruction: "Create first file", dependencies: [], allowedPaths: ["a.txt"], criteria: [{ id: "c", description: "File content", proof: { kind: "check", checkId: "a" } }], maxAttempts: 2 },
+  { id: "b", title: "Second", instruction: "Create second file", dependencies: ["a"], allowedPaths: ["b.txt"], criteria: [{ id: "c", description: "File content", proof: { kind: "check", checkId: "b" } }], maxAttempts: 2 }
+] };
+
+async function fixture(t, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), "kripl-flow-"));
+  const source = join(root, "source");
+  await mkdir(source);
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgSign=false", ...args], { cwd: source, encoding: "utf8", windowsHide: true }).trim();
+  git("init", "-b", "main");
+  await writeFile(join(source, "base.txt"), "base\n");
+  git("add", ".");
+  git("commit", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  const workspace = await FactoryGitWorkspace.create(source, join(root, "store"), base);
+  const store = new FactorySqliteStore(join(root, "factory.sqlite"));
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  const definition = { id: "run", name: "Run", repositoryPath: source, baseRevision: base, objective: "Create two files", autonomy: options.autonomy ?? "plan-first", documents: [] };
+  store.create(definition, { totalTokens: options.totalTokens ?? 1000, perTaskTokens: 500 });
+  const checks = ["a", "b"].map(id => ({
+    id, executable: process.execPath, timeoutMs: 10000,
+    args: ["-e", "if(require('node:fs').readFileSync('" + id + ".txt','utf8')!=='" + id + "\\n')process.exit(2)"]
+  }));
+  const gate = new FactoryGateRunner(checks);
+  const models = new FactoryModelPool([{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }], [{ id: "gpu", maxConcurrent: 1 }]);
+  models.setAvailable("local", true);
+  const launches = [];
+  let directorCalls = 0;
+  let judgeCalls = 0;
+  const host = { async create(launch) {
+    launches.push(launch);
+    let listener = () => {};
+    let path;
+    let message;
+    let response;
+    const emit = event => listener(event);
+    return {
+      id: launch.agentId,
+      async start(options) { path = options.workspacePath; emit({ type: "agent.status", status: "ready" }); },
+      async send(input) {
+        message = input.text;
+        emit({ type: "agent.status", status: "running" });
+        if (launch.role === "director") {
+          directorCalls++;
+          response = options.invalidFirstPlan && directorCalls === 1 ? "invalid" : JSON.stringify(plan);
+        } else if (launch.role === "worker") {
+          const data = JSON.parse(message.slice(message.indexOf("\n") + 1));
+          const id = data.task.id;
+          if (id === "b") assert.equal(await readFile(join(path, "a.txt"), "utf8"), "a\n");
+          if (options.rejectFirst && launches.filter(item => item.role === "worker").length === 2) assert.match(data.feedback, /Improve implementation/);
+          await writeFile(join(path, id + ".txt"), options.badWorker ? "incorrect\n" : id + "\n");
+          response = "Implemented " + id;
+        } else {
+          judgeCalls++;
+          response = JSON.stringify(options.rejectFirst && judgeCalls === 1 ? { verdict: "reject", findings: ["Improve implementation"] } : { verdict: "accept", findings: [] });
+        }
+        emit({ type: "agent.usage", ...(options.unknownWorkerUsage && launch.role === "worker" ? {} : { totalTokens: 10 }) });
+        emit({ type: "agent.status", status: "ready" });
+      },
+      async getSessionSnapshot() { return { sessionId: launch.agentId, messageCount: message ? 2 : 0, messages: message ? [{ role: "user", text: message }, { role: "assistant", text: response }] : [] }; },
+      async dispose() {},
+      subscribe(fn) { listener = fn; return () => { listener = () => {}; }; }
+    };
+  }};
+  const turns = new FactoryAgentTurnExecutor(host);
+  const config = { reservationTokens: 50, timeoutMs: 10000 };
+  const coordinator = new FactoryCoordinator("run", store, workspace, gate, models, turns, { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, roles: { director: config, worker: config, judge: config } });
+  return { store, workspace, coordinator, launches, git, base };
+}
+
+test("complete plan-first factory uses real Git, SQLite and gate checks with independent runtime sessions", async t => {
+  const f = await fixture(t, { invalidFirstPlan: true });
+  assert.equal((await f.coordinator.proposePlan()).kind, "progress");
+  assert.equal(f.store.get("run").snapshot.phase, "draft");
+  await assert.rejects(f.coordinator.start(), /Owner approval/);
+  await f.coordinator.start(true);
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed");
+  assert.deepEqual(result.snapshot.snapshot.tasks.map(task => task.status), ["integrated", "integrated"]);
+  assert.equal(result.snapshot.budget.spent, 80);
+  assert.equal(result.snapshot.budget.reserved, 0);
+  assert.equal(f.launches.filter(item => item.role === "judge").length, 4);
+  assert.ok(f.launches.filter(item => item.role !== "worker").every(item => item.access === "read-only"));
+  assert.equal(f.store.pendingIntegration("run"), null);
+  const inspection = await f.workspace.createInspection(await f.workspace.resultRevision());
+  assert.equal(await readFile(join(inspection.path, "a.txt"), "utf8"), "a\n");
+  assert.equal(await readFile(join(inspection.path, "b.txt"), "utf8"), "b\n");
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("rejected candidate is retried within limit with feedback", async t => {
+  const f = await fixture(t, { rejectFirst: true, autonomy: "autonomous" });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed");
+  assert.equal(result.snapshot.snapshot.tasks[0].attempts, 2);
+});
+
+test("failed gate blocks integration and dependent work", async t => {
+  const f = await fixture(t, { badWorker: true, autonomy: "autonomous" });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "blocked");
+  assert.equal(result.snapshot.snapshot.tasks[0].status, "held");
+  assert.equal(result.snapshot.snapshot.tasks[1].status, "queued");
+  assert.equal(await f.workspace.resultRevision(), f.base);
+  assert.equal(f.launches.filter(item => item.role === "judge").length, 0);
+});
+
+test("unknown worker usage blocks subsequent agents and retains reservation", async t => {
+  const f = await fixture(t, { unknownWorkerUsage: true, autonomy: "autonomous" });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.step();
+  assert.equal(result.kind, "blocked");
+  assert.equal(result.snapshot.budget.uncertain, 1);
+  assert.equal(result.snapshot.snapshot.tasks[0].status, "held");
+  assert.equal((await f.coordinator.step()).kind, "blocked");
+  assert.equal(f.launches.length, 2);
+});
+
+test("strict plan bypasses autonomous decomposition", async t => {
+  const f = await fixture(t, { autonomy: "strict-plan" });
+  await assert.rejects(f.coordinator.proposePlan(), /owner-supplied/);
+  await f.coordinator.submitOwnerPlan(JSON.stringify(plan));
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.runUntilBlocked()).kind, "completed");
+  assert.ok(f.launches.every(launch => launch.role !== "director"));
+});

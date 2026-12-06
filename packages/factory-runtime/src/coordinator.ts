@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { FactoryEvent, FactoryGateEvidence, FactoryJudgeEvidence, FactoryModelLease, FactoryRole, FactoryStoredRun, FactoryTaskDefinition, FactoryTaskState, FactoryCoordinatorSettings, FactoryDocumentText, FactoryRoleSettings, FactoryWorkerProfile } from "@kripl/core";
 import type { FactoryAgentTurnExecutor, FactoryTurnResult } from "./agent-turn.js";
 import type { FactoryGateRunner } from "./gate-runner.js";
-import type { FactoryGitWorkspace } from "./git-workspace.js";
+import type { FactoryGitWorkspace, FactoryCandidate } from "./git-workspace.js";
 import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 import type { FactoryDocumentStore } from "./document-store.js";
@@ -20,6 +20,17 @@ export interface FactoryCoordinatorResult {
 type Attempt = { taskId: string; attemptId: string };
 type TurnOutcome = { result: FactoryTurnResult; accounted: boolean };
 type Role = Extract<FactoryRole, "director" | "worker" | "judge">;
+type Dispatch = { worker: FactoryWorkerProfile; lease: FactoryModelLease; settings: FactoryRoleSettings };
+type Job = { task: FactoryTaskState; attempt: Attempt; dispatch: Dispatch };
+type Produced = { job: Job; candidate: FactoryCandidate };
+
+function scopesOverlap(a: readonly string[], b: readonly string[]): boolean {
+  return a.some(left => b.some(right => {
+    const x = left.toLowerCase().replace(/\/$/, "");
+    const y = right.toLowerCase().replace(/\/$/, "");
+    return x === y || x.startsWith(y + "/") || y.startsWith(x + "/");
+  }));
+}
 
 class Blocked extends Error {}
 
@@ -48,6 +59,7 @@ export class FactoryCoordinator {
       ensure(Number.isSafeInteger(config.reservationTokens) && config.reservationTokens > 0 &&
         Number.isSafeInteger(config.timeoutMs) && config.timeoutMs > 0 && config.timeoutMs <= 30 * 60 * 1000, "Invalid role budget or timeout");
     }
+    ensure(Number.isSafeInteger(settings.maxParallelWorkers ?? 1) && (settings.maxParallelWorkers ?? 1) >= 1 && (settings.maxParallelWorkers ?? 1) <= 8, "Invalid parallel worker limit");
     this.settings = structuredClone(settings);
     ensure(this.state().snapshot.definition.baseRevision === workspace.baseRevision, "Workspace does not match factory base");
   }
@@ -120,14 +132,14 @@ export class FactoryCoordinator {
     return this.serial(async () => {
       for (let step = 0; step < maxSteps; step++) {
         if (stopRequested()) return this.result("blocked", "Execution stopped at task boundary");
-        const result = await this.executeStep();
+        const result = await this.executeStep(this.settings.maxParallelWorkers ?? 1, stopRequested);
         if (result.kind !== "progress") return result;
       }
       return this.result("blocked", "Execution step limit reached");
     });
   }
 
-  private async executeStep(): Promise<FactoryCoordinatorResult> {
+  private async executeStep(maxWorkers = 1, stopRequested: () => boolean = () => false): Promise<FactoryCoordinatorResult> {
     const run = this.state();
     if (run.snapshot.phase === "completed") return this.result("completed");
     if (run.snapshot.phase !== "running") return this.result("blocked", "Factory is not running");
@@ -139,9 +151,9 @@ export class FactoryCoordinator {
       this.append({ type: "run.completed" });
       return this.result("completed");
     }
-    const task = run.snapshot.tasks.find(task => task.status === "queued" && task.definition.dependencies.every(id =>
+    const ready = run.snapshot.tasks.filter(task => task.status === "queued" && task.definition.dependencies.every(id =>
       run.snapshot.tasks.some(dep => dep.definition.id === id && dep.status === "integrated")));
-    if (!task) {
+    if (!ready.length) {
       const rejected = run.snapshot.tasks.find(task => task.status === "rejected" && task.attempts < task.definition.maxAttempts);
       if (rejected) {
         this.append({ type: "task.retried", taskId: rejected.definition.id });
@@ -156,21 +168,90 @@ export class FactoryCoordinator {
       if (error instanceof Blocked) return this.result("blocked", error.message);
       throw error;
     }
-    const dispatch = this.selectWorker(run, task);
-    if (!dispatch) return this.result("blocked", task.assignedWorkerId ? "Assigned worker model is unavailable" : "No available worker model");
-    const { worker, lease, settings: workerSettings } = dispatch;
-    const attempt: Attempt = { taskId: task.definition.id, attemptId: randomUUID() };
-    const workerId = worker.id;
-    let leaseHandedOff = false;
+    const jobs: Job[] = [];
+    const occupied = new Set<string>();
+    let budget = run.budget.remaining;
+    for (const task of ready) {
+      if (jobs.length >= maxWorkers || stopRequested()) break;
+      if (jobs.some(job => scopesOverlap(job.task.definition.allowedPaths, task.definition.allowedPaths))) continue;
+      const dispatch = this.selectWorker(this.state(), task, occupied);
+      if (!dispatch) continue;
+      if (dispatch.settings.reservationTokens > budget) {
+        this.models.release(dispatch.lease.id);
+        continue;
+      }
+      const attempt = { taskId: task.definition.id, attemptId: randomUUID() };
+      try {
+        this.append({ type: "task.started", ...attempt, workerId: dispatch.worker.id });
+      } catch {
+        this.models.release(dispatch.lease.id);
+        for (const job of jobs) {
+          this.models.release(job.dispatch.lease.id);
+          this.hold(job.attempt, "Dispatch aborted before agent launch");
+        }
+        throw new Error("Unable to record worker dispatch");
+      }
+      jobs.push({ task, attempt, dispatch });
+      occupied.add(dispatch.worker.id);
+      budget -= dispatch.settings.reservationTokens;
+    }
+    if (!jobs.length) return this.result("blocked", "No dispatchable worker capacity or token budget");
+    const produced = await Promise.allSettled(jobs.map(job => this.produce(job, documentContext)));
+    const candidates: Produced[] = [];
+    let failure: string | undefined;
+    for (const [index, result] of produced.entries()) {
+      if (result.status === "fulfilled") candidates.push(result.value);
+      else {
+        const reason = result.reason instanceof Blocked ? result.reason.message : "Worker execution failed; inspect host diagnostics";
+        this.hold(jobs[index]!.attempt, reason);
+        failure ??= reason;
+      }
+    }
+    if (failure || this.state().budget.uncertain || this.state().budget.reserved) {
+      const reason = failure ?? "Outstanding token usage requires reconciliation";
+      for (const candidate of candidates) this.hold(candidate.job.attempt, "Parallel batch interrupted: " + reason);
+      return this.result("blocked", reason);
+    }
+    for (const [index, candidate] of candidates.entries()) {
+      const result = await this.verifyAndIntegrate(candidate);
+      if (result.kind !== "progress") {
+        if (!this.store.pendingIntegration(this.runId)) {
+          for (const rest of candidates.slice(index + 1)) this.hold(rest.job.attempt, "Parallel batch interrupted before verification");
+        }
+        return result;
+      }
+    }
+    return this.result("progress");
+  }
+
+  private hold(attempt: Attempt, reason: string): void {
+    const run = this.state();
+    const task = run.snapshot.tasks.find(item => item.definition.id === attempt.taskId && item.attemptId === attempt.attemptId);
+    if (task && ["running", "submitted", "review", "verified"].includes(task.status) && ["running", "paused"].includes(run.snapshot.phase)) {
+      this.append({ type: "task.held", ...attempt, reason });
+    }
+  }
+
+  private async produce(job: Job, documentContext: FactoryDocumentText[]): Promise<Produced> {
+    const { task, attempt, dispatch } = job;
+    let handedOff = false;
     try {
-      this.append({ type: "task.started", ...attempt, workerId });
       const worktree = await this.workspace.createAttempt(attempt.taskId, attempt.attemptId, task.definition.allowedPaths);
-      leaseHandedOff = true;
-      const worker = await this.turn("worker", workerId, worktree.path,
-        workerPrompt(run.snapshot.definition, task.definition, worktree.baseRevision, task.retryFeedback, documentContext), attempt, lease, task.definition.allowedPaths, workerSettings);
+      handedOff = true;
+      const worker = await this.turn("worker", dispatch.worker.id, worktree.path,
+        workerPrompt(this.state().snapshot.definition, task.definition, worktree.baseRevision, task.retryFeedback, documentContext), attempt, dispatch.lease, task.definition.allowedPaths, dispatch.settings);
       this.requireCompleted(worker);
       const candidate = await this.workspace.seal(worktree.id);
       this.append({ type: "task.submitted", ...attempt, revision: candidate.revision });
+      return { job, candidate };
+    } finally {
+      if (!handedOff) this.models.release(dispatch.lease.id);
+    }
+  }
+
+  private async verifyAndIntegrate(produced: Produced): Promise<FactoryCoordinatorResult> {
+    const { candidate, job: { task, attempt } } = produced;
+    try {
       const gate = await this.gate.run(this.workspace, task.definition, candidate.revision);
       const gated = this.append({ type: "task.gated", ...attempt, evidence: gate.evidence });
       if (this.task(gated, attempt).status !== "review") return this.result("blocked", "Candidate checks require attention");
@@ -206,8 +287,6 @@ export class FactoryCoordinator {
         this.append({ type: "task.held", ...attempt, reason });
       }
       return this.result("blocked", reason);
-    } finally {
-      if (!leaseHandedOff) this.models.release(lease.id);
     }
   }
 
@@ -259,12 +338,13 @@ export class FactoryCoordinator {
     if (outcome.result.status !== "completed") throw new Blocked(outcome.result.reason ?? "Agent did not complete");
   }
 
-  private selectWorker(run: FactoryStoredRun, task: FactoryTaskState): { worker: FactoryWorkerProfile; lease: FactoryModelLease; settings: FactoryRoleSettings } | null {
+  private selectWorker(run: FactoryStoredRun, task: FactoryTaskState, occupied: ReadonlySet<string> = new Set()): { worker: FactoryWorkerProfile; lease: FactoryModelLease; settings: FactoryRoleSettings } | null {
     const workers = factoryWorkers(run.snapshot);
     const eligible = task.assignedWorkerId ? workers.filter(worker => worker.id === task.assignedWorkerId) : workers.filter(worker => worker.assignment === "automatic");
     const start = task.assignedWorkerId || eligible.length === 0 ? 0 : run.snapshot.tasks.reduce((sum, item) => sum + item.attempts, 0) % eligible.length;
     for (let offset = 0; offset < eligible.length; offset++) {
       const worker = eligible[(start + offset) % eligible.length]!;
+      if (occupied.has(worker.id)) continue;
       const { modelId: inheritedModel, additionalInstructions, ...limits } = this.settings.roles.worker;
       const modelId = worker.id === DEFAULT_FACTORY_WORKER_ID ? inheritedModel : worker.modelId;
       const instructions = worker.additionalInstructions ?? additionalInstructions;

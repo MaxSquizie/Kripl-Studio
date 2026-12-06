@@ -109,7 +109,7 @@ export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest 
     name: str(request.name, 256), repositoryPath, baseRevision, objective: str(request.objective, 65536), autonomy: request.autonomy as FactoryAutonomy,
     documents, limits: { totalTokens, ...(perTaskTokens === undefined ? {} : { perTaskTokens }) },
     models, resourceGroups,
-    coordinator: { approvedCheckIds, roles: roleConfigs, maxPlanRepairs: integer(coordinator.maxPlanRepairs, 0, 3) }
+    coordinator: { approvedCheckIds, roles: roleConfigs, maxPlanRepairs: integer(coordinator.maxPlanRepairs, 0, 3), ...(coordinator.maxParallelWorkers === undefined ? {} : { maxParallelWorkers: integer(coordinator.maxParallelWorkers, 1, 8) }) }
   };
 }
 

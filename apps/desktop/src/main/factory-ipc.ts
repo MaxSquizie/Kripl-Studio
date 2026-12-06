@@ -271,16 +271,19 @@ export class FactoryDesktopService {
           return { view: this.catalog.get(id) };
         }
         const models = new FactoryModelPool(configuration.models, configuration.resourceGroups);
-        const turns = new FactoryAgentTurnExecutor(execution.createHost(id, snapshot.autoConfirmRequests === true), activity => {
+        const turns = new FactoryAgentTurnExecutor(execution.createHost(id, snapshot.autoConfirmRequests === true), (activity, agentId) => {
           const live = this.executions.get(id);
           if (live) {
-            if (activity) live.activity = activity;
+            live.activities = (live.activities ?? []).filter(item => item.agentId !== agentId);
+            if (activity) live.activities.push(activity);
+            const first = live.activities[0];
+            if (first) live.activity = first;
             else delete live.activity;
           }
         }, (request, signal) => this.waitForConfirmation(id, request, signal));
         const checks = snapshot.checks ?? [];
         const allowed = execution.checkExecutionAllowed?.() === true;
-        const coordinatorSettings = { ...configuration.coordinator, approvedCheckIds: checks.map(check => check.id) };
+        const coordinatorSettings = { ...configuration.coordinator, approvedCheckIds: checks.map(check => check.id), maxParallelWorkers: snapshot.autoConfirmRequests === true ? configuration.coordinator.maxParallelWorkers ?? 1 : 1 };
         const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner(allowed ? checks : [], () => execution.checkExecutionAllowed?.() === true), models, turns, coordinatorSettings, this.documents);
         if (command.kind === "owner-plan") {
           await coordinator.submitOwnerPlan(command.text);

@@ -218,6 +218,7 @@ export interface FactoryCoordinatorSettings {
   approvedCheckIds: string[];
   roles: Record<"director" | "worker" | "judge", FactoryRoleSettings>;
   maxPlanRepairs: number;
+  maxParallelWorkers?: number;
 }
 
 export interface FactoryRunConfiguration {
@@ -268,6 +269,7 @@ export interface FactoryExecutionState {
   startedAt: number;
   control?: "pause" | "stop";
   activity?: FactoryAgentActivity;
+  activities?: FactoryAgentActivity[];
   interaction?: AgentInteractionRequest;
 }
 

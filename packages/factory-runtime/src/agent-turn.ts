@@ -27,7 +27,7 @@ const MAX_TEXT = 512 * 1024;
 export class FactoryAgentTurnExecutor {
   private terminationUnconfirmed = false;
 
-  constructor(private readonly host: FactoryAgentHost, private readonly observe?: (activity: FactoryAgentActivity | null) => void, private readonly confirm?: (request: AgentInteractionRequest, signal: AbortSignal) => Promise<boolean | null>) {}
+  constructor(private readonly host: FactoryAgentHost, private readonly observe?: (activity: FactoryAgentActivity | null, agentId: string) => void, private readonly confirm?: (request: AgentInteractionRequest, signal: AbortSignal) => Promise<boolean | null>) {}
 
   get hasUnconfirmedTermination(): boolean {
     return this.terminationUnconfirmed;
@@ -36,14 +36,14 @@ export class FactoryAgentTurnExecutor {
   async run(request: FactoryTurnRequest): Promise<FactoryTurnResult> {
     if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 30 * 60 * 1000) throw new Error("Invalid turn timeout");
     const startedAt = Date.now();
-    const activity = (phase: FactoryAgentActivity["phase"]) => this.observe?.({ agentId: request.agentId, role: request.role, modelId: request.model.id, phase, startedAt });
+    const activity = (phase: FactoryAgentActivity["phase"]) => this.observe?.({ agentId: request.agentId, role: request.role, modelId: request.model.id, phase, startedAt }, request.agentId);
     activity("starting");
     const runtime = await this.host.create({
       agentId: request.agentId, role: request.role, model: structuredClone(request.model),
       systemInstruction: roleInstruction(request.role, request.additionalInstructions),
       access: request.role === "worker" ? "worker" : "read-only",
       ...(request.allowedPaths ? { allowedPaths: [...request.allowedPaths] } : {})
-    }).catch(error => { this.observe?.(null); throw error; });
+    }).catch(error => { this.observe?.(null, request.agentId); throw error; });
     const interactions = new AbortController();
     let pendingInteraction = false;
     let started = false;
@@ -137,7 +137,7 @@ export class FactoryAgentTurnExecutor {
         status = "failed";
         reason = "Agent termination not confirmed";
       } finally {
-        this.observe?.(null);
+        this.observe?.(null, request.agentId);
       }
     }
     return {

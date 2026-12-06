@@ -16,8 +16,8 @@ interface FactoryWorkspaceProps {
 type Detail = { title: string; kind: "diff" | "text"; text: string; taskId?: string };
 type CheckEditor = { description: string; executable: string; args: string; timeout: string };
 type WorkerEditor = { id?: string; name: string; assignment: FactoryWorkerInput["assignment"]; modelId: string; instructions: string };
-type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; reservation: string; documents: FactoryDocument[] };
-const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", reservation: "8000", documents: [] });
+type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; reservation: string; slots: string; documents: FactoryDocument[] };
+const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", reservation: "8000", slots: "1", documents: [] });
 const statusSymbols: Record<string, string> = { integrated: "✓", verified: "✓", running: "●", submitted: "◉", review: "◉", held: "!", failed: "!", rejected: "!", cancelled: "×", queued: "○", draft: "○", paused: "Ⅱ", completed: "✓", stopped: "×" };
 
 function message(error: unknown): string {
@@ -127,13 +127,15 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       const reservationTokens = Number(draft.reservation);
       if (!Number.isSafeInteger(totalTokens) || !Number.isSafeInteger(reservationTokens) || reservationTokens <= 0 || totalTokens < reservationTokens) throw new Error("Enter valid token limits");
       const baseRevision = await window.kripl.getFactoryBaseRevision(workspace.path);
+      const slots = Number(draft.slots);
+      if (!Number.isSafeInteger(slots) || slots < 1 || slots > 8) throw new Error("Parallel slots must be between 1 and 8");
       const role = { modelId: "local", reservationTokens, timeoutMs: 300000 };
       const next = await window.kripl.createFactoryRun({
         name: draft.name.trim(), objective: draft.objective.trim(), repositoryPath: workspace.path, baseRevision, autonomy: draft.autonomy, documents: draft.documents,
         limits: { totalTokens },
-        models: [{ id: "local", connection: model, resourceGroup: "local", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
-        resourceGroups: [{ id: "local", maxConcurrent: 1 }],
-        coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, roles: { director: role, worker: role, judge: role } }
+        models: [{ id: "local", connection: model, resourceGroup: "local", maxConcurrent: slots, roles: ["director", "worker", "judge"], capabilities: ["tools"] }],
+        resourceGroups: [{ id: "local", maxConcurrent: slots }],
+        coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, maxParallelWorkers: slots, roles: { director: role, worker: role, judge: role } }
       });
       setDraft(emptyDraft());
       await refreshList();
@@ -227,7 +229,8 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const snapshot = view?.run.snapshot;
   const phase = snapshot?.phase;
   const execution = view?.execution;
-  const activity = execution?.activity;
+  const activities = execution?.activities ?? (execution?.activity ? [execution.activity] : []);
+  const activity = activities.find(item => item.role !== "worker");
   const disabled = Boolean(busy || execution || view?.recoveryRequired);
   const editableChecks = Boolean(snapshot && phase === "draft" && !snapshot.tasks.length && !disabled);
   const workers = [...new Set(changes.map(change => change.workerId))];
@@ -251,10 +254,11 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
               <div className="factory-row" title={roleTooltip("director")}><span className={"factory-role-mark" + (activity?.role === "director" ? " factory-agent-working" : "")}>D</span><span>Director</span></div>
               {roster.map(worker => {
                 const isDefault = worker.id === "worker-default";
-                const modelId = activity?.agentId === worker.id ? activity.modelId : isDefault ? config.coordinator.roles.worker.modelId : worker.modelId;
+                const workerActivity = activities.find(item => item.agentId === worker.id);
+                const modelId = workerActivity ? workerActivity.modelId : isDefault ? config.coordinator.roles.worker.modelId : worker.modelId;
                 const assigned = config.models.find(item => item.id === modelId);
-                const running = activity?.role === "worker" && activity.agentId === worker.id;
-                const tooltip = [assigned?.connection.modelId ?? "Automatic model", worker.assignment === "manual" ? "Manual assignment only" : "Automatic assignment", running ? activity.phase : "", worker.additionalInstructions ?? ""].filter(Boolean).join("\n");
+                const running = Boolean(workerActivity);
+                const tooltip = [assigned?.connection.modelId ?? "Automatic model", worker.assignment === "manual" ? "Manual assignment only" : "Automatic assignment", workerActivity?.phase ?? "", worker.additionalInstructions ?? ""].filter(Boolean).join("\n");
                 return <button key={worker.id} type="button" className="factory-row" title={tooltip} disabled={isDefault || !editableWorkers} onClick={() => editWorker(worker)}><span className={"factory-role-mark" + (running ? " factory-agent-working" : "")}>W</span><span>{worker.name}</span>{worker.assignment === "manual" && <span className="factory-worker-id" title="Manual assignment">M</span>}</button>;
               })}
               <div className="factory-row" title={roleTooltip("judge")}><span className={"factory-role-mark" + (activity?.role === "judge" ? " factory-agent-working" : "")}>J</span><span>Judge</span></div>
@@ -298,6 +302,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             <label>Objective<textarea required rows={7} value={draft.objective} onChange={event => setDraft(current => ({ ...current, objective: event.target.value }))} /></label>
             <label>Mode<select value={draft.autonomy} onChange={event => setDraft(current => ({ ...current, autonomy: event.target.value as FactoryAutonomy }))}><option value="plan-first">Plan first</option><option value="autonomous">Autonomous</option><option value="strict-plan">Strict plan</option></select></label>
             <div className="factory-form-row"><label>Token budget<input type="number" min="1" value={draft.budget} onChange={event => setDraft(current => ({ ...current, budget: event.target.value }))} /></label><label>Reservation / turn<input type="number" min="1" value={draft.reservation} onChange={event => setDraft(current => ({ ...current, reservation: event.target.value }))} /></label></div>
+            <label title="Set only if your server supports concurrent inference; parallel workers require Auto-confirm and additional automatic workers.">Parallel slots<input type="number" min="1" max="8" value={draft.slots} onChange={event => setDraft(current => ({ ...current, slots: event.target.value }))}/></label>
             <label>Model<span className="factory-model-text">{model?.modelId ?? "Connect a local model in Settings"}</span></label>
             <div className="factory-heading"><span>Documents</span><button type="button" disabled={Boolean(busy)} onClick={() => void execute("Importing", async () => { const docs = await window.kripl.pickFactoryDocuments("requirement"); setDraft(current => ({ ...current, documents: [...current.documents, ...docs] })); })}>+ Requirement</button><button type="button" disabled={Boolean(busy)} onClick={() => void execute("Importing", async () => { const docs = await window.kripl.pickFactoryDocuments("reference"); setDraft(current => ({ ...current, documents: [...current.documents, ...docs] })); })}>+ Reference</button></div>
             {draft.documents.map(doc => <div className="factory-row" key={doc.id}><span title={doc.purpose}>{doc.name}</span><button type="button" className="icon-button" title="Remove document" onClick={() => setDraft(current => ({ ...current, documents: current.documents.filter(item => item.id !== doc.id) }))}>×</button></div>)}

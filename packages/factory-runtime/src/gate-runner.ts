@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
-import type { FactoryGateEvidence, FactoryTaskDefinition } from "@kripl/core";
+import type { FactoryGateEvidence, FactoryTaskDefinition, FactoryApprovedCheck } from "@kripl/core";
 import type { FactoryGitWorkspace } from "./git-workspace.js";
 
 const exec = promisify(execFile);
@@ -9,12 +9,7 @@ const MAX_OUTPUT = 512 * 1024;
 const MAX_TIMEOUT = 30 * 60 * 1000;
 const ENV_KEYS = new Set(["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL"]);
 
-export interface FactoryApprovedCheck {
-  id: string;
-  executable: string;
-  args: string[];
-  timeoutMs: number;
-}
+export type { FactoryApprovedCheck } from "@kripl/core";
 
 export interface FactoryCheckResult {
   checkId: string;

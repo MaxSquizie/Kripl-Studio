@@ -2,7 +2,7 @@ import type { AgentEvent, AttachedFile, AgentInteractionResponse, AgentSessionIn
 import { JsonDesktopStateStore } from "@kripl/app-state";
 import { InspectableContextRuntime } from "@kripl/context-runtime";
 import { LocalOpenAIProvider } from "@kripl/local-openai-provider";
-import { effectivePermissionPolicy, parsePermissionPolicy } from "@kripl/permissions";
+import { effectivePermissionPolicy, parsePermissionPolicy, resolvePermissionEffect } from "@kripl/permissions";
 import {
   normalizePiSessionMessages,
   PiAgentRuntime,
@@ -57,6 +57,7 @@ const IPC = {
   factoryFileDiff: "kripl:factory-file-diff",
   factoryControl: "kripl:factory-control",
   factoryInteraction: "kripl:factory-interaction",
+  factoryPickCheck: "kripl:factory-pick-check",
   appInfo: "kripl:app-info",
   pickWorkspace: "kripl:pick-workspace",
   desktopBootstrap: "kripl:desktop-bootstrap",
@@ -219,7 +220,23 @@ function requireFactoryService(): Promise<FactoryDesktopService> {
   return factoryService ??= FactoryDesktopService.open({
     storageRoot: join(app.getPath("userData"), "factory"),
     isKnownProject: path => workspaceRuntime.descriptor()?.path === path || requireDesktopStateStore().snapshot().recentProjects.some(project => project.path === path),
+    pickCheckExecutable: async () => {
+      const result = await dialog.showOpenDialog({ title: "Select a verification executable", properties: ["openFile"], ...(process.platform === "win32" ? { filters: [{ name: "Executables", extensions: ["exe"] }] } : {}) });
+      return result.canceled ? null : result.filePaths[0] ?? null;
+    },
+    approveCheck: async (check, repositoryPath) => {
+      const result = await dialog.showMessageBox({
+        type: "warning", title: "Approve factory verification command", message: check.description,
+        detail: "Project: " + repositoryPath + "\nExecutable: " + check.executable + "\nArguments: " + JSON.stringify(check.args) + "\nTimeout: " + check.timeoutMs / 1000 + " s\n\nThis executes project code on the local computer, not in an OS sandbox. Only approve trusted checks. The command may run automatically on candidate and integration snapshots.",
+        buttons: ["Cancel", "Approve command"], defaultId: 0, cancelId: 0, noLink: true
+      });
+      return result.response === 1;
+    },
     execution: {
+      checkExecutionAllowed: () => {
+        const policy = requireDesktopStateStore().snapshot().runtime.permissions;
+        return resolvePermissionEffect(policy, "shell.safe") !== "deny" && resolvePermissionEffect(policy, "shell.dangerous") !== "deny";
+      },
       probeModel: async model => {
         await resolveLocalModel(model.connection, model.connection.modelId, requireLocalModelCredentials());
         return true;
@@ -227,7 +244,7 @@ function requireFactoryService(): Promise<FactoryDesktopService> {
       createHost: (runId, autoConfirmRequests) => new PiFactoryAgentHost({
         autoConfirmRequests,
         storageRoot: join(app.getPath("userData"), "factory", "sessions", runId),
-        permissionPolicy: effectivePermissionPolicy(requireDesktopStateStore().snapshot().runtime.permissions, "offline"),
+        permissionPolicy: requireDesktopStateStore().snapshot().runtime.permissions,
         resolveApiKey: connection => requireLocalModelCredentials().get(connection)
       }),
       withInference: withFactoryInference,
@@ -1110,6 +1127,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.factoryReadDocument, async (_event, runId: unknown, documentId: unknown) => (await requireFactoryService()).read(runId, documentId));
   ipcMain.handle(IPC.factoryChanges, async (_event, runId: unknown) => (await requireFactoryService()).listChanges(runId));
   ipcMain.handle(IPC.factoryFileDiff, async (_event, runId: unknown, attemptId: unknown, path: unknown) => (await requireFactoryService()).fileDiff(runId, attemptId, path));
+  ipcMain.handle(IPC.factoryPickCheck, async () => (await requireFactoryService()).pickCheckExecutable());
   ipcMain.handle(IPC.factoryInteraction, async (_event, runId: unknown, executionId: unknown, requestId: unknown, confirmed: unknown) => (await requireFactoryService()).respondInteraction(runId, executionId, requestId, confirmed));
   ipcMain.handle(IPC.factoryControl, async (_event, runId: unknown, executionId: unknown, control: unknown) => (await requireFactoryService()).requestControl(runId, executionId, control));
   ipcMain.handle(IPC.factoryCommand, async (_event, runId: unknown, command: unknown) => (await requireFactoryService()).command(runId, command));

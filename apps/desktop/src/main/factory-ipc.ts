@@ -1,16 +1,19 @@
-import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState, AgentInteractionRequest } from "@kripl/core";
+import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState, AgentInteractionRequest, FactoryCheckInput, FactoryConfiguredCheck } from "@kripl/core";
 import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { AgentOperationQueue } from "./agent-operation-queue.js";
 
 export interface FactoryDesktopServiceOptions {
   storageRoot: string;
   isKnownProject(path: string): boolean;
   pickDocuments(): Promise<string[]>;
+  pickCheckExecutable?(): Promise<string | null>;
+  approveCheck?(check: FactoryCheckInput, repositoryPath: string): Promise<boolean>;
   execution?: {
     probeModel(model: FactoryModelProfile): Promise<boolean>;
+    checkExecutionAllowed?(): boolean;
     createHost(runId: string, autoConfirmRequests: boolean): FactoryAgentHost;
     withInference<T>(operation: () => Promise<T>, keepAwake?: boolean): Promise<T>;
     onUnconfirmedTermination(): void;
@@ -44,6 +47,16 @@ function parseWorker(value: unknown): FactoryWorkerInput {
     ...(typeof input.additionalInstructions === "string" && input.additionalInstructions.trim() ? { additionalInstructions: input.additionalInstructions } : {}) };
 }
 
+function parseCheck(value: unknown): FactoryCheckInput {
+  ensure(value && typeof value === "object" && !Array.isArray(value), "Invalid check");
+  const input = value as Record<string, unknown>;
+  ensure(typeof input.description === "string" && input.description.trim().length > 0 && input.description.length <= 512, "Invalid check description");
+  ensure(typeof input.executable === "string" && input.executable.length <= 32768 && !input.executable.includes("\0") && isAbsolute(input.executable), "Select an absolute executable");
+  ensure(Array.isArray(input.args) && input.args.length <= 64 && input.args.every(arg => typeof arg === "string" && arg.length <= 4096 && !arg.includes("\0")), "Invalid check arguments");
+  ensure(typeof input.timeoutMs === "number" && Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0 && input.timeoutMs <= 30 * 60 * 1000, "Invalid check timeout");
+  return { description: input.description.trim(), executable: input.executable, args: [...input.args] as string[], timeoutMs: input.timeoutMs };
+}
+
 function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(value && typeof value === "object" && !Array.isArray(value), "Invalid factory command");
   const item = value as Record<string, unknown>;
@@ -57,6 +70,10 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
       return { kind: item.kind, expectedSequence, text: item.text };
     case "retry":
       return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId) };
+    case "approve-check":
+      return { kind: item.kind, expectedSequence, check: parseCheck(item.check) };
+    case "remove-check":
+      return { kind: item.kind, expectedSequence, checkId: identifier(item.checkId) };
     case "auto-confirm":
       ensure(typeof item.enabled === "boolean", "Invalid confirmation policy");
       return { kind: item.kind, expectedSequence, enabled: item.enabled };
@@ -75,6 +92,7 @@ export class FactoryDesktopService {
   private readonly issued = new Map<string, FactoryDocument>();
   private readonly operations = new AgentOperationQueue();
   private readonly executions = new Map<string, FactoryExecutionState>();
+  private readonly pickedExecutables = new Set<string>();
   private readonly confirmations = new Map<string, { executionId: string; requestId: string; resolve(value: boolean | null): void }>();
 
   private constructor(private readonly options: FactoryDesktopServiceOptions, private readonly store: FactorySqliteStore) {
@@ -133,6 +151,19 @@ export class FactoryDesktopService {
       for (const path of paths) result.push(await this.documents.importText(path, kind));
       for (const document of result) this.issued.set(document.id, document);
       return structuredClone(result);
+    });
+  }
+
+  pickCheckExecutable(): Promise<string | null> {
+    return this.operations.run(async () => {
+      ensure(this.options.pickCheckExecutable, "Executable picker unavailable");
+      const path = await this.options.pickCheckExecutable();
+      if (path) {
+        ensure(isAbsolute(path), "Invalid executable path");
+        if (this.pickedExecutables.size >= 64) this.pickedExecutables.clear();
+        this.pickedExecutables.add(path);
+      }
+      return path;
     });
   }
 
@@ -206,6 +237,20 @@ export class FactoryDesktopService {
         ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
+        if (command.kind === "approve-check") {
+          ensure(snapshot.phase === "draft" && snapshot.tasks.length === 0, "Checks are immutable after planning");
+          ensure(this.pickedExecutables.has(command.check.executable) && this.options.approveCheck, "Select an executable through the native picker");
+          ensure(execution.checkExecutionAllowed?.() === true, "Command checks disabled by owner policy");
+          const check: FactoryConfiguredCheck = { ...command.check, id: "check-" + randomUUID() };
+          new FactoryGateRunner([check]);
+          if (!await this.options.approveCheck(command.check, snapshot.definition.repositoryPath)) return { view: this.catalog.get(id), reason: "Check approval cancelled" };
+          this.store.append(id, command.expectedSequence, { type: "check.approved", check });
+          return { view: this.catalog.get(id) };
+        }
+        if (command.kind === "remove-check") {
+          this.store.append(id, command.expectedSequence, { type: "check.removed", checkId: command.checkId });
+          return { view: this.catalog.get(id) };
+        }
         if (command.kind === "auto-confirm") {
           this.store.append(id, command.expectedSequence, { type: "run.auto-confirm", enabled: command.enabled });
           return { view: this.catalog.get(id) };
@@ -233,7 +278,10 @@ export class FactoryDesktopService {
             else delete live.activity;
           }
         }, (request, signal) => this.waitForConfirmation(id, request, signal));
-        const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner([]), models, turns, configuration.coordinator, this.documents);
+        const checks = snapshot.checks ?? [];
+        const allowed = execution.checkExecutionAllowed?.() === true;
+        const coordinatorSettings = { ...configuration.coordinator, approvedCheckIds: checks.map(check => check.id) };
+        const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner(allowed ? checks : []), models, turns, coordinatorSettings, this.documents);
         if (command.kind === "owner-plan") {
           await coordinator.submitOwnerPlan(command.text);
         } else if (command.kind === "approve") {
@@ -242,6 +290,7 @@ export class FactoryDesktopService {
           await coordinator.retry(command.taskId);
         } else if (command.kind === "plan" || command.kind === "step" || command.kind === "run") {
           const kind = command.kind;
+          if (checks.length && !allowed) return { view: this.catalog.get(id), reason: "Command checks disabled by owner policy" };
           return await execution.withInference(async () => {
             const live: FactoryExecutionState = { id: randomUUID(), kind, startedAt: Date.now() };
             this.executions.set(id, live);

@@ -1,4 +1,4 @@
-import type { FactoryDefinition, FactoryRole, FactoryTaskDefinition, FactoryJudgeEvidence, FactoryGateEvidence, FactoryDocumentText } from "@kripl/core";
+import type { FactoryDefinition, FactoryRole, FactoryTaskDefinition, FactoryJudgeEvidence, FactoryGateEvidence, FactoryDocumentText, FactoryConfiguredCheck } from "@kripl/core";
 import { FactoryTaskJournal } from "./task-journal.js";
 
 export const FACTORY_ROLE_TEMPLATE_VERSION = 1;
@@ -65,12 +65,12 @@ export function roleInstruction(role: FactoryRole, additional = ""): string {
   return FACTORY_ROLE_TEMPLATES[role] + (additional.trim() ? "\n\nOwner specialization (does not override role or tool policy):\n" + additional : "");
 }
 
-export function directorPrompt(definition: FactoryDefinition, approvedCheckIds: readonly string[], feedback?: string, documentContext: readonly FactoryDocumentText[] = []): string {
+export function directorPrompt(definition: FactoryDefinition, approvedCheckIds: readonly string[], feedback?: string, documentContext: readonly FactoryDocumentText[] = [], configuredChecks: readonly Pick<FactoryConfiguredCheck, "id" | "description">[] = []): string {
   return [
     "Plan this objective. Return JSON {\"tasks\":[{\"id\":\"task-1\",\"title\":\"...\",\"instruction\":\"...\",\"dependencies\":[],\"allowedPaths\":[\"src/\"],\"criteria\":[{\"id\":\"criterion-1\",\"description\":\"...\",\"proof\":{\"kind\":\"check\",\"checkId\":\"approved-id\"}}],\"maxAttempts\":2}]}",
-    "Use proof {\"kind\":\"manual\"} for checks that are not available. Never invent approved commands. Dependencies refer to task IDs; maximum 100 tasks and 5 attempts per task.",
+    "Use proof {\"kind\":\"manual\"} for criteria that cannot be demonstrated by a relevant approved check. Match the check description to the criterion, do not treat unrelated checks as proof. Never invent approved commands. Dependencies refer to task IDs; maximum 100 tasks and 5 attempts per task.",
     DOCUMENT_POLICY,
-    JSON.stringify({ objective: definition.objective, baseRevision: definition.baseRevision, documents: definition.documents, documentContext, approvedCheckIds }),
+    JSON.stringify({ objective: definition.objective, baseRevision: definition.baseRevision, documents: definition.documents, documentContext, approvedCheckIds, configuredChecks }),
     ...(feedback ? ["Previous output was invalid. Correct its format: " + feedback.slice(0, 1000)] : [])
   ].join("\n\n");
 }

@@ -62,7 +62,7 @@ export class FactoryCoordinator {
         const documentContext = await this.loadDocumentContext();
         let feedback: string | undefined;
         for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
-          const outcome = await this.inspectTurn("director", revision, directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, feedback, documentContext));
+          const outcome = await this.inspectTurn("director", revision, directorPrompt(run.snapshot.definition, this.settings.approvedCheckIds, feedback, documentContext, (run.snapshot.checks ?? []).map(({ id, description }) => ({ id, description }))));
           this.requireCompleted(outcome);
           let tasks: FactoryTaskDefinition[];
           try {

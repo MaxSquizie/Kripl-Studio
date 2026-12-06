@@ -122,6 +122,23 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(state.phase === "running" && state.tasks.length > 0 && state.tasks.every(task => task.status === "integrated"), "Unfinished tasks");
       state.phase = "completed";
       return;
+    case "check.approved": {
+      ensure(state.phase === "draft" && state.tasks.length === 0, "Checks are immutable after planning");
+      const check = event.check;
+      ensure(check && nonempty(check.id) && nonempty(check.description) && check.description.length <= 512 &&
+        nonempty(check.executable) && Array.isArray(check.args) && check.args.length <= 64 &&
+        check.args.every(arg => typeof arg === "string" && arg.length <= 4096 && !arg.includes("\0")) &&
+        Number.isSafeInteger(check.timeoutMs) && check.timeoutMs > 0 && check.timeoutMs <= 30 * 60 * 1000, "Invalid approved check");
+      const checks = state.checks ?? [];
+      ensure(checks.length < 32 && !checks.some(item => item.id === check.id || item.description === check.description), "Duplicate check or registry full");
+      state.checks = [...checks, check];
+      return;
+    }
+    case "check.removed":
+      ensure(state.phase === "draft" && state.tasks.length === 0, "Checks are immutable after planning");
+      ensure(state.checks?.some(item => item.id === event.checkId), "Unknown approved check");
+      state.checks = state.checks!.filter(item => item.id !== event.checkId);
+      return;
     case "run.auto-confirm":
       ensure(typeof event.enabled === "boolean" && !state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Cannot change confirmation policy during an active attempt");
       state.autoConfirmRequests = event.enabled;

@@ -40,6 +40,19 @@ export interface FactoryTaskDefinition {
   maxAttempts: number;
 }
 
+export interface FactoryApprovedCheck {
+  id: string;
+  executable: string;
+  args: string[];
+  timeoutMs: number;
+}
+
+export interface FactoryConfiguredCheck extends FactoryApprovedCheck {
+  description: string;
+}
+
+export type FactoryCheckInput = Omit<FactoryConfiguredCheck, "id">;
+
 export interface FactoryGateEvidence {
   revision: string;
   results: { criterionId: string; status: "passed" | "failed" | "unavailable" }[];
@@ -85,6 +98,7 @@ export interface FactorySnapshot {
   tasks: FactoryTaskState[];
   workers?: FactoryWorkerProfile[];
   autoConfirmRequests?: boolean;
+  checks?: FactoryConfiguredCheck[];
 }
 
 type Attempt = { taskId: string; attemptId: string };
@@ -98,6 +112,8 @@ export type FactoryEvent =
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
   | { type: "worker.saved"; worker: FactoryWorkerProfile }
   | { type: "run.auto-confirm"; enabled: boolean }
+  | { type: "check.approved"; check: FactoryConfiguredCheck }
+  | { type: "check.removed"; checkId: string }
   | { type: "task.assigned"; taskId: string; workerId: string | null }
   | ({ type: "task.started"; workerId: string } & Attempt)
   | ({ type: "task.submitted"; revision: string } & Attempt)
@@ -273,6 +289,7 @@ export interface FactoryDesktopApi {
   commandFactoryRun(runId: string, command: FactoryDesktopCommand): Promise<FactoryDesktopCommandResult>;
   listFactoryChanges(runId: string): Promise<FactoryChangedFile[]>;
   getFactoryFileDiff(runId: string, attemptId: string, path: string): Promise<string>;
+  pickFactoryCheckExecutable(): Promise<string | null>;
   respondFactoryInteraction(runId: string, executionId: string, requestId: string, confirmed: boolean): Promise<FactoryRunView>;
   requestFactoryControl(runId: string, executionId: string, control: "pause" | "stop"): Promise<FactoryRunView>;
 }
@@ -281,6 +298,8 @@ export type FactoryDesktopCommand =
   | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop"; expectedSequence: number }
   | { kind: "owner-plan"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
+  | { kind: "approve-check"; expectedSequence: number; check: FactoryCheckInput }
+  | { kind: "remove-check"; expectedSequence: number; checkId: string }
   | { kind: "auto-confirm"; expectedSequence: number; enabled: boolean }
   | { kind: "save-worker"; expectedSequence: number; workerId?: string; worker: FactoryWorkerInput }
   | { kind: "assign-worker"; expectedSequence: number; taskId: string; workerId: string | null };

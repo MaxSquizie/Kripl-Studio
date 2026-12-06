@@ -91,6 +91,11 @@ export interface FactoryTaskState {
   retryFeedback?: string;
 }
 
+export interface FactoryPlanRevision {
+  request: string;
+  tasks: FactoryTaskDefinition[];
+}
+
 export interface FactorySnapshot {
   definition: FactoryDefinition;
   phase: FactoryPhase;
@@ -99,6 +104,7 @@ export interface FactorySnapshot {
   workers?: FactoryWorkerProfile[];
   autoConfirmRequests?: boolean;
   checks?: FactoryConfiguredCheck[];
+  pendingPlanRevision?: FactoryPlanRevision;
 }
 
 type Attempt = { taskId: string; attemptId: string };
@@ -110,6 +116,9 @@ export type FactoryEvent =
   | { type: "run.completed" }
   | { type: "run.recovered" }
   | { type: "tasks.added"; tasks: FactoryTaskDefinition[] }
+  | { type: "plan.revision-proposed"; proposal: FactoryPlanRevision }
+  | { type: "plan.revision-accepted" }
+  | { type: "plan.revision-discarded" }
   | { type: "worker.saved"; worker: FactoryWorkerProfile }
   | { type: "run.auto-confirm"; enabled: boolean }
   | { type: "check.approved"; check: FactoryConfiguredCheck }
@@ -265,7 +274,7 @@ export interface FactoryAgentActivity {
 
 export interface FactoryExecutionState {
   id: string;
-  kind: "plan" | "step" | "run";
+  kind: "plan" | "step" | "run" | "replan";
   startedAt: number;
   control?: "pause" | "stop";
   activity?: FactoryAgentActivity;
@@ -297,8 +306,8 @@ export interface FactoryDesktopApi {
 }
 
 export type FactoryDesktopCommand =
-  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop"; expectedSequence: number }
-  | { kind: "owner-plan"; expectedSequence: number; text: string }
+  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision"; expectedSequence: number }
+  | { kind: "owner-plan" | "replan" | "owner-revision"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
   | { kind: "approve-check"; expectedSequence: number; check: FactoryCheckInput }
   | { kind: "remove-check"; expectedSequence: number; checkId: string }

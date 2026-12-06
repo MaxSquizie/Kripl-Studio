@@ -56,6 +56,24 @@ function validateGraph(tasks: FactoryTaskDefinition[]): void {
   ensure(queue.length === tasks.length, "Task graph contains a cycle");
 }
 
+export function revisedTaskStates(state: FactorySnapshot, definitions: FactoryTaskDefinition[]): FactoryTaskState[] {
+  ensure(definitions.length > 0 && unique(definitions.map(task => task.id)), "Empty or duplicate plan revision");
+  ensure(!state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Cannot revise plan during an active attempt");
+  const tasks = structuredClone(state.tasks);
+  for (const definition of definitions) {
+    const index = tasks.findIndex(task => task.definition.id === definition.id);
+    if (index < 0) tasks.push({ definition, status: "queued", attempts: 0 });
+    else {
+      const current = tasks[index]!;
+      ensure(current.status === "queued" && current.attempts === 0, "Cannot change an attempted or finished task");
+      tasks[index] = { ...current, definition };
+    }
+  }
+  ensure(tasks.length <= 100, "Task limit exceeded");
+  validateGraph(tasks.map(task => task.definition));
+  return tasks;
+}
+
 function gatePassed(task: FactoryTaskState, evidence: FactoryGateEvidence, expected: string): boolean {
   ensure(revision(expected) && evidence.revision === expected, "Stale gate evidence");
   const ids = evidence.results.map(r => r.criterionId);
@@ -92,6 +110,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
   switch (event.type) {
     case "run.started":
       ensure(state.phase === "draft", "Factory already started");
+      ensure(!state.pendingPlanRevision, "Pending plan revision requires owner decision");
       state.phase = "running";
       return;
     case "run.paused":
@@ -100,6 +119,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       return;
     case "run.resumed":
       ensure(state.phase === "paused", "Factory is not paused");
+      ensure(!state.pendingPlanRevision, "Pending plan revision requires owner decision");
       state.phase = "running";
       return;
     case "run.recovered":
@@ -157,8 +177,22 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       state.workers = workers;
       return;
     }
+    case "plan.revision-proposed":
+      ensure(state.tasks.length > 0 && !state.pendingPlanRevision && nonempty(event.proposal.request) && event.proposal.request.length <= 32768, "Invalid or pending plan revision");
+      revisedTaskStates(state, event.proposal.tasks);
+      state.pendingPlanRevision = event.proposal;
+      return;
+    case "plan.revision-accepted":
+      ensure(state.pendingPlanRevision, "No pending plan revision");
+      state.tasks = revisedTaskStates(state, state.pendingPlanRevision.tasks);
+      delete state.pendingPlanRevision;
+      return;
+    case "plan.revision-discarded":
+      ensure(state.pendingPlanRevision, "No pending plan revision");
+      delete state.pendingPlanRevision;
+      return;
     case "tasks.added":
-      ensure(event.tasks.length > 0, "Empty task batch");
+      ensure(!state.pendingPlanRevision && event.tasks.length > 0, "Empty task batch or pending revision");
       validateGraph([...state.tasks.map(task => task.definition), ...event.tasks]);
       state.tasks.push(...event.tasks.map(definition => ({ definition, status: "queued" as const, attempts: 0 })));
       return;
@@ -173,7 +207,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     return;
   }
   if (event.type === "task.started") {
-    ensure(state.phase === "running" && ready(task, state.tasks), "Task cannot be dispatched");
+    ensure(!state.pendingPlanRevision && state.phase === "running" && ready(task, state.tasks), "Task cannot be dispatched");
     ensure(nonempty(event.attemptId) && nonempty(event.workerId) && !used.has(event.attemptId), "Invalid or reused attempt");
     ensure(!task.assignedWorkerId || task.assignedWorkerId === event.workerId, "Task assigned to another worker");
     task.attempts++;
@@ -260,7 +294,7 @@ export class FactoryTaskJournal {
   }
 
   dispatchable(): FactoryTaskDefinition[] {
-    if (this.state.phase !== "running") return [];
+    if (this.state.phase !== "running" || this.state.pendingPlanRevision) return [];
     return structuredClone(this.state.tasks.filter(task => ready(task, this.state.tasks)).map(task => task.definition));
   }
 

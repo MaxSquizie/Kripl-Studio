@@ -1,5 +1,5 @@
-import type { FactoryDefinition, FactoryRole, FactoryTaskDefinition, FactoryJudgeEvidence, FactoryGateEvidence, FactoryDocumentText, FactoryConfiguredCheck } from "@kripl/core";
-import { FactoryTaskJournal } from "./task-journal.js";
+import type { FactoryDefinition, FactoryRole, FactoryTaskDefinition, FactoryJudgeEvidence, FactoryGateEvidence, FactoryDocumentText, FactoryConfiguredCheck, FactorySnapshot } from "@kripl/core";
+import { FactoryTaskJournal, revisedTaskStates } from "./task-journal.js";
 
 export const FACTORY_ROLE_TEMPLATE_VERSION = 1;
 export const FACTORY_ROLE_TEMPLATES: Readonly<Record<FactoryRole, string>> = Object.freeze({
@@ -75,7 +75,7 @@ export function directorPrompt(definition: FactoryDefinition, approvedCheckIds: 
   ].join("\n\n");
 }
 
-export function parseFactoryPlan(text: string, definition: FactoryDefinition, approvedCheckIds: readonly string[]): FactoryTaskDefinition[] {
+export function parseFactoryPlan(text: string, definition: FactoryDefinition, approvedCheckIds: readonly string[], current?: FactorySnapshot): FactoryTaskDefinition[] {
   const root = parse(text);
   fields(root, ["tasks"]);
   const allowed = new Set(approvedCheckIds);
@@ -103,9 +103,20 @@ export function parseFactoryPlan(text: string, definition: FactoryDefinition, ap
       criteria, maxAttempts: task.maxAttempts
     };
   });
-  const journal = new FactoryTaskJournal(definition);
-  journal.append({ type: "tasks.added", tasks });
+  if (current) revisedTaskStates(current, tasks);
+  else {
+    const journal = new FactoryTaskJournal(definition);
+    journal.append({ type: "tasks.added", tasks });
+  }
   return tasks;
+}
+
+export function directorRevisionPrompt(snapshot: FactorySnapshot, request: string, revision: string, approvedCheckIds: readonly string[], documentContext: readonly FactoryDocumentText[], feedback?: string): string {
+  return [
+    directorPrompt(snapshot.definition, approvedCheckIds, feedback, documentContext, (snapshot.checks ?? []).map(({ id, description }) => ({ id, description }))),
+    "Revise the existing plan in response to the owner request. Return only new tasks and changed, never-started queued tasks using the same JSON schema. Keep IDs for edited tasks; do not remove tasks, change attempted tasks or weaken criteria to hide failures. Existing task IDs may be dependencies. The owner must approve the proposal before it takes effect.",
+    JSON.stringify({ request, revision, currentTasks: snapshot.tasks })
+  ].join("\n\n");
 }
 
 export function workerPrompt(definition: FactoryDefinition, task: FactoryTaskDefinition, revision: string, feedback?: string, documentContext: readonly FactoryDocumentText[] = []): string {

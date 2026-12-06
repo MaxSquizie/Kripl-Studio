@@ -7,7 +7,7 @@ import type { FactoryModelPool } from "./model-pool.js";
 import type { FactorySqliteStore } from "./sqlite-store.js";
 import type { FactoryDocumentStore } from "./document-store.js";
 import { factoryWorkers, DEFAULT_FACTORY_WORKER_ID } from "./task-journal.js";
-import { directorPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
+import { directorPrompt, directorRevisionPrompt, judgePrompt, parseFactoryPlan, parseJudgeVerdict, workerPrompt } from "./role-contracts.js";
 
 export type { FactoryRoleSettings, FactoryCoordinatorSettings } from "@kripl/core";
 
@@ -95,6 +95,53 @@ export class FactoryCoordinator {
     });
   }
 
+  proposeRevision(request: string): Promise<FactoryCoordinatorResult> {
+    return this.serial(async () => {
+      try {
+        const run = this.state();
+        ensure(run.snapshot.definition.autonomy !== "strict-plan", "Strict plan requires owner-supplied changes");
+        this.assertRevisionBoundary(run);
+        ensure(request.trim().length > 0 && request.length <= 32768, "Invalid revision request");
+        const revision = await this.assertHead();
+        const documentContext = await this.loadDocumentContext();
+        let feedback: string | undefined;
+        for (let attempt = 0; attempt <= this.settings.maxPlanRepairs; attempt++) {
+          const outcome = await this.inspectTurn("director", revision, directorRevisionPrompt(run.snapshot, request, revision, this.settings.approvedCheckIds, documentContext, feedback));
+          this.requireCompleted(outcome);
+          let tasks: FactoryTaskDefinition[];
+          try {
+            tasks = parseFactoryPlan(outcome.result.text, run.snapshot.definition, this.settings.approvedCheckIds, run.snapshot);
+          } catch {
+            feedback = "Output did not satisfy the revision constraints, approved checks or graph.";
+            continue;
+          }
+          this.append({ type: "plan.revision-proposed", proposal: { request, tasks } });
+          return this.result("progress");
+        }
+        return this.result("blocked", "Director did not produce a valid revision within the repair limit");
+      } catch (error) {
+        if (error instanceof Blocked) return this.result("blocked", error.message);
+        throw error;
+      }
+    });
+  }
+
+  proposeOwnerRevision(text: string): Promise<FactoryStoredRun> {
+    return this.serial(async () => {
+      const run = this.state();
+      this.assertRevisionBoundary(run);
+      await this.assertHead();
+      const tasks = parseFactoryPlan(text, run.snapshot.definition, this.settings.approvedCheckIds, run.snapshot);
+      return this.append({ type: "plan.revision-proposed", proposal: { request: "Owner plan revision", tasks } });
+    });
+  }
+
+  private assertRevisionBoundary(run: FactoryStoredRun): void {
+    ensure(["draft", "running", "paused"].includes(run.snapshot.phase) && run.snapshot.tasks.length > 0 &&
+      !run.snapshot.pendingPlanRevision && !run.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Plan is not at a revision boundary");
+    ensure(run.budget.reserved === 0 && run.budget.uncertain === 0, "Outstanding token usage requires reconciliation");
+  }
+
   submitOwnerPlan(text: string): Promise<FactoryStoredRun> {
     return this.serial(async () => {
       const run = this.state();
@@ -143,6 +190,7 @@ export class FactoryCoordinator {
     const run = this.state();
     if (run.snapshot.phase === "completed") return this.result("completed");
     if (run.snapshot.phase !== "running") return this.result("blocked", "Factory is not running");
+    if (run.snapshot.pendingPlanRevision) return this.result("blocked", "Pending plan revision requires owner decision");
     if (run.budget.uncertain > 0 || run.budget.reserved > 0) return this.result("blocked", "Outstanding token usage requires reconciliation");
     if (this.store.pendingIntegration(this.runId)) return this.result("blocked", "Pending Git integration requires reconciliation");
     if (run.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status))) return this.result("blocked", "Interrupted task requires host reconciliation");

@@ -2548,3 +2548,9 @@ button.factory-row:hover, .factory-row.selected { background: var(--bg-tinted); 
 .factory-check-editor input, .factory-check-editor textarea { color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--bg-overlay); border-radius: 2px; padding: 5px 7px; font: inherit; }
 .factory-check-path { display: flex; align-items: center; gap: 8px; }
 .factory-check-path > span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.factory-director-input { display: flex; align-items: flex-end; gap: 8px; padding: 8px 14px; border-top: 1px solid var(--bg-overlay); }
+.factory-director-input textarea { flex: 1; min-width: 0; resize: vertical; border: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: 13px; }
+.factory-revision { border-top: 1px solid var(--bg-overlay); padding-bottom: 8px; }
+.factory-revision > p { padding: 0 14px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.factory-revision > .factory-actions { padding: 4px 14px; }

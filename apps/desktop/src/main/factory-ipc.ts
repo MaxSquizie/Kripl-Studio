@@ -63,8 +63,12 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(typeof item.expectedSequence === "number" && Number.isSafeInteger(item.expectedSequence) && item.expectedSequence >= 0, "Invalid factory sequence");
   const expectedSequence = item.expectedSequence;
   switch (item.kind) {
-    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop":
+    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision":
       return { kind: item.kind, expectedSequence };
+    case "replan":
+      ensure(typeof item.text === "string" && item.text.trim().length > 0 && item.text.length <= 32768, "Invalid Director request");
+      return { kind: item.kind, expectedSequence, text: item.text };
+    case "owner-revision":
     case "owner-plan":
       ensure(typeof item.text === "string" && item.text.length <= 512 * 1024, "Invalid owner plan");
       return { kind: item.kind, expectedSequence, text: item.text };
@@ -237,6 +241,10 @@ export class FactoryDesktopService {
         ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
         const workspace = await this.catalog.openWorkspace(id);
         const snapshot = current.run.snapshot;
+        if (command.kind === "apply-revision" || command.kind === "discard-revision") {
+          this.store.append(id, command.expectedSequence, { type: command.kind === "apply-revision" ? "plan.revision-accepted" : "plan.revision-discarded" });
+          return { view: this.catalog.get(id) };
+        }
         if (command.kind === "approve-check") {
           ensure(snapshot.phase === "draft" && snapshot.tasks.length === 0, "Checks are immutable after planning");
           ensure(this.pickedExecutables.has(command.check.executable) && this.options.approveCheck, "Select an executable through the native picker");
@@ -285,13 +293,15 @@ export class FactoryDesktopService {
         const allowed = execution.checkExecutionAllowed?.() === true;
         const coordinatorSettings = { ...configuration.coordinator, approvedCheckIds: checks.map(check => check.id), maxParallelWorkers: snapshot.autoConfirmRequests === true ? configuration.coordinator.maxParallelWorkers ?? 1 : 1 };
         const coordinator = new FactoryCoordinator(id, this.store, workspace, new FactoryGateRunner(allowed ? checks : [], () => execution.checkExecutionAllowed?.() === true), models, turns, coordinatorSettings, this.documents);
-        if (command.kind === "owner-plan") {
+        if (command.kind === "owner-revision") {
+          await coordinator.proposeOwnerRevision(command.text);
+        } else if (command.kind === "owner-plan") {
           await coordinator.submitOwnerPlan(command.text);
         } else if (command.kind === "approve") {
           await coordinator.start(true);
         } else if (command.kind === "retry") {
           await coordinator.retry(command.taskId);
-        } else if (command.kind === "plan" || command.kind === "step" || command.kind === "run") {
+        } else if (command.kind === "plan" || command.kind === "step" || command.kind === "run" || command.kind === "replan") {
           const kind = command.kind;
           if (checks.length && !allowed) return { view: this.catalog.get(id), reason: "Command checks disabled by owner policy" };
           return await execution.withInference(async () => {
@@ -307,7 +317,7 @@ export class FactoryDesktopService {
                 if (planned.kind !== "progress") return { view: this.catalog.get(id), reason: "Automatic planning did not complete" };
                 if (this.store.get(id).snapshot.phase === "draft" && !live.control) await coordinator.start();
               }
-              const result = kind === "plan" ? await coordinator.proposePlan() : kind === "step" ? await coordinator.step() : await coordinator.runUntilBlocked(100, () => Boolean(live.control));
+              const result = command.kind === "replan" ? await coordinator.proposeRevision(command.text) : kind === "plan" ? await coordinator.proposePlan() : kind === "step" ? await coordinator.step() : await coordinator.runUntilBlocked(100, () => Boolean(live.control));
               if (live.control && !turns.hasUnconfirmedTermination && !this.store.pendingIntegration(id)) {
                 const state = this.store.get(id);
                 if ((state.snapshot.phase === "running" || (state.snapshot.phase === "draft" && live.control === "stop")) && !state.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status))) {

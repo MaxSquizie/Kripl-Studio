@@ -38,6 +38,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [ownerPlan, setOwnerPlan] = useState("");
+  const [directorRequest, setDirectorRequest] = useState("");
   const [workerEditor, setWorkerEditor] = useState<WorkerEditor | null>(null);
   const [checkEditor, setCheckEditor] = useState<CheckEditor | null>(null);
   const [busy, setBusy] = useState("");
@@ -72,6 +73,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     setView(null);
     setChanges([]);
     setWorkerFilter("");
+    setDirectorRequest("");
     setWorkerEditor(null);
     setCheckEditor(null);
     setDetail(null);
@@ -154,6 +156,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         setView(result.view);
         setReason(result.reason ?? "");
         if (kind === "owner-plan") setOwnerPlan("");
+        if ((kind === "replan" || kind === "owner-revision") && !result.reason) setDirectorRequest("");
         if (kind === "save-worker") setWorkerEditor(null);
         if (kind === "approve-check" && !result.reason) setCheckEditor(null);
       }
@@ -232,6 +235,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const activities = execution?.activities ?? (execution?.activity ? [execution.activity] : []);
   const activity = activities.find(item => item.role !== "worker");
   const disabled = Boolean(busy || execution || view?.recoveryRequired);
+  const pendingRevision = snapshot?.pendingPlanRevision;
   const editableChecks = Boolean(snapshot && phase === "draft" && !snapshot.tasks.length && !disabled);
   const workers = [...new Set(changes.map(change => change.workerId))];
   const roster = view?.workers ?? [];
@@ -288,9 +292,9 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
           {detail ? <button className="icon-button" title="Close detail" onClick={() => { detailVersion.current++; setDetail(null); }}>×</button> : snapshot && !creating && <div className="factory-actions">
             {(busy || execution) && <span className="factory-busy" title={execution?.control ? "Waiting for current task to finish" : undefined}>{execution?.control === "pause" ? "Pausing" : execution?.control === "stop" ? "Stopping" : execution?.kind === "run" ? "Running" : busy || execution?.kind}…</span>}
             {phase === "draft" && snapshot.tasks.length === 0 && snapshot.definition.autonomy !== "strict-plan" && <button disabled={disabled || Boolean(checkEditor)} onClick={() => command(snapshot.definition.autonomy === "autonomous" ? "run" : "plan")}>{snapshot.definition.autonomy === "autonomous" ? "Run" : "Plan"}</button>}
-            {phase === "draft" && snapshot.tasks.length > 0 && <button disabled={disabled} onClick={() => command("approve")}>Approve plan</button>}
-            {(phase === "running" || execution?.kind === "run") && <>{execution?.kind !== "run" && <button disabled={disabled} onClick={() => command("run")}>Run</button>}<button disabled={execution?.kind === "run" ? Boolean(execution.control) : disabled} title="Pause after current task" onClick={() => execution?.kind === "run" ? controlExecution("pause") : command("pause")}>Ⅱ</button></>}
-            {phase === "paused" && <button disabled={disabled} onClick={() => command("resume")}>Resume</button>}
+            {phase === "draft" && snapshot.tasks.length > 0 && <button disabled={disabled || Boolean(pendingRevision)} onClick={() => command("approve")}>Approve plan</button>}
+            {(phase === "running" || execution?.kind === "run") && <>{execution?.kind !== "run" && <button disabled={disabled || Boolean(pendingRevision)} onClick={() => command("run")}>Run</button>}<button disabled={execution?.kind === "run" ? Boolean(execution.control) : disabled} title="Pause after current task" onClick={() => execution?.kind === "run" ? controlExecution("pause") : command("pause")}>Ⅱ</button></>}
+            {phase === "paused" && <button disabled={disabled || Boolean(pendingRevision)} onClick={() => command("resume")}>Resume</button>}
             {phase && !["completed", "stopped"].includes(phase) && <button disabled={execution?.kind === "run" ? execution.control === "stop" : disabled} title="Stop fabric after current task" onClick={() => { if (window.confirm("Stop this fabric?")) { if (execution?.kind === "run") controlExecution("stop"); else command("stop"); } }}>■</button>}
           </div>}
         </header>
@@ -335,9 +339,19 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
                 {["held", "failed", "rejected"].includes(task.status) && task.attempts < task.definition.maxAttempts && phase === "running" && <button className="factory-text-action" disabled={disabled} onClick={() => command("retry", { taskId: task.definition.id })}>Retry</button>}
               </div>)}
             </section>
+            {pendingRevision && <section className="factory-revision">
+              <div className="factory-heading"><span>Proposed plan revision</span></div>
+              <p>{pendingRevision.request}</p>
+              {pendingRevision.tasks.map(task => <button key={task.id} className="factory-row" onClick={() => { detailVersion.current++; setDetail({ title: task.title, kind: "text", text: JSON.stringify(task, null, 2) }); }}><span>{snapshot.tasks.some(item => item.definition.id === task.id) ? "M" : "A"}</span><span>{task.title}</span></button>)}
+              <div className="factory-actions factory-form-actions"><button disabled={disabled} onClick={() => command("discard-revision")}>Discard</button><button className="factory-accent" disabled={disabled} onClick={() => command("apply-revision")}>Apply revision</button></div>
+            </section>}
             {phase === "draft" && snapshot.definition.autonomy === "strict-plan" && snapshot.tasks.length === 0 && <section className="factory-owner-plan"><label>Owner plan (JSON)<textarea rows={7} value={ownerPlan} onChange={event => setOwnerPlan(event.target.value)} /></label><button className="factory-text-action" disabled={disabled || !ownerPlan.trim()} onClick={() => command("owner-plan", { text: ownerPlan })}>Submit plan</button></section>}
           </div>
         ) : <div className="factory-empty"><p>{workspace?.gitRepository ? "Create or select a fabric." : "Open a Git project to use Factory."}</p></div>}
+        {snapshot && !creating && !detail && snapshot.tasks.length > 0 && phase !== "completed" && phase !== "stopped" && !pendingRevision && <form className="factory-director-input" onSubmit={event => { event.preventDefault(); command(snapshot.definition.autonomy === "strict-plan" ? "owner-revision" : "replan", { text: directorRequest }); }}>
+          <textarea aria-label="Revise plan" rows={2} placeholder={snapshot.definition.autonomy === "strict-plan" ? "Owner plan revision (JSON)" : "Ask Director to revise the plan…"} value={directorRequest} maxLength={snapshot.definition.autonomy === "strict-plan" ? 524288 : 32768} onChange={event => setDirectorRequest(event.target.value)} />
+          <button type="submit" className="factory-text-action" disabled={disabled || !directorRequest.trim()}>Revise</button>
+        </form>}
         {snapshot && view && !creating && !detail && <footer className="factory-resources" title={"Spent: " + view.run.budget.spent + " · Reserved: " + view.run.budget.reserved + " · Remaining: " + view.run.budget.remaining + " · Uncertain reservations: " + view.run.budget.uncertain}><span>{view.run.budget.spent.toLocaleString()} / {view.run.budget.limit.toLocaleString()} tokens</span><span className="factory-resource-track"><i style={{ width: Math.min(100, (view.run.budget.spent + view.run.budget.reserved) / view.run.budget.limit * 100) + "%" }}/></span>{view.run.budget.uncertain > 0 && <span className="factory-warning-inline">Usage unresolved</span>}<label className="factory-auto-confirm" title="Automatically allow workspace read/write requests within task scope; explicit denials and acceptance checks remain enforced. Keeps the computer awake during execution."><input type="checkbox" checked={snapshot.autoConfirmRequests === true} disabled={disabled || phase === "completed" || phase === "stopped"} onChange={event => { if (!event.target.checked || window.confirm("Allow routine workspace requests automatically for this fabric and keep the computer awake during execution? Explicit denials and acceptance checks still apply.")) command("auto-confirm", { enabled: event.target.checked }); }}/>Auto-confirm requests</label></footer>}
       </main>
 

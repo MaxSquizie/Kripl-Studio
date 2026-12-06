@@ -169,6 +169,9 @@ export class FactorySqliteStore {
       if (event.type === "run.started" || event.type === "run.resumed" || event.type === "task.started") {
         ensure(this.readBudget(runId).uncertain === 0, "Unreconciled token reservations");
       }
+      if (event.type === "plan.revision-proposed" || event.type === "plan.revision-accepted") {
+        ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");
+      }
       if (event.type === "run.completed") {
         ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");
       }
@@ -195,7 +198,7 @@ export class FactorySqliteStore {
     return this.transaction(() => {
       const run = this.readRun(runId);
       this.ensureNoIntegration(runId);
-      ensure(run.snapshot.phase === "running" || (run.snapshot.phase === "draft" && !reservation.attempt), "Factory is not running");
+      ensure(run.snapshot.phase === "running" || ((run.snapshot.phase === "draft" || run.snapshot.phase === "paused") && !reservation.attempt), "Factory is not running");
       ensure(run.budget.uncertain === 0, "Unreconciled token reservations");
       const attempt = reservation.attempt;
       if (attempt) {

@@ -5,6 +5,7 @@ import type { FactorySqliteStore } from "./store.ts";
 import type { AttemptWorkspace, GitWorkspaceHost, SealedCandidate } from "./git-workspace.ts";
 import type { GateRunner } from "./gate.ts";
 import type { EvidenceRecord, RoleName } from "./types.ts";
+import { DEFAULT_WORKER_ID, DEFAULT_WORKER_NAME } from "./types.ts";
 import type { FabricRunConfig, TaskNode, TaskState, TaskStatus } from "./types.ts";
 import type { FactoryEvent, FabricState } from "./journal.ts";
 import { DomainValidationError, validateDependencyGraph, validateTaskNode } from "./graph.ts";
@@ -30,6 +31,12 @@ export interface AgentTurnRequest {
   writeScope: readonly string[];
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
+  modelId?: string | undefined;
+}
+
+export interface DispatchWorker {
+  id: string;
+  name: string;
 }
 
 export interface AgentTurnResult {
@@ -62,6 +69,8 @@ export interface TaskStepResult {
   sequence: number;
   phase: AcceptancePhase;
   taskStatus: TaskStatus;
+  workerId: string;
+  workerName: string;
 }
 
 export interface TaskIntegrationResult {
@@ -545,6 +554,8 @@ export class FactoryCoordinator {
       throw new FactoryCoordinatorError(`run "${runId}" has no judge role configuration`);
     }
     const task = this.selectStepTask(state, taskId);
+    const dispatchWorker = this.resolveDispatchWorker(state, task);
+    const dispatchProfile = state.workers[dispatchWorker.id];
     const selectedTaskId = task.node.id;
     const attemptNo = task.attemptCount + 1;
     const attemptId = `${selectedTaskId}#${attemptNo}`;
@@ -572,7 +583,16 @@ export class FactoryCoordinator {
         ],
         sequence
       );
-      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+      return this.stepResult(
+        runId,
+        execution.executionId,
+        selectedTaskId,
+        attemptId,
+        attemptNo,
+        phase,
+        sequence,
+        dispatchWorker
+      );
     }
 
     try {
@@ -597,7 +617,16 @@ export class FactoryCoordinator {
         ],
         sequence
       );
-      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+      return this.stepResult(
+        runId,
+        execution.executionId,
+        selectedTaskId,
+        attemptId,
+        attemptNo,
+        phase,
+        sequence,
+        dispatchWorker
+      );
     }
 
     let workerTurn: AgentTurnResult;
@@ -605,9 +634,10 @@ export class FactoryCoordinator {
       workerTurn = await this.agentHost.runTurn({
         role: "worker",
         worktreePath: attempt.worktreePath,
-        prompt: this.workerPrompt(state, task),
+        prompt: this.workerPrompt(state, task, dispatchWorker),
         writeScope: [...task.node.writeScope],
-        timeoutMs: workerRole.timeoutMs
+        timeoutMs: workerRole.timeoutMs,
+        ...(dispatchProfile === undefined ? {} : { modelId: dispatchProfile.modelId })
       });
     } catch (error) {
       this.store.markReservationUncertain(runId, attemptId);
@@ -643,11 +673,29 @@ export class FactoryCoordinator {
         ],
         sequence
       );
-      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+      return this.stepResult(
+        runId,
+        execution.executionId,
+        selectedTaskId,
+        attemptId,
+        attemptNo,
+        phase,
+        sequence,
+        dispatchWorker
+      );
     }
     sequence = this.appendJournal(
       runId,
-      [{ kind: "candidate_sealed", taskId: selectedTaskId, attemptId, revision: sealed.revision, files: sealed.files }],
+      [
+        {
+          kind: "candidate_sealed",
+          taskId: selectedTaskId,
+          attemptId,
+          revision: sealed.revision,
+          files: sealed.files,
+          ...(dispatchProfile === undefined ? {} : { workerId: dispatchProfile.id })
+        }
+      ],
       sequence
     );
 
@@ -698,13 +746,31 @@ export class FactoryCoordinator {
         ],
         sequence
       );
-      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+      return this.stepResult(
+        runId,
+        execution.executionId,
+        selectedTaskId,
+        attemptId,
+        attemptNo,
+        phase,
+        sequence,
+        dispatchWorker
+      );
     }
     if (unavailableChecks.length > 0) {
       this.store.settleReservation(runId, attemptId, workerTokens);
       sequence = this.store.sequence(runId);
       const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
-      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+      return this.stepResult(
+        runId,
+        execution.executionId,
+        selectedTaskId,
+        attemptId,
+        attemptNo,
+        phase,
+        sequence,
+        dispatchWorker
+      );
     }
 
     let judgeTurn: AgentTurnResult;
@@ -750,7 +816,16 @@ export class FactoryCoordinator {
         ],
         sequence
       );
-      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+      return this.stepResult(
+        runId,
+        execution.executionId,
+        selectedTaskId,
+        attemptId,
+        attemptNo,
+        phase,
+        sequence,
+        dispatchWorker
+      );
     }
     sequence = this.appendJournal(
       runId,
@@ -784,10 +859,28 @@ export class FactoryCoordinator {
         ],
         sequence
       );
-      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+      return this.stepResult(
+        runId,
+        execution.executionId,
+        selectedTaskId,
+        attemptId,
+        attemptNo,
+        phase,
+        sequence,
+        dispatchWorker
+      );
     }
     const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
-    return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+    return this.stepResult(
+      runId,
+      execution.executionId,
+      selectedTaskId,
+      attemptId,
+      attemptNo,
+      phase,
+      sequence,
+      dispatchWorker
+    );
   }
 
   async integrateStep(
@@ -1080,7 +1173,8 @@ export class FactoryCoordinator {
     attemptId: string,
     attemptNo: number,
     phase: AcceptancePhase,
-    sequence: number
+    sequence: number,
+    worker: DispatchWorker
   ): TaskStepResult {
     const task = this.store.state(runId).tasks[taskId];
     return {
@@ -1091,8 +1185,71 @@ export class FactoryCoordinator {
       attemptNo,
       sequence,
       phase,
-      taskStatus: task === undefined ? "failed" : task.status
+      taskStatus: task === undefined ? "failed" : task.status,
+      workerId: worker.id,
+      workerName: worker.name
     };
+  }
+
+  private resolveDispatchWorker(state: FabricState, task: TaskState): DispatchWorker {
+    const assigned = state.assignments[task.node.id];
+    if (assigned !== undefined) {
+      const profile = state.workers[assigned];
+      if (profile === undefined || profile.role !== "worker") {
+        throw new FactoryCoordinatorError(
+          `worker assignment "${assigned}" of task "${task.node.id}" does not resolve to a worker profile; dispatch is blocked without substituting an identity`
+        );
+      }
+      return { id: profile.id, name: profile.name };
+    }
+    for (let attemptNo = task.attemptCount; attemptNo >= 1; attemptNo -= 1) {
+      const candidate = state.candidates[`${task.node.id}#${attemptNo}`];
+      if (candidate === undefined) {
+        continue;
+      }
+      if (candidate.workerId === DEFAULT_WORKER_ID) {
+        return { id: DEFAULT_WORKER_ID, name: DEFAULT_WORKER_NAME };
+      }
+      const prior = state.workers[candidate.workerId];
+      if (prior === undefined || prior.role !== "worker") {
+        throw new FactoryCoordinatorError(
+          `worker "${candidate.workerId}" attributed to a prior attempt of task "${task.node.id}" is unresolvable; dispatch is blocked without substituting an identity`
+        );
+      }
+      return { id: prior.id, name: prior.name };
+    }
+    const attributions = new Map<string, number>();
+    attributions.set(DEFAULT_WORKER_ID, 0);
+    for (const profile of Object.values(state.workers)) {
+      if (profile.role === "worker") {
+        attributions.set(profile.id, 0);
+      }
+    }
+    for (const candidate of Object.values(state.candidates)) {
+      const count = attributions.get(candidate.workerId);
+      if (count !== undefined) {
+        attributions.set(candidate.workerId, count + 1);
+      }
+    }
+    let selected = DEFAULT_WORKER_ID;
+    let selectedCount = Number.POSITIVE_INFINITY;
+    for (const id of [...attributions.keys()].sort()) {
+      const count = attributions.get(id) ?? 0;
+      if (count < selectedCount) {
+        selected = id;
+        selectedCount = count;
+      }
+    }
+    if (selected === DEFAULT_WORKER_ID) {
+      return { id: DEFAULT_WORKER_ID, name: DEFAULT_WORKER_NAME };
+    }
+    const profile = state.workers[selected];
+    if (profile === undefined || profile.role !== "worker") {
+      throw new FactoryCoordinatorError(
+        `rotated worker "${selected}" for task "${task.node.id}" does not resolve to a worker profile; dispatch is blocked without substituting an identity`
+      );
+    }
+    return { id: profile.id, name: profile.name };
   }
 
   private selectStepTask(state: FabricState, taskId: string | null): TaskState {
@@ -1154,7 +1311,7 @@ export class FactoryCoordinator {
       .join("; ");
   }
 
-  private workerPrompt(state: FabricState, task: TaskState): string {
+  private workerPrompt(state: FabricState, task: TaskState, worker: DispatchWorker): string {
     const lines = [
       `Objective: ${state.config === null ? "" : state.config.objective}`,
       `Task "${task.node.id}": ${task.node.title}`,
@@ -1162,6 +1319,10 @@ export class FactoryCoordinator {
       `Write scope: ${task.node.writeScope.join(", ")}`,
       `Verification criteria: ${this.checkDescriptions(state, task)}`
     ];
+    const profile = state.workers[worker.id];
+    if (profile !== undefined && profile.instructions !== null && profile.instructions.trim().length > 0) {
+      lines.push(`Worker specialization for "${profile.name}": ${profile.instructions}`);
+    }
     const feedback = this.rejectionFeedback(state, task.node.id);
     if (feedback.length > 0) {
       lines.push("Rejection feedback from earlier attempts:");

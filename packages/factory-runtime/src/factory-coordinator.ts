@@ -174,6 +174,13 @@ export interface OwnerPlanSubmission {
   sequence: number;
 }
 
+export interface OwnerPlanRevisionProposal {
+  runId: string;
+  executionId: string;
+  taskIds: string[];
+  sequence: number;
+}
+
 export interface PlanRevisionAcceptance {
   runId: string;
   executionId: string;
@@ -443,6 +450,60 @@ export class FactoryCoordinator {
     }
     validateDependencyGraph(tasks);
     const sequence = this.appendJournal(runId, [{ kind: "tasks_added", tasks }], expectedSequence);
+    return { runId, executionId, taskIds: tasks.map((task) => task.id), sequence };
+  }
+
+  proposeOwnerPlanRevision(
+    executionId: string,
+    runId: string,
+    plan: unknown,
+    expectedSequence: number
+  ): OwnerPlanRevisionProposal {
+    this.matchExecution(executionId);
+    requireNonEmptyString(runId, "run id");
+    const state = this.store.state(runId);
+    if (state.config === null) {
+      throw new FactoryCoordinatorError(`run "${runId}" has no created planning configuration`);
+    }
+    if (Object.keys(state.tasks).length === 0) {
+      throw new FactoryCoordinatorError(
+        `run "${runId}" carries no plan yet; submitOwnerPlan remains the once-only initial plan submission`
+      );
+    }
+    if (state.replanProposal !== null) {
+      throw new FactoryCoordinatorError(`run "${runId}" has a pending plan revision proposal`);
+    }
+    const tasks = this.parsePlan(plan);
+    const knownCheckIds = new Set(state.checks.map((check) => check.id));
+    const proposedIds = new Set<string>();
+    for (const task of tasks) {
+      if (proposedIds.has(task.id)) {
+        throw new DomainValidationError(`duplicate plan revision task id "${task.id}"`);
+      }
+      proposedIds.add(task.id);
+      const existing = state.tasks[task.id];
+      if (existing !== undefined) {
+        const hasCandidate = Object.values(state.candidates).some((candidate) => candidate.taskId === task.id);
+        if (
+          existing.status !== "queued" ||
+          existing.attemptCount > 0 ||
+          existing.currentAttemptId !== null ||
+          existing.lastAttemptId !== null ||
+          hasCandidate
+        ) {
+          throw new DomainValidationError(
+            `plan revision cannot change task "${task.id}"; attempted task IDs and contracts are immutable`
+          );
+        }
+      }
+      validateTaskNode(task, knownCheckIds);
+    }
+    const replacements = new Map(tasks.map((task) => [task.id, task]));
+    const merged = Object.values(state.tasks)
+      .map((taskState) => replacements.get(taskState.node.id) ?? taskState.node)
+      .concat(tasks.filter((task) => state.tasks[task.id] === undefined));
+    validateDependencyGraph(merged);
+    const sequence = this.appendJournal(runId, [{ kind: "replan_proposed", tasks }], expectedSequence);
     return { runId, executionId, taskIds: tasks.map((task) => task.id), sequence };
   }
 

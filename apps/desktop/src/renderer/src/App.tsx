@@ -2452,7 +2452,7 @@ export function App() {
   const sessionRail = useMemo(() => (
         <aside className="session-rail">
           <ModeSwitch mode={mode} onChange={setMode} />
-          {mode === "agent" ? (
+          <div className={"mode-pane" + (mode === "agent" ? "" : " mode-hidden")}>
           <CollapsibleDetails
             className="status-card session-card"
             bodyClassName="sessions-body"
@@ -2611,15 +2611,14 @@ export function App() {
               </>
             )}
           </CollapsibleDetails>
-          ) : (
-            <>
-              <FabricsPanel
-                selectedRunId={factorySelectedRunId}
-                onSelectRun={setFactorySelectedRunId}
-              />
-              <FactorySessionView runId={factorySelectedRunId} />
-            </>
-          )}
+          </div>
+          <div className={"mode-pane" + (mode === "agent" ? " mode-hidden" : "")}>
+            <FabricsPanel
+              selectedRunId={factorySelectedRunId}
+              onSelectRun={setFactorySelectedRunId}
+            />
+            <FactorySessionView runId={factorySelectedRunId} />
+          </div>
 
           <RecentProjectsCard
             projects={recentProjects}
@@ -2699,9 +2698,10 @@ export function App() {
       )}
 
       <div className="workspace">
-        {mode === "factory" ? (
+        <div className={"mode-pane" + (mode === "factory" ? "" : " mode-hidden")}>
           <FactoryColumn runId={factorySelectedRunId} models={probe.models.map((model) => model.id)} />
-        ) : (
+        </div>
+        <div className={"mode-pane" + (mode === "agent" ? "" : " mode-hidden")}>
         <WorkspaceSidebar
           workspace={workspace}
           entries={workspaceEntries}
@@ -2719,7 +2719,7 @@ export function App() {
           onOpenSettings={showSettingsAction}
           onShowShortcuts={showShortcutsAction}
         />
-        )}
+        </div>
 
         <main
           className="agent-column"
@@ -2750,10 +2750,7 @@ export function App() {
             </div>
           )}
 
-          {mode === "factory" ? (
-            <FactoryCenter runId={factorySelectedRunId} />
-          ) : (
-            <>
+          <div className={"mode-pane" + (mode === "agent" ? "" : " mode-hidden")}>
           <WorkspaceTabs
             tabs={workspaceTabs}
             activeView={workspaceView}
@@ -3037,8 +3034,10 @@ export function App() {
               onRevert={revertWorkspaceChangeAction}
             />
           )}
-            </>
-          )}
+          </div>
+          <div className={"mode-pane" + (mode === "factory" ? "" : " mode-hidden")}>
+            <FactoryCenter runId={factorySelectedRunId} />
+          </div>
         </main>
 
         {sessionRail}

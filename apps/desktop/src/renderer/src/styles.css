@@ -2463,6 +2463,14 @@ button {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--kripl-accent) 12%, transparent);
 }
 
+.mode-pane {
+  display: contents;
+}
+
+.mode-hidden {
+  display: none;
+}
+
 .mode-switch {
   position: relative;
   display: flex;

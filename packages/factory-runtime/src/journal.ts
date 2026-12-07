@@ -5,6 +5,8 @@ import type {
   EvidenceRecord,
   FabricRunConfig,
   IntegrationIntent,
+  JudgeReview,
+  JudgeVerdict,
   OwnerAcceptance,
   RoleSettings,
   TaskNode,
@@ -15,6 +17,7 @@ import {
   isNormalizedRelativePath,
   validateCheckDefinition,
   validateDependencyGraph,
+  validateJudgeReviewFields,
   validateRoleSettings,
   validateTaskNode
 } from "./graph.ts";
@@ -35,6 +38,7 @@ export interface FabricState {
   intents: Record<string, IntegrationIntent>;
   evidence: EvidenceRecord[];
   acceptances: Record<string, OwnerAcceptance>;
+  reviews: Record<string, JudgeReview>;
   replanProposal: TaskNode[] | null;
   tokenUsage: number;
   tokenOverrun: number;
@@ -58,6 +62,14 @@ export type FactoryEvent =
       outcome: EvidenceOutcome;
     }
   | { kind: "owner_acceptance_recorded"; taskId: string; attemptId: string; revision: string }
+  | {
+      kind: "judge_reviewed";
+      taskId: string;
+      attemptId: string;
+      revision: string;
+      verdict: JudgeVerdict;
+      findings: string[];
+    }
   | { kind: "integration_intent_recorded"; intent: IntegrationIntent }
   | { kind: "integration_completed"; taskId: string; attemptId: string; revision: string }
   | { kind: "task_failed"; taskId: string; attemptId: string; attemptNo: number; reason: string }
@@ -74,6 +86,7 @@ export function emptyFabricState(): FabricState {
     intents: {},
     evidence: [],
     acceptances: {},
+    reviews: {},
     replanProposal: null,
     tokenUsage: 0,
     tokenOverrun: 0
@@ -478,6 +491,34 @@ function applyOwnerAcceptanceRecorded(
   };
 }
 
+function applyJudgeReviewed(state: FabricState, event: Extract<FactoryEvent, { kind: "judge_reviewed" }>): void {
+  requireRun(state);
+  const task = requireTask(state, event.taskId);
+  assertCurrentAttempt(task, event.attemptId);
+  const candidate = state.candidates[event.attemptId];
+  if (!candidate) {
+    throw new FactoryJournalError(`no candidate sealed for attempt "${event.attemptId}"`);
+  }
+  if (event.revision !== candidate.revision) {
+    throw new FactoryJournalError(`judge review revision does not match the sealed candidate for "${event.attemptId}"`);
+  }
+  try {
+    validateJudgeReviewFields(event.verdict, event.findings);
+  } catch (error) {
+    throw new FactoryJournalError(error instanceof Error ? error.message : String(error));
+  }
+  if (state.reviews[event.attemptId]) {
+    throw new FactoryJournalError(`attempt "${event.attemptId}" has already been judge reviewed`);
+  }
+  state.reviews[event.attemptId] = {
+    taskId: task.node.id,
+    attemptId: event.attemptId,
+    revision: event.revision,
+    verdict: event.verdict,
+    findings: [...event.findings]
+  };
+}
+
 function applyIntegrationIntentRecorded(
   state: FabricState,
   event: Extract<FactoryEvent, { kind: "integration_intent_recorded" }>
@@ -635,6 +676,9 @@ export function applyEvent(state: FabricState, event: FactoryEvent): FabricState
       break;
     case "owner_acceptance_recorded":
       applyOwnerAcceptanceRecorded(next, event);
+      break;
+    case "judge_reviewed":
+      applyJudgeReviewed(next, event);
       break;
     case "integration_intent_recorded":
       applyIntegrationIntentRecorded(next, event);

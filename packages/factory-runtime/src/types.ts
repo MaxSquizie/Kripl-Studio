@@ -62,6 +62,16 @@ export interface IntegrationIntent {
 
 export type EvidenceOutcome = "passed" | "failed" | "unavailable";
 
+export type JudgeVerdict = "accept" | "reject";
+
+export interface JudgeReview {
+  taskId: string;
+  attemptId: string;
+  revision: string;
+  verdict: JudgeVerdict;
+  findings: string[];
+}
+
 export interface OwnerAcceptance {
   taskId: string;
   attemptId: string;

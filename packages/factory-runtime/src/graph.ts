@@ -1,7 +1,9 @@
-import type { CheckDefinition, RoleName, RoleSettings, TaskNode } from "./types.ts";
+import type { CheckDefinition, JudgeVerdict, RoleName, RoleSettings, TaskNode } from "./types.ts";
 import { ROLE_NAMES } from "./types.ts";
 
 export const MAX_TASK_ATTEMPTS = 10;
+
+export const MAX_REVIEW_FINDINGS = 64;
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 
@@ -101,6 +103,23 @@ export function validateTaskNode(task: TaskNode, knownCheckIds: ReadonlySet<stri
     throw new DomainValidationError(
       `task "${task.id}" maxAttempts must be between 1 and ${MAX_TASK_ATTEMPTS}`
     );
+  }
+}
+
+export function validateJudgeReviewFields(verdict: unknown, findings: unknown): asserts verdict is JudgeVerdict {
+  if (verdict !== "accept" && verdict !== "reject") {
+    throw new DomainValidationError("judge review verdict must be \"accept\" or \"reject\"");
+  }
+  if (!Array.isArray(findings)) {
+    throw new DomainValidationError("judge review findings must be an array");
+  }
+  if (findings.length > MAX_REVIEW_FINDINGS) {
+    throw new DomainValidationError(`judge review findings must not exceed ${MAX_REVIEW_FINDINGS} entries`);
+  }
+  for (const finding of findings) {
+    if (typeof finding !== "string") {
+      throw new DomainValidationError("judge review findings must contain only strings");
+    }
   }
 }
 

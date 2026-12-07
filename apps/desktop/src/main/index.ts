@@ -15,6 +15,7 @@ import { autoUpdater } from "electron-updater";
 import { appendFile, copyFile, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { reconfigureAdmission, runAdmitted } from "./admission.js";
 import { BrowserRuntime } from "./browser-runtime.js";
 import { ToolBridgeServer } from "./tool-bridge.js";
 
@@ -384,24 +385,28 @@ async function generateSessionTitle(
   firstMessage: string
 ): Promise<string | undefined> {
   try {
-    const response = await fetch(`${model.endpoint}/chat/completions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: model.modelId,
-        max_tokens: 24,
-        temperature: 0,
-        messages: [
-          {
-            role: "user",
-            content:
-              "Create a very short topic title (maximum 5 words) for a coding chat that starts with this request. Reply with the title only, without quotes or punctuation at the end.\n\nRequest:\n" +
-              firstMessage.slice(0, 600)
-          }
-        ]
-      }),
-      signal: AbortSignal.timeout(15_000)
-    });
+    const response = await runAdmitted(
+      model.modelId,
+      () =>
+        fetch(`${model.endpoint}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: model.modelId,
+            max_tokens: 24,
+            temperature: 0,
+            messages: [
+              {
+                role: "user",
+                content:
+                  "Create a very short topic title (maximum 5 words) for a coding chat that starts with this request. Reply with the title only, without quotes or punctuation at the end.\n\nRequest:\n" +
+                  firstMessage.slice(0, 600)
+              }
+            ]
+          }),
+          signal: AbortSignal.timeout(15_000)
+        })
+    );
     if (!response.ok) return undefined;
     const payload = (await response.json()) as {
       choices?: Array<{ message?: { content?: unknown } }>;
@@ -1467,6 +1472,7 @@ function registerIpc(): void {
         throw new Error("Open a workspace before starting the agent.");
       }
       const localModel = await validateLocalModel(request.endpoint, request.modelId);
+      reconfigureAdmission(localModel.endpoint, localModel.modelId);
       const sessionPath = await validatedSessionPath(workspace.path, request.sessionPath);
 
       // A running agent keeps working in the background unless we are
@@ -1627,7 +1633,11 @@ function registerIpc(): void {
         text: message,
         ...(workspace?.path ? { workspacePath: workspace.path } : {})
       });
-      await activeAgent.send({ text: message });
+      const agent = activeAgent;
+      await runAdmitted(
+        activeAgentModel?.modelId ?? "",
+        () => agent.send({ text: message })
+      );
       return { ok: true };
     } catch (error) {
       return actionError(error);

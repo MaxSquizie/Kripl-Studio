@@ -20,6 +20,7 @@ export type FactoryAgentRole = (typeof FACTORY_AGENT_ROLES)[number];
 export interface FactoryAgentTurnUsage {
   inputTokens?: number;
   outputTokens?: number;
+  contextTokens?: number;
 }
 
 export interface FactoryAgentTurnRequest {
@@ -260,6 +261,9 @@ function collectUsage(usage: FactoryAgentTurnUsage, message: JsonRecord): void {
   }
   if (typeof record.output === "number" && Number.isFinite(record.output)) {
     usage.outputTokens = (usage.outputTokens ?? 0) + Math.max(0, Math.floor(record.output));
+  }
+  if (typeof record.input === "number" && Number.isFinite(record.input)) {
+    usage.contextTokens = Math.max(0, Math.floor(record.input));
   }
 }
 

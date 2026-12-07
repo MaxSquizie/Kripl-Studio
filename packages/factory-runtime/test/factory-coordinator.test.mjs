@@ -641,3 +641,260 @@ test("runStep", async () => {
     await disposeFixture(fixture);
   }
 });
+
+const MANUAL_PROOF = {
+  id: "manual-proof",
+  description: "Owner inspects the sealed artifact manually",
+  kind: "manual"
+};
+
+function registerUnitTests(gate) {
+  gate.registerCommand({
+    id: UNIT_TESTS.id,
+    description: UNIT_TESTS.description,
+    argv: UNIT_TESTS.argv,
+    timeoutMs: UNIT_TESTS.timeoutMs
+  });
+}
+
+class CompletingAgentHost {
+  constructor() {
+    this.calls = [];
+    this.disposed = false;
+    this.artifactCount = 0;
+  }
+
+  async runTurn(request) {
+    if (this.disposed) {
+      throw new Error("the scripted agent-turn host is disposed");
+    }
+    this.calls.push(request);
+    if (request.role === "worker") {
+      this.artifactCount += 1;
+      const scope = request.writeScope[0].replace(/[\\/]+$/g, "");
+      const directory = join(request.worktreePath, ...scope.split("/"));
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        join(directory, `artifact-${this.artifactCount}.txt`),
+        `worker artifact ${this.artifactCount}\n`
+      );
+    }
+    const response =
+      request.role === "judge"
+        ? JSON.stringify({ role: "judge", verdict: "accept", findings: [] })
+        : `worker response ${this.artifactCount}`;
+    return { role: request.role, turnSessionId: null, response, usage: { inputTokens: 120, outputTokens: 80 } };
+  }
+
+  async dispose() {
+    this.disposed = true;
+  }
+}
+
+const JUDGE_ACCEPT = JSON.stringify({ role: "judge", verdict: "accept", findings: [] });
+
+test("runContinuousBoundedStepLimit", async () => {
+  const fixture = await createFixture("continuous-bound");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-continuous-bound";
+    seedRunDraft(store, fixture, runId);
+    registerUnitTests(gate);
+    const agentHost = new CompletingAgentHost();
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    coordinator.startExecution("exec-continuous");
+    const initiation = coordinator.initiatePlanning("exec-continuous", runId, "strict-plan", 0);
+    const submission = coordinator.submitOwnerPlan(
+      "exec-continuous",
+      runId,
+      directorPlan([taskNode("t1"), taskNode("t2"), taskNode("t3")]),
+      initiation.sequence
+    );
+    assert.deepEqual(submission.taskIds, ["t1", "t2", "t3"]);
+
+    const result = await coordinator.runContinuous("exec-continuous", runId, 2);
+    assert.equal(result.runId, runId);
+    assert.equal(result.executionId, "exec-continuous");
+    assert.equal(result.stopReason, "bound_reached");
+    assert.equal(result.detail, null);
+    assert.equal(result.stoppedTaskId, null);
+    assert.equal(result.stepsExecuted, 2);
+    assert.deepEqual(result.steps.map((step) => step.taskId), ["t1", "t2"]);
+    assert.deepEqual(result.steps.map((step) => step.phase), ["integration_ready", "integration_ready"]);
+    assert.equal(result.sequence, store.sequence(runId));
+
+    const state = store.state(runId);
+    assert.equal(state.tasks.t1.status, "integrated");
+    assert.equal(state.tasks.t2.status, "integrated");
+    assert.equal(state.tasks.t3.status, "queued");
+    assert.ok((await workspace.resultRevision()) !== null);
+    assert.equal(agentHost.calls.length, 4);
+
+    await assert.rejects(
+      () => coordinator.runContinuous("exec-continuous", runId, 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /step bound must be a positive integer/.test(error.message)
+    );
+    await assert.rejects(
+      () => coordinator.runContinuous("exec-continuous", runId, 1.5),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /step bound must be a positive integer/.test(error.message)
+    );
+  } finally {
+    await disposeFixture(fixture);
+  }
+});
+
+test("pauseResumeStopControl", async () => {
+  const fixture = await createFixture("control");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-control";
+    seedRunDraft(store, fixture, runId);
+    registerUnitTests(gate);
+    const agentHost = new SteppingAgentHost("t1", ["worker response for the control run", JUDGE_ACCEPT]);
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    assert.throws(
+      () => coordinator.requestControl("exec-control", "pause"),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /no execution is active for this coordinator/.test(error.message)
+    );
+
+    coordinator.startExecution("exec-control");
+    const initiation = coordinator.initiatePlanning("exec-control", runId, "strict-plan", 0);
+    const submission = coordinator.submitOwnerPlan(
+      "exec-control",
+      runId,
+      directorPlan([taskNode("t1")]),
+      initiation.sequence
+    );
+
+    assert.throws(
+      () => coordinator.requestControl("exec-control-foreign", "pause"),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /execution "exec-control-foreign" does not match the active execution "exec-control"/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.requestControl("exec-control", "resume-early"),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /unknown execution control request "resume-early"/.test(error.message)
+    );
+
+    const paused = coordinator.requestControl("exec-control", "pause");
+    assert.equal(paused.executionId, "exec-control");
+
+    await assert.rejects(
+      () => coordinator.runStep("exec-control", runId, "t1", store.sequence(runId)),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /execution "exec-control" is pause; a new step cannot start at this boundary/.test(error.message)
+    );
+
+    coordinator.requestControl("exec-control", "resume");
+
+    await assert.rejects(
+      () => coordinator.runStep("exec-control", runId, "t1", initiation.sequence),
+      (error) =>
+        error instanceof StaleSequenceError &&
+        error.currentSequence === submission.sequence &&
+        /stale journal sequence/.test(error.message)
+    );
+
+    const step = await coordinator.runStep("exec-control", runId, "t1", store.sequence(runId));
+    assert.equal(step.attemptId, "t1#1");
+    assert.equal(step.phase, "integration_ready");
+    assert.equal(step.taskStatus, "in_progress");
+
+    coordinator.requestControl("exec-control", "stop");
+
+    await assert.rejects(
+      () => coordinator.runStep("exec-control", runId, null, store.sequence(runId)),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /execution "exec-control" is stop; a new step cannot start at this boundary/.test(error.message)
+    );
+  } finally {
+    await disposeFixture(fixture);
+  }
+});
+
+test("manualProofHoldsAcceptance", async () => {
+  const fixture = await createFixture("hold");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-acceptance-hold";
+    store.createRunDraft({
+      id: runId,
+      name: `Fabric ${runId}`,
+      objective: "Prove the manual acceptance hold behavior",
+      totalTokenBudget: 100000,
+      maxSteps: 20,
+      workspaceRoot: join(fixture.root, "private"),
+      repositoryPath: fixture.workspace.repositoryPath,
+      resultRef: RESULT_REF,
+      roles: BASE_ROLES,
+      checks: [UNIT_TESTS, MANUAL_PROOF]
+    });
+    registerUnitTests(gate);
+    const agentHost = new SteppingAgentHost("t1", ["worker response for the held task", JUDGE_ACCEPT]);
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    coordinator.startExecution("exec-hold");
+    const initiation = coordinator.initiatePlanning("exec-hold", runId, "strict-plan", 0);
+    const submission = coordinator.submitOwnerPlan(
+      "exec-hold",
+      runId,
+      directorPlan([taskNode("t1", { checkIds: ["unit-tests", "manual-proof"] })]),
+      initiation.sequence
+    );
+    assert.deepEqual(submission.taskIds, ["t1"]);
+
+    const held = await coordinator.runContinuous("exec-hold", runId);
+    assert.equal(held.runId, runId);
+    assert.equal(held.executionId, "exec-hold");
+    assert.equal(held.stopReason, "acceptance_hold");
+    assert.equal(held.stepsExecuted, 1);
+    assert.equal(held.stoppedTaskId, "t1");
+    assert.equal(held.steps[0].attemptId, "t1#1");
+    assert.equal(held.steps[0].phase, "acceptance_hold");
+    assert.equal(held.steps[0].taskStatus, "in_progress");
+    assert.equal(held.sequence, store.sequence(runId));
+
+    assert.equal(coordinator.acceptancePhase(runId, "t1"), "acceptance_hold");
+    assert.notEqual(coordinator.acceptancePhase(runId, "t1"), "integration_ready");
+
+    const state = store.state(runId);
+    assert.equal(state.tasks.t1.status, "in_progress");
+    assert.ok(
+      state.evidence.some(
+        (record) =>
+          record.attemptId === "t1#1" &&
+          record.checkId === "unit-tests" &&
+          record.outcome === "passed"
+      )
+    );
+    assert.equal(state.reviews["t1#1"].verdict, "accept");
+    assert.equal(coordinator.pendingIntegration(runId, "t1"), null);
+
+    const acceptance = coordinator.recordOwnerAcceptance("exec-hold", runId, "t1", store.sequence(runId));
+    assert.equal(acceptance.attemptId, "t1#1");
+    assert.equal(acceptance.revision, state.candidates["t1#1"].revision);
+    assert.equal(coordinator.acceptancePhase(runId, "t1"), "integration_ready");
+    assert.notEqual(coordinator.pendingIntegration(runId, "t1"), null);
+
+    const resumed = await coordinator.runContinuous("exec-hold", runId);
+    assert.equal(resumed.stopReason, "completed");
+    assert.equal(resumed.stepsExecuted, 0);
+    assert.equal(store.state(runId).tasks.t1.status, "integrated");
+    assert.ok((await workspace.resultRevision()) !== null);
+  } finally {
+    await disposeFixture(fixture);
+  }
+});

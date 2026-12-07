@@ -14,7 +14,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:acceptance": "node --test test/acceptance.test.mjs"
   },
   "dependencies": {
     "@kripl/core": "0.0.1"

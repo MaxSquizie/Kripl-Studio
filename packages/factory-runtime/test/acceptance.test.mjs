@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FactoryJournal, replayJournal } from "../dist/index.js";
+import { FactoryJournal, replayJournal } from "../src/journal.ts";
 
 const RUN_CREATED = {
   kind: "run_created",

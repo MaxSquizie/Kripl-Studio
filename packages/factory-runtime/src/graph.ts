@@ -1,5 +1,5 @@
-import type { CheckDefinition, RoleName, RoleSettings, TaskNode } from "./types.js";
-import { ROLE_NAMES } from "./types.js";
+import type { CheckDefinition, RoleName, RoleSettings, TaskNode } from "./types.ts";
+import { ROLE_NAMES } from "./types.ts";
 
 export const MAX_TASK_ATTEMPTS = 10;
 

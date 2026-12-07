@@ -9,7 +9,7 @@ import type {
   RoleSettings,
   TaskNode,
   TaskState
-} from "./types.js";
+} from "./types.ts";
 import {
   DomainValidationError,
   isNormalizedRelativePath,
@@ -17,7 +17,7 @@ import {
   validateDependencyGraph,
   validateRoleSettings,
   validateTaskNode
-} from "./graph.js";
+} from "./graph.ts";
 
 export class FactoryJournalError extends DomainValidationError {
   constructor(message: string) {

@@ -4,7 +4,7 @@ import { StaleSequenceError } from "./store.ts";
 import type { FactorySqliteStore } from "./store.ts";
 import type { AttemptWorkspace, GitWorkspaceHost, SealedCandidate } from "./git-workspace.ts";
 import type { GateRunner } from "./gate.ts";
-import type { RoleName } from "./types.ts";
+import type { EvidenceRecord, RoleName } from "./types.ts";
 import type { FabricRunConfig, TaskNode, TaskState, TaskStatus } from "./types.ts";
 import type { FactoryEvent, FabricState } from "./journal.ts";
 import { DomainValidationError, validateDependencyGraph, validateTaskNode } from "./graph.ts";
@@ -62,6 +62,17 @@ export interface TaskStepResult {
   sequence: number;
   phase: AcceptancePhase;
   taskStatus: TaskStatus;
+}
+
+export interface TaskIntegrationResult {
+  runId: string;
+  executionId: string;
+  taskId: string;
+  attemptId: string;
+  targetRevision: string;
+  previousRevision: string;
+  observedRevision: string;
+  sequence: number;
 }
 
 function errorMessage(error: unknown): string {
@@ -687,6 +698,155 @@ export class FactoryCoordinator {
     }
     const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
     return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+  }
+
+  async integrateStep(
+    executionId: string,
+    runId: string,
+    taskId: string,
+    expectedSequence: number
+  ): Promise<TaskIntegrationResult> {
+    const execution = this.matchExecution(executionId);
+    const decision = this.observeBoundary(executionId);
+    if (decision !== "continue") {
+      throw new FactoryCoordinatorError(
+        `execution "${executionId}" is ${decision}; integration cannot start at this boundary`
+      );
+    }
+    requireNonEmptyString(runId, "run id");
+    requireNonEmptyString(taskId, "task id");
+    const entry = this.store.listRuns().find((candidate) => candidate.id === runId);
+    if (entry === undefined) {
+      throw new FactoryCoordinatorError(`unknown run "${runId}"`);
+    }
+    if (entry.interrupted) {
+      throw new FactoryCoordinatorError(
+        `run "${runId}" is flagged interrupted and requires explicit host recovery before integration`
+      );
+    }
+    this.assertSequence(runId, expectedSequence);
+    const state = this.store.state(runId);
+    if (state.config === null) {
+      throw new FactoryCoordinatorError(`run "${runId}" has no created planning configuration`);
+    }
+    if (state.replanProposal !== null) {
+      throw new FactoryCoordinatorError(`integration is blocked while a plan revision proposal is pending`);
+    }
+    if (this.store.listPendingIntents(runId).length > 0) {
+      throw new FactoryCoordinatorError(
+        `an integration intent is pending for run "${runId}" until it is reconciled`
+      );
+    }
+    const uncertain = this.store.listReservations(runId).find((record) => record.status === "uncertain");
+    if (uncertain !== undefined) {
+      throw new FactoryCoordinatorError(
+        `reservation "${uncertain.attemptId}" is uncertain and blocks new work until reconciled`
+      );
+    }
+    const step = this.integrationStep(state, taskId);
+    if (step === null) {
+      throw new FactoryCoordinatorError(
+        `task "${taskId}" is not integration-ready; only an in-progress attempt at integration_ready with a journaled intent-free state can integrate`
+      );
+    }
+    const task = state.tasks[step.taskId];
+    if (task === undefined) {
+      throw new FactoryCoordinatorError(`unknown task "${step.taskId}"`);
+    }
+
+    const observedBefore = await this.workspace.resultRevision();
+    const previousRevision = observedBefore ?? "";
+    const preparation = await this.workspace.prepareIntegration(step.candidateRevision);
+    if (preparation.kind === "conflict") {
+      throw new FactoryCoordinatorError(
+        `integration of task "${step.taskId}" conflicts with the current result ref at ${preparation.conflicts.join(", ")}; no intent was recorded and the candidate is not promoted`
+      );
+    }
+    const targetRevision = preparation.revision;
+
+    this.store.recordIntegrationIntent(
+      runId,
+      { taskId: step.taskId, attemptId: step.attemptId, candidateRevision: targetRevision, previousRevision },
+      expectedSequence
+    );
+
+    const commandCheckIds = task.node.checkIds.filter((checkId) => {
+      const check = state.checks.find((definition) => definition.id === checkId);
+      return check !== undefined && check.kind === "command";
+    });
+    let evidence: EvidenceRecord[] = [];
+    if (commandCheckIds.length > 0) {
+      if (targetRevision === step.candidateRevision) {
+        evidence = state.evidence.filter(
+          (record) =>
+            record.attemptId === step.attemptId &&
+            record.outcome === "passed" &&
+            commandCheckIds.includes(record.checkId)
+        );
+        const covered = commandCheckIds.every((checkId) =>
+          evidence.some((record) => record.checkId === checkId)
+        );
+        if (!covered) {
+          throw new FactoryCoordinatorError(
+            `task "${step.taskId}" lacks passed command evidence on the integration revision; the intent remains pending for explicit host reconciliation`
+          );
+        }
+      } else {
+        const results = await this.gate.runAll(
+          commandCheckIds.map((checkId) => ({
+            taskId: step.taskId,
+            attemptId: step.attemptId,
+            checkId,
+            revision: targetRevision
+          }))
+        );
+        const blocking = results.filter((result) => result.outcome !== "passed");
+        if (blocking.length > 0) {
+          throw new FactoryCoordinatorError(
+            `integration verification of task "${step.taskId}" on the integrated revision "${targetRevision}" is not passed: ${blocking
+              .map((result) => `"${result.checkId}" ${result.outcome}`)
+              .join(", ")}; the intent remains pending for explicit host reconciliation`
+          );
+        }
+        evidence = results;
+      }
+    }
+
+    try {
+      await this.workspace.promote(
+        targetRevision,
+        previousRevision.length === 0 ? null : previousRevision,
+        evidence
+      );
+    } catch (error) {
+      throw new FactoryCoordinatorError(
+        `promotion of task "${step.taskId}" to "${targetRevision}" failed; the integration intent remains pending and dispatch stays blocked until explicit host reconciliation: ${errorMessage(error)}`
+      );
+    }
+
+    const observedRevision = await this.workspace.resultRevision();
+    if (observedRevision === null) {
+      throw new FactoryCoordinatorError(
+        `the result ref could not be observed after promoting task "${step.taskId}"; the integration intent remains pending for explicit host reconciliation`
+      );
+    }
+    this.store.observeIntegrationRef(runId, step.taskId, observedRevision);
+    const reconciliation = this.store.reconcileIntegration(runId, step.taskId);
+    if (reconciliation !== "integrated") {
+      throw new FactoryCoordinatorError(
+        `integration of task "${step.taskId}" is held: the observed ref "${observedRevision}" did not advance to the integrated revision "${targetRevision}"; dispatch stays blocked until explicit host reconciliation`
+      );
+    }
+    return {
+      runId,
+      executionId: execution.executionId,
+      taskId: step.taskId,
+      attemptId: step.attemptId,
+      targetRevision,
+      previousRevision,
+      observedRevision,
+      sequence: this.store.sequence(runId)
+    };
   }
 
   private stepResult(

@@ -1,0 +1,1 @@
+Tool-surface re-probed once: observed tools [read, ls, write, edit]; no process-execution tool is present, consistent with the committed blocker record at packages/factory-runtime/test/execution-evidence/blocker.md.

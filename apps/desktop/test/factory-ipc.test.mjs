@@ -189,6 +189,13 @@ test("desktop commands use the configured host, enforce sequence and hold unavai
   assert.equal(service.get(id).execution, undefined);
   assert.equal(executed.view.run.snapshot.tasks[0].status, "held");
   assert.equal(executed.view.run.budget.spent, 20);
+  const updated = await command("update-budget", { budget: { limits: { totalTokens: 2000 }, criticTokenBudget: null } });
+  assert.equal(updated.view.run.budget.spent, 20);
+  assert.equal(updated.view.run.budget.limit, 2000);
+  assert.deepEqual(updated.view.run.snapshot.tasks, executed.view.run.snapshot.tasks);
+  const unlimited = await command("update-budget", { budget: { limits: { totalTokens: null }, criticTokenBudget: null } });
+  assert.equal(unlimited.view.run.budget.remaining, null);
+  assert.equal(unlimited.view.run.budget.spent, 20);
   const changes = await service.listChanges(id);
   assert.equal(changes.length, 1);
   assert.equal(changes[0].path, "result.txt");

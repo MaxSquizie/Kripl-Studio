@@ -1,4 +1,4 @@
-import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState, AgentInteractionRequest, FactoryCheckInput, FactoryConfiguredCheck } from "@kripl/core";
+import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState, AgentInteractionRequest, FactoryCheckInput, FactoryConfiguredCheck, FactoryBudgetSettings } from "@kripl/core";
 import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, unlink } from "node:fs/promises";
@@ -77,6 +77,16 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
     case "approve-candidate":
       ensure(typeof item.revision === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(item.revision), "Invalid candidate revision");
       return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId), attemptId: identifier(item.attemptId), revision: item.revision };
+    case "update-budget": {
+      ensure(item.budget && typeof item.budget === "object" && !Array.isArray(item.budget), "Invalid budget settings");
+      const budget = item.budget as Record<string, unknown>;
+      ensure(budget.limits && typeof budget.limits === "object" && !Array.isArray(budget.limits), "Invalid token limits");
+      const limits = budget.limits as Record<string, unknown>;
+      const valid = (value: unknown) => value === null || typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 1_000_000_000_000;
+      ensure(valid(limits.totalTokens) && (limits.perTaskTokens === undefined || limits.perTaskTokens !== null && valid(limits.perTaskTokens)) && valid(budget.criticTokenBudget), "Invalid token limits");
+      const parsed = { limits: { totalTokens: limits.totalTokens, ...(limits.perTaskTokens === undefined ? {} : { perTaskTokens: limits.perTaskTokens }) }, criticTokenBudget: budget.criticTokenBudget } as FactoryBudgetSettings;
+      return { kind: item.kind, expectedSequence, budget: parsed };
+    }
     case "retry":
       return { kind: item.kind, expectedSequence, taskId: identifier(item.taskId) };
     case "approve-check":
@@ -257,6 +267,10 @@ export class FactoryDesktopService {
         const fullAuto = snapshot.autoConfirmRequests === true && snapshot.autonomousAcceptance === true;
         if (fullAuto && current.run.budget.uncertain > 0 && ["run", "step", "retry", "resume", "plan", "replan"].includes(command.kind)) {
           this.store.settleIdleUncertainEstimates(id);
+        }
+        if (command.kind === "update-budget") {
+          this.store.updateBudget(id, command.expectedSequence, command.budget);
+          return { view: this.catalog.get(id) };
         }
         if (command.kind === "enable-critic") {
           this.store.enableCritic(id, command.expectedSequence);

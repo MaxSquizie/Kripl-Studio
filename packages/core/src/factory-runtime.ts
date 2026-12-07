@@ -225,6 +225,7 @@ export type FactoryEvent =
   | { type: "run.completed" }
   | { type: "run.recovered" }
   | { type: "run.critic-enabled" }
+  | { type: "budget.changed"; previous: FactoryBudgetSettings; next: FactoryBudgetSettings }
   | { type: "critic.started"; stage: FactoryCriticStage }
   | { type: "critic.audited"; audit: FactoryCriticAudit }
   | { type: "critic.probe-recorded"; revision: string; planKey: string; probe: FactoryCriticProbeEvidence }
@@ -296,9 +297,27 @@ export interface FactoryModelLease {
   model: FactoryModelProfile;
 }
 
+export const FACTORY_MAX_TOKEN_LIMIT = 1_000_000_000_000;
+
+export function factoryAllowsUnlimitedBudget(models: readonly FactoryModelProfile[]): boolean {
+  return models.length > 0 && models.every(({ connection }) => {
+    try {
+      const url = new URL(connection.endpoint);
+      return (connection.server === undefined || connection.server === "lm-studio" || connection.server === "unsloth") &&
+        (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname.toLowerCase().replace(/\.$/, ""));
+    } catch { return false; }
+  });
+}
+
 export interface FactoryBudgetLimits {
-  totalTokens: number;
+  totalTokens: number | null;
   perTaskTokens?: number;
+}
+
+export interface FactoryBudgetSettings {
+  limits: FactoryBudgetLimits;
+  criticTokenBudget: number | null;
 }
 
 export interface FactoryTokenReservation {
@@ -309,14 +328,14 @@ export interface FactoryTokenReservation {
 }
 
 export interface FactoryBudgetSnapshot {
-  limit: number;
+  limit: number | null;
   spent: number;
   estimated?: number;
   criticSpent?: number;
   criticReserved?: number;
   reserved: number;
   uncertain: number;
-  remaining: number;
+  remaining: number | null;
 }
 
 export interface FactoryStoredRun {
@@ -450,6 +469,7 @@ export type FactoryDesktopCommand =
   | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning" | "delete" | "enable-critic"; expectedSequence: number }
   | { kind: "owner-plan" | "replan" | "owner-revision"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
+  | { kind: "update-budget"; expectedSequence: number; budget: FactoryBudgetSettings }
   | { kind: "approve-candidate"; expectedSequence: number; taskId: string; attemptId: string; revision: string }
   | { kind: "approve-check"; expectedSequence: number; check: FactoryCheckInput }
   | { kind: "remove-check"; expectedSequence: number; checkId: string }

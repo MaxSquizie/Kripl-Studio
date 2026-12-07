@@ -163,3 +163,38 @@ test("idle uncertain reservations are estimated only in opt-in unattended mode a
   assert.equal(corrected.estimated, undefined);
   assert.equal(reopened.listReservations("run")[0].actualTokens, 35);
 });
+
+
+test("changing durable budgets retains charged and estimated usage across reopen and cannot authorize unlimited external inference", t => {
+  const f = fixture(t);
+  const a = f.open();
+  const role = { reservationTokens: 20, timeoutMs: 10000 };
+  const configuration = { workspaceRoot: "C:/factory", models: [{ id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge", "critic"], capabilities: ["tools"] }], resourceGroups: [{ id: "gpu", maxConcurrent: 1 }], coordinator: { approvedCheckIds: [], maxPlanRepairs: 1, roles: { director: role, worker: role, judge: role, critic: role }, criticTokenBudget: 40 } };
+  const external = { ...configuration, models: [{ ...configuration.models[0], connection: { endpoint: "https://api.example.com/v1", modelId: "paid" } }] };
+  assert.throws(() => a.create({ ...definition, id: "external" }, { totalTokens: null }, external), /exclusively local/);
+  const created = a.create(definition, { totalTokens: 100, perTaskTokens: 60 }, configuration);
+  a.reserve("run", { id: "critic", tokens: 40, role: "critic" });
+  assert.throws(() => a.updateBudget("run", created.snapshot.sequence, { limits: { totalTokens: null }, criticTokenBudget: null }), /Unsettled/);
+  a.settleEstimated("run", "critic", 40);
+  assert.throws(() => a.reserve("run", { id: "blocked", tokens: 20, role: "critic" }), /Critic token budget/);
+  const before = a.get("run");
+  const extended = a.updateBudget("run", before.snapshot.sequence, { limits: { totalTokens: 200, perTaskTokens: 60 }, criticTokenBudget: 80 });
+  assert.equal(extended.budget.spent, 40);
+  assert.equal(extended.budget.remaining, 160);
+  assert.equal(a.configuration("run").coordinator.criticTokenBudget, 80);
+  const unlimited = a.updateBudget("run", extended.snapshot.sequence, { limits: { totalTokens: null }, criticTokenBudget: null });
+  assert.equal(unlimited.budget.remaining, null);
+  assert.equal(unlimited.budget.estimated, 40);
+  assert.equal(unlimited.budget.criticSpent, 40);
+  assert.equal(a.configuration("run").coordinator.criticTokenBudget, undefined);
+  assert.throws(() => a.updateBudget("run", extended.snapshot.sequence, { limits: { totalTokens: 200 }, criticTokenBudget: null }), /Stale factory sequence/);
+  f.close(a);
+  const b = f.open();
+  assert.deepEqual(b.get("run"), unlimited);
+  assert.equal(b.reserve("run", { id: "new", tokens: 1000, role: "critic" }).remaining, null);
+  b.settle("run", "new", 1000);
+  assert.equal(b.get("run").budget.spent, 1040);
+  assert.throws(() => b.updateBudget("run", unlimited.snapshot.sequence, { limits: { totalTokens: 1000 }, criticTokenBudget: null }), /below charged usage/);
+  const capped = b.updateBudget("run", unlimited.snapshot.sequence, { limits: { totalTokens: 1200 }, criticTokenBudget: null });
+  assert.equal(capped.budget.remaining, 160);
+});

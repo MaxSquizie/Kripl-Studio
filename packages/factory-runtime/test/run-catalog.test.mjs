@@ -50,6 +50,9 @@ test("configuration validation strips credentials and refuses unsupported model 
   const f = await fixture(t);
   const request = parseFactoryCreateRequest(f.request);
   assert.equal(JSON.stringify(request).includes("must-not-persist"), false);
+  const unlimited = parseFactoryCreateRequest({ ...f.request, limits: { totalTokens: null }, models: [{ ...f.request.models[0], roles: ["director", "worker", "judge", "critic"] }], coordinator: { ...f.request.coordinator, roles: { ...f.request.coordinator.roles, critic: f.request.coordinator.roles.director } } });
+  assert.equal(unlimited.limits.totalTokens, null);
+  assert.equal(unlimited.coordinator.criticTokenBudget, undefined);
   assert.equal(parseFactoryCreateRequest({ ...f.request, models: [{ ...f.request.models[0], connection: { endpoint: "http://localhost:1234", modelId: "local" } }] }).models[0].connection.endpoint, "http://127.0.0.1:1234/v1");
   assert.throws(() => parseFactoryCreateRequest({ ...f.request, models: [{ ...f.request.models[0], roles: ["director"] }] }), /eligible model/);
   assert.throws(() => parseFactoryCreateRequest({ ...f.request, models: [{ ...f.request.models[0], connection: { endpoint: "http://example.org/v1", modelId: "x" } }] }), /not loopback/);

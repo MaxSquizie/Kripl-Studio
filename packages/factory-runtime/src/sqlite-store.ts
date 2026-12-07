@@ -1,10 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
-import type { FactoryBudgetLimits, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent, FactoryRunConfiguration, FactoryCandidateRecord } from "@kripl/core";
+import type { FactoryBudgetLimits, FactoryBudgetSettings, FactoryBudgetSnapshot, FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryStoredRun, FactoryTokenReservation, FactoryReservationRecord, FactoryIntegrationIntent, FactoryRunConfiguration, FactoryCandidateRecord } from "@kripl/core";
+import { factoryAllowsUnlimitedBudget, FACTORY_MAX_TOKEN_LIMIT } from "@kripl/core";
 import { FactoryTaskJournal, assertIntegrationEvidence } from "./task-journal.js";
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const CACHE_LIMIT = 16;
-const MAX_TOKENS = 1_000_000_000_000;
+const MAX_TOKENS = FACTORY_MAX_TOKEN_LIMIT;
 
 function ensure(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -96,6 +97,10 @@ export class FactorySqliteStore {
           if (!this.db.prepare("PRAGMA table_info(token_reservations)").all().some(row => row.name === "role")) this.db.exec("ALTER TABLE token_reservations ADD COLUMN role TEXT CHECK(role IS NULL OR role = 'critic')");
           this.db.exec("PRAGMA user_version = 5");
         }
+        if (version < 6) {
+          if (!this.db.prepare("PRAGMA table_info(factory_runs)").all().some(row => row.name === "unlimited_budget")) this.db.exec("ALTER TABLE factory_runs ADD COLUMN unlimited_budget INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_budget IN (0, 1))");
+          this.db.exec("PRAGMA user_version = 6");
+        }
       });
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
@@ -110,13 +115,12 @@ export class FactorySqliteStore {
   }
 
   create(definition: FactoryDefinition, limits: FactoryBudgetLimits, configuration?: FactoryRunConfiguration): FactoryStoredRun {
-    ensure(tokens(limits.totalTokens) && (limits.perTaskTokens === undefined ||
-      (tokens(limits.perTaskTokens) && limits.perTaskTokens <= limits.totalTokens)), "Invalid token limits");
+    this.validateBudget({ limits, criticTokenBudget: configuration?.coordinator.criticTokenBudget ?? null }, configuration);
     const journal = new FactoryTaskJournal(definition);
     ensure(validId(definition.id), "Invalid run ID");
     return this.transaction(() => {
-      this.db.prepare("INSERT INTO factory_runs(id, definition, total_limit, task_limit) VALUES (?, ?, ?, ?)")
-        .run(definition.id, JSON.stringify(journal.snapshot().definition), limits.totalTokens, limits.perTaskTokens ?? null);
+      this.db.prepare("INSERT INTO factory_runs(id, definition, total_limit, task_limit, unlimited_budget) VALUES (?, ?, ?, ?, ?)")
+        .run(definition.id, JSON.stringify(journal.snapshot().definition), limits.totalTokens ?? 1, limits.perTaskTokens ?? null, limits.totalTokens === null ? 1 : 0);
       if (configuration) this.db.prepare("INSERT INTO factory_run_configurations(run_id, configuration) VALUES (?, ?)").run(definition.id, JSON.stringify(configuration));
       if (configuration?.coordinator.roles.critic) this.appendRecord(definition.id, journal, { type: "run.critic-enabled" }, Date.now());
       this.remember(definition.id, journal);
@@ -148,11 +152,58 @@ export class FactorySqliteStore {
       const { modelId, reservationTokens, timeoutMs } = config.coordinator.roles.director;
       const settings = { reservationTokens, timeoutMs, ...(modelId ? { modelId } : {}) };
       config.coordinator.roles.critic = settings;
-      config.coordinator.criticTokenBudget = Math.min(budget.limit, Math.max(reservationTokens, Math.floor(budget.limit / 4)));
+      if (budget.limit !== null) config.coordinator.criticTokenBudget = Math.min(budget.limit, Math.max(reservationTokens, Math.floor(budget.limit / 4)));
+      else delete config.coordinator.criticTokenBudget;
       config.models = config.models.map(model => model.roles.includes("director") && model.capabilities.includes("tools") && !model.roles.includes("critic") ? { ...model, roles: [...model.roles, "critic" as const] } : model);
       ensure(config.models.some(model => model.roles.includes("critic") && (!settings.modelId || model.id === settings.modelId)), "No eligible Critic model");
       this.appendRecord(runId, journal, { type: "run.critic-enabled" }, Date.now());
       this.db.prepare("UPDATE factory_run_configurations SET configuration = ? WHERE run_id = ?").run(JSON.stringify(config), runId);
+      return this.readRun(runId);
+    });
+  }
+
+  private validateBudget(settings: FactoryBudgetSettings, configuration?: FactoryRunConfiguration): void {
+    const { totalTokens, perTaskTokens } = settings.limits;
+    const critic = settings.criticTokenBudget;
+    ensure(totalTokens === null ? !!configuration && factoryAllowsUnlimitedBudget(configuration.models) : tokens(totalTokens), "Unlimited budget requires exclusively local models or a valid finite budget");
+    ensure(perTaskTokens === undefined || (tokens(perTaskTokens) && (totalTokens === null || perTaskTokens <= totalTokens)), "Invalid task token limit");
+    ensure(critic === null || (tokens(critic) && (totalTokens === null || critic <= totalTokens) && !!configuration?.coordinator.roles.critic), "Invalid Critic token limit");
+    if (configuration) {
+      const roles = configuration.coordinator.roles;
+      ensure(totalTokens === null || Object.values(roles).every(role => role.reservationTokens <= totalTokens), "Role reservation exceeds total budget");
+      ensure(perTaskTokens === undefined || (roles.worker.reservationTokens <= perTaskTokens && roles.judge.reservationTokens <= perTaskTokens), "Role reservation exceeds task budget");
+      ensure(critic === null || critic >= roles.critic!.reservationTokens, "Critic budget below one reservation");
+    }
+  }
+
+  updateBudget(runId: string, expectedSequence: number, settings: FactoryBudgetSettings): FactoryStoredRun {
+    return this.transaction(() => {
+      const journal = this.checkedJournal(runId, expectedSequence);
+      this.ensureNoIntegration(runId);
+      const run = this.readRun(runId);
+      ensure(run.snapshot.phase !== "completed" && !run.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Factory must be idle and unfinished");
+      ensure(run.budget.reserved === 0 && run.budget.uncertain === 0, "Unsettled token reservations");
+      const row = this.db.prepare("SELECT configuration FROM factory_run_configurations WHERE run_id = ?").get(runId);
+      const config = row ? decode<FactoryRunConfiguration>(row.configuration) : undefined;
+      this.validateBudget(settings, config);
+      const { totalTokens, perTaskTokens } = settings.limits;
+      const critic = settings.criticTokenBudget;
+      ensure(totalTokens === null || totalTokens >= run.budget.spent, "Total budget cannot be below charged usage");
+      ensure(critic === null || critic >= (run.budget.criticSpent ?? 0), "Critic budget cannot be below charged usage");
+      if (perTaskTokens !== undefined) {
+        const active = new Set(run.snapshot.tasks.filter(task => task.status !== "integrated").map(task => task.definition.id));
+        const rows = this.db.prepare("SELECT task_id, SUM(actual) AS spent FROM token_reservations WHERE run_id = ? AND state = 'settled' AND task_id IS NOT NULL GROUP BY task_id").all(runId);
+        ensure(rows.every(row => !active.has(String(row.task_id)) || integer(row.spent) <= perTaskTokens), "Task budget cannot be below an unfinished task's charged usage");
+      }
+      const previous = { limits: run.limits, criticTokenBudget: config?.coordinator.criticTokenBudget ?? null };
+      ensure(JSON.stringify(previous) !== JSON.stringify(settings), "Budget is unchanged");
+      this.appendRecord(runId, journal, { type: "budget.changed", previous, next: structuredClone(settings) }, Date.now());
+      this.db.prepare("UPDATE factory_runs SET total_limit = ?, task_limit = ?, unlimited_budget = ? WHERE id = ?").run(totalTokens ?? 1, perTaskTokens ?? null, totalTokens === null ? 1 : 0, runId);
+      if (config) {
+        if (critic === null) delete config.coordinator.criticTokenBudget;
+        else config.coordinator.criticTokenBudget = critic;
+        this.db.prepare("UPDATE factory_run_configurations SET configuration = ? WHERE run_id = ?").run(JSON.stringify(config), runId);
+      }
       return this.readRun(runId);
     });
   }
@@ -206,6 +257,7 @@ export class FactorySqliteStore {
 
   append(runId: string, expectedSequence: number, event: FactoryEvent, timestamp = Date.now()): FactoryStoredRun {
     ensure(event.type !== "run.recovered", "Use recoverInterrupted");
+    ensure(event.type !== "budget.changed", "Use updateBudget");
     ensure(event.type !== "task.integrated", "Use durable integration intent");
     return this.transaction(() => {
       const journal = this.checkedJournal(runId, expectedSequence);
@@ -264,16 +316,16 @@ export class FactorySqliteStore {
         ensure(task && task.attemptId === attempt.attemptId && ["running", "submitted", "review", "verified"].includes(task.status), "Reservation does not match an active attempt");
         if (run.limits.perTaskTokens !== undefined) {
           const totals = this.readBudget(runId, attempt.taskId);
-          ensure(reservation.tokens <= totals.remaining, "Task token budget exhausted");
+          ensure(totals.remaining === null || reservation.tokens <= totals.remaining, "Task token budget exhausted");
         }
       }
-      ensure(reservation.tokens <= run.budget.remaining, "Factory token budget exhausted");
+      ensure(run.budget.remaining === null || reservation.tokens <= run.budget.remaining, "Factory token budget exhausted");
       ensure(reservation.role === undefined || (reservation.role === "critic" && !attempt && run.snapshot.criticEnabled), "Invalid Critic reservation");
       if (reservation.role === "critic") {
         const row = this.db.prepare("SELECT configuration FROM factory_run_configurations WHERE run_id = ?").get(runId);
         const config = row ? decode<FactoryRunConfiguration>(row.configuration) : undefined;
         const cap = config?.coordinator.criticTokenBudget ?? run.budget.limit;
-        ensure(reservation.tokens <= cap - (run.budget.criticSpent ?? 0) - (run.budget.criticReserved ?? 0), "Critic token budget exhausted");
+        ensure(cap === null || reservation.tokens <= cap - (run.budget.criticSpent ?? 0) - (run.budget.criticReserved ?? 0), "Critic token budget exhausted");
       }
       this.db.prepare("INSERT INTO token_reservations(run_id, id, task_id, attempt_id, reserved, state, role) VALUES (?, ?, ?, ?, ?, 'open', ?)")
         .run(runId, reservation.id, attempt?.taskId ?? null, attempt?.attemptId ?? null, reservation.tokens, reservation.role ?? null);
@@ -422,13 +474,13 @@ export class FactorySqliteStore {
   }
 
   private runRow(runId: string) {
-    const row = this.db.prepare("SELECT definition, head, total_limit, task_limit FROM factory_runs WHERE id = ?").get(runId);
+    const row = this.db.prepare("SELECT definition, head, total_limit, task_limit, unlimited_budget FROM factory_runs WHERE id = ?").get(runId);
     ensure(row, "Unknown factory");
     return row;
   }
 
   private limits(row: ReturnType<FactorySqliteStore["runRow"]>): FactoryBudgetLimits {
-    const totalTokens = integer(row.total_limit);
+    const totalTokens = integer(row.unlimited_budget) === 1 ? null : integer(row.total_limit);
     const perTaskTokens = row.task_limit === null ? undefined : integer(row.task_limit);
     return { totalTokens, ...(perTaskTokens === undefined ? {} : { perTaskTokens }) };
   }
@@ -454,7 +506,7 @@ export class FactorySqliteStore {
     const estimated = integer(row.estimated);
     const criticSpent = integer(row.critic_spent);
     const criticReserved = integer(row.critic_reserved);
-    return { limit, spent, ...(estimated ? { estimated } : {}), ...(criticSpent ? { criticSpent } : {}), ...(criticReserved ? { criticReserved } : {}), reserved, uncertain: integer(row.uncertain), remaining: Math.max(0, limit - spent - reserved) };
+    return { limit, spent, ...(estimated ? { estimated } : {}), ...(criticSpent ? { criticSpent } : {}), ...(criticReserved ? { criticReserved } : {}), reserved, uncertain: integer(row.uncertain), remaining: limit === null ? null : Math.max(0, limit - spent - reserved) };
   }
 
   private checkedJournal(runId: string, expectedSequence: number): FactoryTaskJournal {

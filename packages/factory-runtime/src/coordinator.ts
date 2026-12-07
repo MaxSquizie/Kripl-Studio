@@ -212,7 +212,7 @@ export class FactoryCoordinator {
         if (result.kind === "completed") return result;
         if (result.kind === "blocked") {
           const run = this.state();
-          if (!this.automatic(run) || stopRequested() || this.turns.hasUnconfirmedTermination || run.budget.uncertain > 0 || run.budget.reserved > 0 || run.snapshot.sequence === sequence) return result;
+          if (/^(Factory|Critic) token budget exhausted$/.test(result.reason ?? "") || !this.automatic(run) || stopRequested() || this.turns.hasUnconfirmedTermination || run.budget.uncertain > 0 || run.budget.reserved > 0 || run.snapshot.sequence === sequence) return result;
         }
       }
       return this.result("blocked", "Execution step limit reached");
@@ -271,7 +271,7 @@ export class FactoryCoordinator {
     const canRecover = auto && run.snapshot.definition.autonomy !== "strict-plan";
     const approved = run.snapshot.tasks.find(task => {
       if (task.status !== "held" || !task.candidateRevision || !dependenciesReady(task)) return false;
-      if (auto && (taskRemaining(task) < judgeReservation || run.budget.remaining < judgeReservation)) return false;
+      if (auto && (taskRemaining(task) < judgeReservation || (run.budget.remaining ?? Infinity) < judgeReservation)) return false;
       if (auto) return (task.rechecks ?? 0) < 1 && !task.gate?.results.some(r => r.status === "failed") && (!task.judge || task.judge.verdict === "accept") && task.reason !== "Integration conflict" && !task.reason?.startsWith("Integrated revision was not accepted");
       return task.manualApproval?.revision === task.candidateRevision || (run.snapshot.autonomousAcceptance && task.definition.criteria.some(c => c.proof.kind === "manual") && task.gate?.results.every(r => r.status === "passed" || (r.status === "unavailable" && task.definition.criteria.some(c => c.id === r.criterionId && c.proof.kind === "manual")))) || Boolean(task.reviewDiagnostic);
     });
@@ -298,7 +298,7 @@ export class FactoryCoordinator {
     if (!ready.length) {
       const eligible = frontier.filter(task => task.status === "rejected" || (auto && ["held", "failed", "cancelled", "queued"].includes(task.status)));
       const retry = eligible.find(task => ["held", "failed", "rejected"].includes(task.status) && task.attempts < factoryTaskAttemptLimit(task) && !taskBudgetBlocked(task) && (!canRecover || !needsDecomposition(task)));
-      if (retry && run.budget.remaining >= workerReservation) {
+      if (retry && (run.budget.remaining ?? Infinity) >= workerReservation) {
         this.append({ type: "task.retried", taskId: retry.definition.id });
         return this.result("progress");
       }
@@ -309,7 +309,7 @@ export class FactoryCoordinator {
           return this.recoverTask(exhausted, cause, taskRemaining(exhausted), !needsDecomposition(exhausted));
         }
       }
-      if (run.budget.remaining < workerReservation) return this.result("blocked", "Remaining factory budget cannot admit another Worker turn");
+      if ((run.budget.remaining ?? Infinity) < workerReservation) return this.result("blocked", "Remaining factory budget cannot admit another Worker turn");
       return this.result("blocked", "No dispatchable tasks; unresolved dependencies or owner-controlled recovery");
     }
     let documentContext: FactoryDocumentText[];
@@ -321,7 +321,7 @@ export class FactoryCoordinator {
     }
     const jobs: Job[] = [];
     const occupied = new Set<string>();
-    let budget = run.budget.remaining;
+    let budget = run.budget.remaining ?? Infinity;
     for (const task of ready) {
       if (jobs.length >= maxWorkers || stopRequested()) break;
       if (jobs.length && (task.definition.criteria.some(c => c.proof.kind === "manual") || jobs.some(job => job.task.definition.criteria.some(c => c.proof.kind === "manual")))) continue;
@@ -349,7 +349,7 @@ export class FactoryCoordinator {
     }
     if (!jobs.length) {
       if (stopRequested()) return this.result("blocked", "Execution stopped at task boundary");
-      if (run.budget.remaining < workerReservation) return this.result("blocked", "Remaining factory budget cannot admit a Worker turn");
+      if ((run.budget.remaining ?? Infinity) < workerReservation) return this.result("blocked", "Remaining factory budget cannot admit a Worker turn");
       const unavailableAssignment = canRecover && ready.filter(task => task.assignedWorkerId).sort((a, b) => (a.graphRecoveryFailures ?? 0) - (b.graphRecoveryFailures ?? 0))[0];
       if (unavailableAssignment) return this.recoverTask(unavailableAssignment, "Assigned Worker has no available model capacity; find an executable alternative", taskRemaining(unavailableAssignment), false);
       return this.result("blocked", "No eligible Worker or available model capacity");
@@ -384,6 +384,8 @@ export class FactoryCoordinator {
 
   private async auditCritic(stage: FactoryCriticStage, revision: string): Promise<FactoryCoordinatorResult> {
     const run = this.state();
+    const budgetBlock = this.roleBudgetBlock("critic");
+    if (budgetBlock) return this.result("blocked", budgetBlock);
     if (criticWindowAttempts(run.snapshot, stage) >= CRITIC_STAGE_LIMITS[stage]) return this.result("blocked", "Critic " + stage + " audit limit reached: " + (run.snapshot.criticDiagnostic ?? "unresolved audit"));
     this.append({ type: "critic.started", stage });
     try {
@@ -428,6 +430,8 @@ export class FactoryCoordinator {
 
   private async finalCriticJudge(audit: FactoryCriticAudit): Promise<FactoryCoordinatorResult> {
     const run = this.state();
+    const budgetBlock = this.roleBudgetBlock("judge");
+    if (budgetBlock) return this.result("blocked", budgetBlock);
     if (criticWindowAttempts(run.snapshot, "final") >= CRITIC_FINAL_LIMIT) return this.result("blocked", "Final Judge review limit reached: " + (run.snapshot.criticDiagnostic ?? "unresolved verdict"));
     this.append({ type: "critic.final-started" });
     try {
@@ -449,6 +453,8 @@ export class FactoryCoordinator {
 
   private async repairCritic(audit: FactoryCriticAudit, revision: string, final?: FactoryJudgeEvidence): Promise<FactoryCoordinatorResult> {
     const run = this.state();
+    const budgetBlock = this.roleBudgetBlock("director");
+    if (budgetBlock) return this.result("blocked", budgetBlock);
     if (run.snapshot.definition.autonomy === "strict-plan") return this.result("blocked", "Critic findings require a strict owner plan revision");
     if (criticWindowAttempts(run.snapshot, "repair") >= CRITIC_REPAIR_LIMIT) return this.result("blocked", "Critic remediation limit reached; unresolved defects remain");
     const auto = run.snapshot.definition.autonomy === "autonomous" || this.automatic(run);
@@ -493,7 +499,7 @@ export class FactoryCoordinator {
   private async recoverTask(task: FactoryTaskState, cause: string, remainingTaskTokens: number, allowQuickRecovery: boolean): Promise<FactoryCoordinatorResult> {
     const run = this.state();
     const id = task.definition.id;
-    if (run.budget.remaining < this.settings.roles.director.reservationTokens) return this.result("blocked", "Remaining factory budget cannot admit a Director recovery turn");
+    if ((run.budget.remaining ?? Infinity) < this.settings.roles.director.reservationTokens) return this.result("blocked", "Remaining factory budget cannot admit a Director recovery turn");
     if (run.limits.perTaskTokens !== undefined && run.limits.perTaskTokens < Math.max(this.settings.roles.worker.reservationTokens, this.settings.roles.judge.reservationTokens)) return this.result("blocked", "Per-task budget is smaller than the minimum configured Worker or Judge reservation; decomposition alone cannot resolve it");
     const quick = allowQuickRecovery && ["held", "failed", "rejected"].includes(task.status) && task.attempts >= factoryTaskAttemptLimit(task) && !task.extraAttempts && (task.replanAttempts ?? 0) < 2 && !task.graphRecoveryFailures;
     const repair = Boolean(task.graphRecoveryResponse && (task.graphRecoveryFailures ?? 0) % 2 === 1);
@@ -644,6 +650,8 @@ export class FactoryCoordinator {
   }
 
   private async inspectTurn(role: "director" | "judge" | "critic", revision: string, prompt: string, attempt?: Attempt, agentId = role + "-" + randomUUID(), noTools = false): Promise<TurnOutcome> {
+    const budgetBlock = this.roleBudgetBlock(role);
+    if (budgetBlock) throw new Blocked(budgetBlock);
     const inspection = await this.workspace.createInspection(revision);
     await this.workspace.assertInspectionClean(inspection.id);
     const lease = this.acquire(role);
@@ -686,6 +694,14 @@ export class FactoryCoordinator {
     return null;
   }
 
+  private roleBudgetBlock(role: Role): string | undefined {
+    const run = this.state();
+    const reservation = this.roleSettings(role).reservationTokens;
+    if (reservation > (run.budget.remaining ?? Infinity)) return "Factory token budget exhausted";
+    if (role === "critic" && this.settings.criticTokenBudget !== undefined && reservation > this.settings.criticTokenBudget - (run.budget.criticSpent ?? 0) - (run.budget.criticReserved ?? 0)) return "Critic token budget exhausted";
+    return undefined;
+  }
+
   private roleSettings(role: Role): FactoryRoleSettings {
     const settings = this.settings.roles[role];
     ensure(settings, "Missing " + role + " configuration");
@@ -707,7 +723,9 @@ export class FactoryCoordinator {
       this.store.reserve(this.runId, { id: reservationId, tokens: config.reservationTokens, ...(role === "critic" ? { role: "critic" as const } : {}), ...(attempt ? { attempt } : {}) });
     } catch (error) {
       this.models.release(lease.id);
-      throw error instanceof Blocked ? error : new Blocked("Unable to reserve token budget");
+      if (error instanceof Blocked) throw error;
+      if (error instanceof Error && /^(Factory|Task|Critic) token budget exhausted$/.test(error.message)) throw new Blocked(error.message);
+      throw new Blocked("Unable to reserve token budget");
     }
     let result: FactoryTurnResult;
     try {

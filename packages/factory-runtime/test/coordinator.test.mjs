@@ -33,7 +33,10 @@ async function fixture(t, options = {}) {
     await writeFile(docPath, "Changed original");
   }
   const definition = { id: "run", name: "Run", repositoryPath: source, baseRevision: base, objective: "Create two files", autonomy: options.autonomy ?? "plan-first", documents: attached };
-  store.create(definition, { totalTokens: options.totalTokens ?? 1000, perTaskTokens: options.perTaskTokens ?? 500 });
+  const localModel = { id: "local", connection: { endpoint: "http://127.0.0.1:1234/v1", modelId: "local" }, resourceGroup: "gpu", maxConcurrent: 1, roles: ["director", "worker", "judge"], capabilities: ["tools"] };
+  const unlimitedRole = { reservationTokens: 50, timeoutMs: 10000 };
+  if (options.unlimited) store.create(definition, { totalTokens: null }, { workspaceRoot: workspace.root, models: [localModel], resourceGroups: [{ id: "gpu", maxConcurrent: 1 }], coordinator: { approvedCheckIds: ["a", "b"], maxPlanRepairs: 1, roles: { director: unlimitedRole, worker: unlimitedRole, judge: unlimitedRole } } });
+  else store.create(definition, { totalTokens: options.totalTokens ?? 1000, perTaskTokens: options.perTaskTokens ?? 500 });
   if (options.recover) {
     store.append("run", 0, { type: "run.auto-confirm", enabled: true });
     store.append("run", 1, { type: "run.autonomous-acceptance", enabled: true });
@@ -606,4 +609,37 @@ test("Director adapts beyond three rejected recovery proposals in the same unatt
   assert.ok(result.snapshot.snapshot.tasks.every(task => task.status === "integrated"));
   assert.ok(f.directorPrompts.some(prompt => prompt.includes("Rejected recovery response") && prompt.includes("malformed-3")));
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
+});
+
+
+test("unlimited local execution keeps metering and completes without finite budget admission", async t => {
+  const f = await fixture(t, { recover: true, unlimited: true, autonomy: "autonomous" });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed", result.reason);
+  assert.equal(result.snapshot.budget.limit, null);
+  assert.equal(result.snapshot.budget.remaining, null);
+  assert.ok(result.snapshot.budget.spent > 0);
+  assert.ok(result.snapshot.snapshot.tasks.every(task => task.status === "integrated"));
+});
+
+test("increasing an exhausted budget resumes the same graph without replaying integrated work", async t => {
+  const f = await fixture(t, { recover: true, autonomy: "autonomous", totalTokens: 80, perTaskTokens: 80 });
+  await f.coordinator.proposePlan();
+  const stopped = await f.coordinator.runUntilBlocked();
+  assert.equal(stopped.kind, "blocked");
+  const original = stopped.snapshot.snapshot.tasks[0];
+  assert.equal(original.status, "integrated", stopped.reason);
+  assert.equal(stopped.snapshot.snapshot.tasks[1].status, "queued");
+  const revision = await f.workspace.resultRevision();
+  const spent = stopped.snapshot.budget.spent;
+  const extended = f.store.updateBudget("run", stopped.snapshot.snapshot.sequence, { limits: { totalTokens: 500, perTaskTokens: 80 }, criticTokenBudget: null });
+  assert.equal(extended.budget.spent, spent);
+  assert.deepEqual(extended.snapshot.tasks, stopped.snapshot.snapshot.tasks);
+  assert.equal(await f.workspace.resultRevision(), revision);
+  const completed = await f.coordinator.runUntilBlocked();
+  assert.equal(completed.kind, "completed", completed.reason);
+  assert.deepEqual(completed.snapshot.snapshot.tasks[0], original);
+  assert.ok(completed.snapshot.budget.spent > spent);
+  assert.equal(f.launches.filter(item => item.role === "worker").length, 2);
 });

@@ -1,5 +1,5 @@
-import type { FactoryAgentActivity, FactoryAutonomy, FactoryCheckInput, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryTaskDefinition, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor } from "@kripl/core";
-import { factoryTaskAttemptLimit } from "@kripl/core";
+import type { FactoryAgentActivity, FactoryAutonomy, FactoryCheckInput, FactoryChangedFile, FactoryDesktopCommand, FactoryDocument, FactoryRunSummary, FactoryRunView, FactoryTaskDefinition, FactoryWorkerInput, FactoryWorkerProfile, LocalModelSelection, WorkspaceDescriptor, FactoryBudgetSettings } from "@kripl/core";
+import { factoryTaskAttemptLimit, factoryAllowsUnlimitedBudget, FACTORY_MAX_TOKEN_LIMIT } from "@kripl/core";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExplorerHeader } from "./ExplorerHeader";
 import { DiffContent } from "./WorkspaceContent";
@@ -23,8 +23,9 @@ function canApproveCandidate(task: import("@kripl/core").FactoryTaskState): bool
 type Detail = { title: string; kind: "diff" | "text" | "activity"; text: string; taskId?: string; agentId?: string };
 type CheckEditor = { description: string; executable: string; args: string; timeout: string; criticOnly: boolean; acceptsCriticInput: boolean };
 type WorkerEditor = { id?: string; name: string; assignment: FactoryWorkerInput["assignment"]; modelId: string; instructions: string };
+type BudgetEditor = { total: string; perTask: string; critic: string };
 type Draft = { name: string; objective: string; autonomy: FactoryAutonomy; budget: string; criticBudget: string; reservation: string; slots: string; timeout: string; documents: FactoryDocument[] };
-const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "100000", criticBudget: "", reservation: "8000", slots: "1", timeout: "20", documents: [] });
+const emptyDraft = (): Draft => ({ name: "", objective: "", autonomy: "plan-first", budget: "", criticBudget: "", reservation: "8000", slots: "1", timeout: "20", documents: [] });
 const statusSymbols: Record<string, string> = { integrated: "✓", verified: "✓", running: "●", submitted: "◉", review: "◉", held: "!", failed: "!", rejected: "!", cancelled: "×", queued: "○", draft: "○", paused: "Ⅱ", completed: "✓", stopped: "×" };
 
 function message(error: unknown): string {
@@ -55,6 +56,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const [directorRequest, setDirectorRequest] = useState("");
   const [workerEditor, setWorkerEditor] = useState<WorkerEditor | null>(null);
   const [checkEditor, setCheckEditor] = useState<CheckEditor | null>(null);
+  const [budgetEditor, setBudgetEditor] = useState<BudgetEditor | null>(null);
   const [taskEditor, setTaskEditor] = useState<FactoryTaskDefinition | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -91,6 +93,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     setDirectorRequest("");
     setWorkerEditor(null);
     setCheckEditor(null);
+    setBudgetEditor(null);
     setTaskEditor(null);
     setDetail(null);
     setCreating(false);
@@ -142,11 +145,11 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   async function create() {
     if (!workspace?.gitRepository || !model || !draft.name.trim() || !draft.objective.trim()) return;
     await execute("Creating", async () => {
-      const totalTokens = Number(draft.budget);
+      const totalTokens = draft.budget.trim() ? Number(draft.budget) : null;
       const reservationTokens = Number(draft.reservation);
-      if (!Number.isSafeInteger(totalTokens) || !Number.isSafeInteger(reservationTokens) || reservationTokens <= 0 || totalTokens < reservationTokens) throw new Error("Enter valid token limits");
-      const criticTokenBudget = draft.criticBudget.trim() ? Number(draft.criticBudget) : Math.min(totalTokens, Math.max(reservationTokens, Math.floor(totalTokens / 4)));
-      if (!Number.isSafeInteger(criticTokenBudget) || criticTokenBudget < reservationTokens || criticTokenBudget > totalTokens) throw new Error("Critic budget must be between one reservation and the total budget");
+      if (!Number.isSafeInteger(reservationTokens) || reservationTokens <= 0 || reservationTokens > FACTORY_MAX_TOKEN_LIMIT || (totalTokens !== null && (!Number.isSafeInteger(totalTokens) || totalTokens < reservationTokens || totalTokens > FACTORY_MAX_TOKEN_LIMIT))) throw new Error("Enter valid token limits");
+      const criticTokenBudget = draft.criticBudget.trim() ? Number(draft.criticBudget) : undefined;
+      if (criticTokenBudget !== undefined && (!Number.isSafeInteger(criticTokenBudget) || criticTokenBudget < reservationTokens || criticTokenBudget > (totalTokens ?? FACTORY_MAX_TOKEN_LIMIT))) throw new Error("Critic budget must be between one reservation and the total budget");
       const baseRevision = await window.kripl.getFactoryBaseRevision(workspace.path);
       const slots = Number(draft.slots);
       if (!Number.isSafeInteger(slots) || slots < 1 || slots > 8) throw new Error("Parallel slots must be between 1 and 8");
@@ -158,7 +161,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         limits: { totalTokens },
         models: [{ id: "local", connection: model, resourceGroup: "local", maxConcurrent: slots, roles: ["director", "worker", "judge", "critic"], capabilities: ["tools"] }],
         resourceGroups: [{ id: "local", maxConcurrent: slots }],
-        coordinator: { approvedCheckIds: [], criticTokenBudget, maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: true, roles: { director: role, worker: role, judge: role, critic: role } }
+        coordinator: { approvedCheckIds: [], ...(criticTokenBudget === undefined ? {} : { criticTokenBudget }), maxPlanRepairs: 1, maxParallelWorkers: slots, stagedPlanning: true, roles: { director: role, worker: role, judge: role, critic: role } }
       });
       setDraft(emptyDraft());
       await refreshList();
@@ -166,7 +169,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     });
   }
 
-  function command(kind: FactoryDesktopCommand["kind"], extra?: { check: FactoryCheckInput } | { checkId: string } | { enabled: boolean } | { taskId: string; workerId?: string | null; attemptId?: string; revision?: string } | { text: string } | { workerId?: string; worker: FactoryWorkerInput }) {
+  function command(kind: FactoryDesktopCommand["kind"], extra?: { budget: FactoryBudgetSettings } | { check: FactoryCheckInput } | { checkId: string } | { enabled: boolean } | { taskId: string; workerId?: string | null; attemptId?: string; revision?: string } | { text: string } | { workerId?: string; worker: FactoryWorkerInput }) {
     if (!view) return;
     const id = view.run.snapshot.definition.id;
     const expectedSequence = view.run.snapshot.sequence;
@@ -187,10 +190,23 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
         if ((kind === "replan" || kind === "owner-revision") && !result.reason) setDirectorRequest("");
         if (kind === "save-worker") setWorkerEditor(null);
         if (kind === "approve-check" && !result.reason) setCheckEditor(null);
+        if (kind === "update-budget" && !result.reason) setBudgetEditor(null);
       }
       await refreshList();
       if (selectedRef.current === id) await loadRun(id);
     });
+  }
+
+  function saveBudget() {
+    if (!budgetEditor || !view?.configuration) return;
+    const read = (text: string) => text.trim() ? Number(text) : null;
+    const totalTokens = read(budgetEditor.total);
+    const perTaskTokens = read(budgetEditor.perTask);
+    const criticTokenBudget = read(budgetEditor.critic);
+    if ([totalTokens, perTaskTokens, criticTokenBudget].some(value => value !== null && (!Number.isSafeInteger(value) || value <= 0 || value > FACTORY_MAX_TOKEN_LIMIT))) { setError("Enter positive whole token limits or leave optional limits blank."); return; }
+    if (totalTokens === null && !factoryAllowsUnlimitedBudget(view.configuration.models)) { setError("Only local models allow unlimited budget."); return; }
+    if (!window.confirm("Change the fabric's token limits? Previous usage, task history and integrated changes are retained. The new limits apply to future turns.")) return;
+    command("update-budget", { budget: { limits: { totalTokens, ...(perTaskTokens === null ? {} : { perTaskTokens }) }, criticTokenBudget } });
   }
 
   function saveCheck() {
@@ -302,6 +318,8 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
   const roleTooltip = (role: "director" | "judge" | "critic") => [config?.models.find(item => item.id === (activity?.role === role ? activity.modelId : config?.coordinator.roles[role]?.modelId))?.connection.modelId ?? "Automatic", activity?.role === role ? activityLabel(activity) : ""].filter(Boolean).join(" · ");
   const visibleChanges = changes.filter(change => !workerFilter || change.workerId === workerFilter);
   const config = view?.configuration;
+  const canEditBudget = Boolean(config && snapshot && phase !== "completed" && !disabled && view?.run.budget.reserved === 0 && view?.run.budget.uncertain === 0 && !snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)));
+  const localBudget = Boolean(config && factoryAllowsUnlimitedBudget(config.models));
   const taskName = (id: string) => snapshot?.tasks.find(task => task.definition.id === id)?.definition.title ?? snapshot?.retiredTasks?.find(item => item.task.definition.id === id)?.task.definition.title ?? id;
 
   return (
@@ -363,8 +381,8 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             <label>Name<input autoFocus required value={draft.name} onChange={event => setDraft(current => ({ ...current, name: event.target.value }))} /></label>
             <label>Objective<textarea required rows={7} value={draft.objective} onChange={event => setDraft(current => ({ ...current, objective: event.target.value }))} /></label>
             <label>Mode<select value={draft.autonomy} onChange={event => setDraft(current => ({ ...current, autonomy: event.target.value as FactoryAutonomy }))}><option value="plan-first">Plan first</option><option value="autonomous">Autonomous</option><option value="strict-plan">Strict plan</option></select></label>
-            <label>Critic token budget<input type="number" min="1" placeholder="25% of total (auto)" value={draft.criticBudget} onChange={event => setDraft(current => ({ ...current, criticBudget: event.target.value }))}/></label>
-            <div className="factory-form-row"><label>Token budget<input type="number" min="1" value={draft.budget} onChange={event => setDraft(current => ({ ...current, budget: event.target.value }))} /></label><label>Reservation / turn<input type="number" min="1" value={draft.reservation} onChange={event => setDraft(current => ({ ...current, reservation: event.target.value }))} /></label></div>
+            <label>Critic token budget<input type="number" min="1" placeholder={draft.budget.trim() ? "25% of total (auto)" : "Unlimited"} value={draft.criticBudget} onChange={event => setDraft(current => ({ ...current, criticBudget: event.target.value }))}/></label>
+            <div className="factory-form-row"><label>Token budget<input type="number" min="1" placeholder="Unlimited (local)" value={draft.budget} onChange={event => setDraft(current => ({ ...current, budget: event.target.value }))} /></label><label>Reservation / turn<input type="number" min="1" value={draft.reservation} onChange={event => setDraft(current => ({ ...current, reservation: event.target.value }))} /></label></div>
             <label>Turn timeout (minutes)<input type="number" min="1" max="30" value={draft.timeout} onChange={event => setDraft(current => ({ ...current, timeout: event.target.value }))}/></label>
             <label title="Set only if your server supports concurrent inference; parallel workers require Auto-confirm and additional automatic workers.">Parallel slots<input type="number" min="1" max="8" value={draft.slots} onChange={event => setDraft(current => ({ ...current, slots: event.target.value }))}/></label>
             <label>Model<span className="factory-model-text">{model?.modelId ?? "Connect a local model in Settings"}</span></label>
@@ -376,6 +394,16 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
           <div className="factory-scroll factory-execution">
             <section className="factory-objective"><p>{snapshot.definition.objective}</p>
               <div className="factory-documents">{snapshot.definition.documents.map(doc => <button key={doc.id} title={doc.purpose + " · " + doc.digest} onClick={() => openDocument(doc)}>{doc.name}</button>)}</div>
+            </section>
+            <section className="factory-revision">
+              <div className="factory-heading"><span>Token budget</span><button type="button" className="factory-text-action" disabled={!canEditBudget} onClick={() => setBudgetEditor(current => current ? null : { total: view.run.limits.totalTokens === null ? "" : String(view.run.limits.totalTokens), perTask: view.run.limits.perTaskTokens === undefined ? "" : String(view.run.limits.perTaskTokens), critic: config?.coordinator.criticTokenBudget === undefined ? "" : String(config.coordinator.criticTokenBudget) })}>Edit</button></div>
+              {budgetEditor && canEditBudget && <form className="factory-check-editor" onSubmit={event => { event.preventDefault(); saveBudget(); }}>
+                <label>Total tokens<input type="number" min="1" max={FACTORY_MAX_TOKEN_LIMIT} required={!localBudget} placeholder={localBudget ? "Unlimited (local)" : "Required"} value={budgetEditor.total} onChange={event => setBudgetEditor(current => current && ({ ...current, total: event.target.value }))}/></label>
+                <label>Per-task tokens<input type="number" min="1" max={FACTORY_MAX_TOKEN_LIMIT} placeholder="No separate limit" value={budgetEditor.perTask} onChange={event => setBudgetEditor(current => current && ({ ...current, perTask: event.target.value }))}/></label>
+                {snapshot.criticEnabled && <label>Critic tokens<input type="number" min="1" max={FACTORY_MAX_TOKEN_LIMIT} placeholder="Share total budget" value={budgetEditor.critic} onChange={event => setBudgetEditor(current => current && ({ ...current, critic: event.target.value }))}/></label>}
+                <p className="sidebar-note">Usage already charged will not be reset. Apply limits and resume the existing fabric.</p>
+                <div className="factory-actions factory-form-actions"><button type="button" onClick={() => setBudgetEditor(null)}>Cancel</button><button type="submit" className="factory-accent">Apply budget</button></div>
+              </form>}
             </section>
             <section className="factory-checks">
               <div className="factory-heading"><span>Checks</span>{editableChecks && <button className="icon-button" title="Approve a verification or Critic command" onClick={() => setCheckEditor(current => current ? null : { description: "", executable: "", args: "", timeout: "120", criticOnly: phase !== "draft" || snapshot.tasks.length > 0, acceptsCriticInput: false })}>+</button>}</div>
@@ -393,7 +421,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
             </section>
             {view.recoveryRequired && <p className="factory-warning">Interrupted fabric. Recovery required before execution.</p>}
             {reason && <p className="factory-warning" role="status">{reason}</p>}
-            {snapshot.criticEnabled && <section className="factory-revision"><div className="factory-heading"><span>Critic · quality audit</span><button className="factory-text-action" onClick={() => { detailVersion.current++; setDetail({ title: "Critic evidence", kind: "text", text: JSON.stringify({ plan: snapshot.criticPlan, product: snapshot.criticProduct, finalJudge: snapshot.criticFinalJudge, attempts: snapshot.criticAttempts, repairs: snapshot.criticRepairs, diagnostic: snapshot.criticDiagnostic }, null, 2) }); }}>Evidence</button></div><p>Critic budget: {(view.run.budget.criticSpent ?? 0).toLocaleString()} / {(config?.coordinator.criticTokenBudget ?? view.run.budget.limit).toLocaleString()} tokens</p><p>Plan: {snapshot.criticPlan ? snapshot.criticPlan.findings.filter(f => f.severity === "blocking").length + " blocking findings" : "Pending"} · Product: {snapshot.criticProduct ? snapshot.criticProduct.probes.filter(p => p.status !== "unavailable").length + " measured experiments, " + snapshot.criticProduct.probes.filter(p => p.status === "failed").length + " failed" : "Pending"} · Final Judge: {snapshot.criticFinalJudge?.verdict ?? "Pending"}</p>{snapshot.criticProduct?.limitations.map((item, index) => <p className="sidebar-note" key={index}>{item}</p>)}{snapshot.criticDiagnostic && <p className="factory-warning">{snapshot.criticDiagnostic}</p>}</section>}
+            {snapshot.criticEnabled && <section className="factory-revision"><div className="factory-heading"><span>Critic · quality audit</span><button className="factory-text-action" onClick={() => { detailVersion.current++; setDetail({ title: "Critic evidence", kind: "text", text: JSON.stringify({ plan: snapshot.criticPlan, product: snapshot.criticProduct, finalJudge: snapshot.criticFinalJudge, attempts: snapshot.criticAttempts, repairs: snapshot.criticRepairs, diagnostic: snapshot.criticDiagnostic }, null, 2) }); }}>Evidence</button></div><p>Critic budget: {(view.run.budget.criticSpent ?? 0).toLocaleString()} / {(config?.coordinator.criticTokenBudget ?? view.run.budget.limit)?.toLocaleString() ?? "∞"} tokens</p><p>Plan: {snapshot.criticPlan ? snapshot.criticPlan.findings.filter(f => f.severity === "blocking").length + " blocking findings" : "Pending"} · Product: {snapshot.criticProduct ? snapshot.criticProduct.probes.filter(p => p.status !== "unavailable").length + " measured experiments, " + snapshot.criticProduct.probes.filter(p => p.status === "failed").length + " failed" : "Pending"} · Final Judge: {snapshot.criticFinalJudge?.verdict ?? "Pending"}</p>{snapshot.criticProduct?.limitations.map((item, index) => <p className="sidebar-note" key={index}>{item}</p>)}{snapshot.criticDiagnostic && <p className="factory-warning">{snapshot.criticDiagnostic}</p>}</section>}
             <section>
               <div className="factory-heading"><span>Tasks</span><button className="icon-button" title="Add task" disabled={!editableTasks} onClick={() => editTask()}>+</button></div>
               {snapshot.tasks.length === 0 && <p className="sidebar-note">No plan yet.</p>}
@@ -424,7 +452,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
           <textarea aria-label="Revise plan" rows={2} placeholder={snapshot.definition.autonomy === "strict-plan" ? "Owner plan revision (JSON)" : "Ask Director to revise the plan…"} value={directorRequest} maxLength={snapshot.definition.autonomy === "strict-plan" ? 524288 : 32768} onChange={event => setDirectorRequest(event.target.value)} />
           <button type="submit" className="factory-text-action" disabled={disabled || !directorRequest.trim()}>Revise</button>
         </form>}
-        {snapshot && view && !creating && !detail && !taskEditor && <footer className="factory-resources" title={"Charged: " + view.run.budget.spent + " · Estimated: " + (view.run.budget.estimated ?? 0) + " · Reserved: " + view.run.budget.reserved + " · Remaining: " + view.run.budget.remaining + " · Uncertain reservations: " + view.run.budget.uncertain}><span>{view.run.budget.spent.toLocaleString()} / {view.run.budget.limit.toLocaleString()} tokens{view.run.budget.estimated ? " (est. " + view.run.budget.estimated.toLocaleString() + ")" : ""}</span><span className="factory-resource-track"><i style={{ width: Math.min(100, (view.run.budget.spent + view.run.budget.reserved) / view.run.budget.limit * 100) + "%" }}/></span>{view.run.budget.uncertain > 0 && <span className="factory-warning-inline">Usage unresolved</span>}<label className="factory-auto-confirm" title="Automatically allow workspace read/write requests within task scope and decline remaining interactions without waiting. Explicit denials and acceptance checks remain enforced. Keeps the computer awake during execution."><input type="checkbox" checked={snapshot.autoConfirmRequests === true} disabled={disabled || phase === "completed" || phase === "stopped"} onChange={event => { if (!event.target.checked || window.confirm("Allow routine workspace requests automatically, decline other interactions without waiting, and keep the computer awake? Explicit denials and acceptance checks still apply.")) command("auto-confirm", { enabled: event.target.checked }); }}/>Auto-confirm requests</label><label className="factory-auto-confirm" title="Allow independent Judge to assess criteria without approved executable checks. With Auto-confirm, recover held/failed tasks and estimate missing usage after confirmed termination. Failed or unavailable automated checks never count as passed."><input type="checkbox" checked={snapshot.autonomousAcceptance === true} disabled={disabled || phase === "completed" || phase === "stopped"} onChange={event => { if (!event.target.checked || window.confirm("Allow Judge to assess criteria by code and artifact inspection instead of owner approval? With Auto-confirm, automatic recovery may charge explicitly labeled estimated usage. This is not a substitute for running tests.")) command("autonomous-acceptance", { enabled: event.target.checked }); }}/>Autonomous acceptance</label></footer>}
+        {snapshot && view && !creating && !detail && !taskEditor && <footer className="factory-resources" title={"Charged: " + view.run.budget.spent + " · Estimated: " + (view.run.budget.estimated ?? 0) + " · Reserved: " + view.run.budget.reserved + " · Remaining: " + (view.run.budget.remaining ?? "Unlimited") + " · Uncertain reservations: " + view.run.budget.uncertain}><span>{view.run.budget.spent.toLocaleString()} / {view.run.budget.limit?.toLocaleString() ?? "∞"} tokens{view.run.budget.estimated ? " (est. " + view.run.budget.estimated.toLocaleString() + ")" : ""}</span>{view.run.budget.limit !== null && <span className="factory-resource-track"><i style={{ width: Math.min(100, (view.run.budget.spent + view.run.budget.reserved) / view.run.budget.limit * 100) + "%" }}/></span>}{view.run.budget.uncertain > 0 && <span className="factory-warning-inline">Usage unresolved</span>}<label className="factory-auto-confirm" title="Automatically allow workspace read/write requests within task scope and decline remaining interactions without waiting. Explicit denials and acceptance checks remain enforced. Keeps the computer awake during execution."><input type="checkbox" checked={snapshot.autoConfirmRequests === true} disabled={disabled || phase === "completed" || phase === "stopped"} onChange={event => { if (!event.target.checked || window.confirm("Allow routine workspace requests automatically, decline other interactions without waiting, and keep the computer awake? Explicit denials and acceptance checks still apply.")) command("auto-confirm", { enabled: event.target.checked }); }}/>Auto-confirm requests</label><label className="factory-auto-confirm" title="Allow independent Judge to assess criteria without approved executable checks. With Auto-confirm, recover held/failed tasks and estimate missing usage after confirmed termination. Failed or unavailable automated checks never count as passed."><input type="checkbox" checked={snapshot.autonomousAcceptance === true} disabled={disabled || phase === "completed" || phase === "stopped"} onChange={event => { if (!event.target.checked || window.confirm("Allow Judge to assess criteria by code and artifact inspection instead of owner approval? With Auto-confirm, automatic recovery may charge explicitly labeled estimated usage. This is not a substitute for running tests.")) command("autonomous-acceptance", { enabled: event.target.checked }); }}/>Autonomous acceptance</label></footer>}
       </main>
 
       <aside className="session-rail factory-right">

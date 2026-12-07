@@ -1,5 +1,5 @@
 import type { FactoryDefinition, FactoryEvent, FactoryEventRecord, FactoryGateEvidence, FactoryJudgeEvidence, FactorySnapshot, FactoryTaskDefinition, FactoryTaskState, FactoryWorkerProfile, FactoryTaskReplacement, FactoryCriticStage, FactoryRetiredTask, FactoryCriterion } from "@kripl/core";
-import { factoryTaskAttemptLimit, factoryCriticBlocks } from "@kripl/core";
+import { factoryTaskAttemptLimit, factoryCriticBlocks, FACTORY_MAX_TOKEN_LIMIT } from "@kripl/core";
 import { createHash } from "node:crypto";
 
 function ensure(condition: unknown, message: string): asserts condition {
@@ -233,7 +233,7 @@ function ready(task: FactoryTaskState, tasks: FactoryTaskState[]): boolean {
 }
 
 function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<string>): void {
-  ensure(state.phase !== "completed" && (state.phase !== "stopped" || event.type === "run.resumed"), "Factory is terminal");
+  ensure(state.phase !== "completed" && (state.phase !== "stopped" || event.type === "run.resumed" || event.type === "budget.changed"), "Factory is terminal");
   switch (event.type) {
     case "run.started":
       ensure(state.phase === "draft", "Factory already started");
@@ -278,6 +278,20 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       ensure(!state.pendingPlanRevision && state.phase === "running" && state.tasks.length > 0 && state.tasks.every(task => task.status === "integrated"), "Unfinished tasks or pending revision");
       state.phase = "completed";
       return;
+    case "budget.changed": {
+      ensure(!state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Cannot change budget during active attempt");
+      const valid = (value: number | null) => value === null || Number.isSafeInteger(value) && value > 0 && value <= FACTORY_MAX_TOKEN_LIMIT;
+      for (const settings of [event.previous, event.next]) {
+        const { totalTokens, perTaskTokens } = settings.limits;
+        ensure(valid(totalTokens) && (perTaskTokens === undefined || valid(perTaskTokens) && (totalTokens === null || perTaskTokens <= totalTokens)) && valid(settings.criticTokenBudget) && (totalTokens === null || settings.criticTokenBudget === null || settings.criticTokenBudget <= totalTokens), "Invalid budget settings");
+      }
+      if (/token budget|reserve token/i.test(state.criticDiagnostic ?? "")) {
+        delete state.criticAttemptWindows;
+        delete state.criticRepairWindow;
+        delete state.criticFinalWindow;
+      }
+      return;
+    }
     case "run.critic-enabled":
       ensure(!state.criticEnabled && !state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Critic already enabled or task active");
       state.criticEnabled = true;

@@ -1,4 +1,5 @@
 import type { FactoryAutonomy, FactoryCreateRequest, FactoryDocument, FactoryModelProfile, FactoryResourceGroup, FactoryRole, FactoryRoleSettings, FactoryRunConfiguration, FactoryRunSummary, FactoryRunView } from "@kripl/core";
+import { factoryAllowsUnlimitedBudget, FACTORY_MAX_TOKEN_LIMIT } from "@kripl/core";
 import { randomUUID } from "node:crypto";
 import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
 import { isAbsolute, relative, sep } from "node:path";
@@ -69,8 +70,8 @@ export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest 
     return { id: identifier(item.id), name: str(item.name, 512), digest: hash, purpose: item.purpose };
   });
   const limits = record(request.limits);
-  const totalTokens = integer(limits.totalTokens, 1, 1_000_000_000_000);
-  const perTaskTokens = limits.perTaskTokens === undefined ? undefined : integer(limits.perTaskTokens, 1, totalTokens);
+  const totalTokens = limits.totalTokens === null ? null : integer(limits.totalTokens, 1, FACTORY_MAX_TOKEN_LIMIT);
+  const perTaskTokens = limits.perTaskTokens === undefined ? undefined : integer(limits.perTaskTokens, 1, totalTokens ?? FACTORY_MAX_TOKEN_LIMIT);
   const models: FactoryModelProfile[] = list(request.models, 32).map(value => {
     const model = record(value);
     const connection = record(model.connection);
@@ -95,6 +96,7 @@ export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest 
     return { id: identifier(group.id), maxConcurrent: integer(group.maxConcurrent, 1, 32) };
   });
   new FactoryModelPool(models, resourceGroups);
+  ensure(totalTokens !== null || factoryAllowsUnlimitedBudget(models), "Unlimited budget requires exclusively local models");
   const coordinator = record(request.coordinator);
   ensure(coordinator.stagedPlanning === undefined || typeof coordinator.stagedPlanning === "boolean", "Invalid staged planning setting");
   const roles = record(coordinator.roles);
@@ -107,8 +109,10 @@ export function parseFactoryCreateRequest(value: unknown): FactoryCreateRequest 
     judge: roleSettings(roles.judge, models, "judge"),
     ...(roles.critic === undefined ? {} : { critic: roleSettings(roles.critic, models, "critic") })
   };
-  const criticTokenBudget = roleConfigs.critic ? integer(coordinator.criticTokenBudget ?? Math.min(totalTokens, Math.max(roleConfigs.critic.reservationTokens, Math.floor(totalTokens / 4))), roleConfigs.critic.reservationTokens, totalTokens) : undefined;
-  ensure(Object.values(roleConfigs).every(role => role.reservationTokens <= totalTokens) &&
+  const defaultCriticBudget = totalTokens === null || !roleConfigs.critic ? undefined : Math.min(totalTokens, Math.max(roleConfigs.critic.reservationTokens, Math.floor(totalTokens / 4)));
+  const criticLimit = coordinator.criticTokenBudget ?? defaultCriticBudget;
+  const criticTokenBudget = roleConfigs.critic && criticLimit !== undefined ? integer(criticLimit, roleConfigs.critic.reservationTokens, totalTokens ?? FACTORY_MAX_TOKEN_LIMIT) : undefined;
+  ensure((totalTokens === null || Object.values(roleConfigs).every(role => role.reservationTokens <= totalTokens)) &&
     (perTaskTokens === undefined || roleConfigs.worker.reservationTokens <= perTaskTokens && roleConfigs.judge.reservationTokens <= perTaskTokens), "Role reservation exceeds budget");
   return {
     name: str(request.name, 256), repositoryPath, baseRevision, objective: str(request.objective, 65536), autonomy: request.autonomy as FactoryAutonomy,

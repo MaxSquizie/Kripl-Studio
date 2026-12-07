@@ -88,6 +88,7 @@ export interface FactoryTaskState {
   extraAttempts?: number;
   recoveryDiagnostic?: string;
   graphRecoveryFailures?: number;
+  graphRecoveryResponse?: string;
   workerDiagnostic?: string;
   attemptId?: string;
   workerId?: string;
@@ -256,7 +257,7 @@ export type FactoryEvent =
   | { type: "task.retried"; taskId: string }
   | { type: "task.replan-attempted"; taskId: string }
   | { type: "task.replan-failed"; taskId: string; reason: string }
-  | { type: "task.graph-recovery-failed"; taskId: string; reason: string }
+  | { type: "task.graph-recovery-failed"; taskId: string; reason: string; response?: string }
   | { type: "task.replanned"; taskId: string; instruction: string }
   | { type: "task.cancelled"; taskId: string }
   | ({ type: "task.integrated"; revision: string; gate: FactoryGateEvidence; judge: FactoryJudgeEvidence } & Attempt);

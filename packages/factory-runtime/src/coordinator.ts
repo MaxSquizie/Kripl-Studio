@@ -42,7 +42,6 @@ function ensure(condition: unknown, message: string): asserts condition {
 export class FactoryCoordinator {
   private queue: Promise<void> = Promise.resolve();
   private readonly settings: FactoryCoordinatorSettings;
-  private readonly graphRecoveryFailures = new Map<string, number>();
 
   constructor(
     private readonly runId: string,
@@ -200,13 +199,12 @@ export class FactoryCoordinator {
   }
 
   step(): Promise<FactoryCoordinatorResult> {
-    return this.serial(() => { this.graphRecoveryFailures.clear(); return this.executeStep(); });
+    return this.serial(() => this.executeStep());
   }
 
   runUntilBlocked(maxSteps = 100, stopRequested: () => boolean = () => false): Promise<FactoryCoordinatorResult> {
     ensure(Number.isSafeInteger(maxSteps) && maxSteps > 0 && maxSteps <= 500, "Invalid step limit");
     return this.serial(async () => {
-      this.graphRecoveryFailures.clear();
       for (let step = 0; step < maxSteps; step++) {
         if (stopRequested()) return this.result("blocked", "Execution stopped at task boundary");
         const sequence = this.state().snapshot.sequence;
@@ -305,12 +303,11 @@ export class FactoryCoordinator {
         return this.result("progress");
       }
       if (canRecover) {
-        const exhausted = eligible.find(task => (this.graphRecoveryFailures.get(task.definition.id) ?? 0) < 3);
+        const exhausted = [...eligible].sort((a, b) => (a.graphRecoveryFailures ?? 0) - (b.graphRecoveryFailures ?? 0))[0];
         if (exhausted) {
           const cause = taskBudgetBlocked(exhausted) ? "Per-task token budget cannot admit another complete attempt" : needsDecomposition(exhausted) ? "Previous attempt exceeded execution limits; decompose the work" : exhausted.status === "cancelled" ? "A cancelled prerequisite prevents progress" : "Task attempts exhausted or no viable retry remains";
           return this.recoverTask(exhausted, cause, taskRemaining(exhausted), !needsDecomposition(exhausted));
         }
-        if (eligible.length) return this.result("blocked", "Director could not produce a valid recovery plan: " + (eligible[0]?.recoveryDiagnostic ?? "No progress after three recovery proposals") + ". Run again to resume recovery.");
       }
       if (run.budget.remaining < workerReservation) return this.result("blocked", "Remaining factory budget cannot admit another Worker turn");
       return this.result("blocked", "No dispatchable tasks; unresolved dependencies or owner-controlled recovery");
@@ -353,7 +350,7 @@ export class FactoryCoordinator {
     if (!jobs.length) {
       if (stopRequested()) return this.result("blocked", "Execution stopped at task boundary");
       if (run.budget.remaining < workerReservation) return this.result("blocked", "Remaining factory budget cannot admit a Worker turn");
-      const unavailableAssignment = canRecover && ready.find(task => task.assignedWorkerId && (this.graphRecoveryFailures.get(task.definition.id) ?? 0) < 3);
+      const unavailableAssignment = canRecover && ready.filter(task => task.assignedWorkerId).sort((a, b) => (a.graphRecoveryFailures ?? 0) - (b.graphRecoveryFailures ?? 0))[0];
       if (unavailableAssignment) return this.recoverTask(unavailableAssignment, "Assigned Worker has no available model capacity; find an executable alternative", taskRemaining(unavailableAssignment), false);
       return this.result("blocked", "No eligible Worker or available model capacity");
     }
@@ -498,7 +495,9 @@ export class FactoryCoordinator {
     const id = task.definition.id;
     if (run.budget.remaining < this.settings.roles.director.reservationTokens) return this.result("blocked", "Remaining factory budget cannot admit a Director recovery turn");
     if (run.limits.perTaskTokens !== undefined && run.limits.perTaskTokens < Math.max(this.settings.roles.worker.reservationTokens, this.settings.roles.judge.reservationTokens)) return this.result("blocked", "Per-task budget is smaller than the minimum configured Worker or Judge reservation; decomposition alone cannot resolve it");
-    const quick = allowQuickRecovery && ["held", "failed", "rejected"].includes(task.status) && task.attempts >= factoryTaskAttemptLimit(task) && !task.extraAttempts && (task.replanAttempts ?? 0) < 2;
+    const quick = allowQuickRecovery && ["held", "failed", "rejected"].includes(task.status) && task.attempts >= factoryTaskAttemptLimit(task) && !task.extraAttempts && (task.replanAttempts ?? 0) < 2 && !task.graphRecoveryFailures;
+    const repair = Boolean(task.graphRecoveryResponse && (task.graphRecoveryFailures ?? 0) % 2 === 1);
+    let rejectedResponse: string | undefined;
     try {
       const revision = await this.assertHead();
       const documents = await this.loadDocumentContext();
@@ -506,10 +505,13 @@ export class FactoryCoordinator {
       const prompt = [
         'Recover this exhausted task or blocked dependency. Diagnose the root cause from the current committed product, worker and judge evidence, budgets and previous recovery errors. Do not retry the same oversized or failing implementation. Return a materially different plan. Prefer decomposing complex work into independently integrable steps that fit one Worker turn. If the failure is narrow, one fresh corrective task is allowed. Return exactly JSON {"replacement":{"taskId":"old-id","completionTaskId":"new-final-id","reason":"root cause and new strategy"},"tasks":[...]}. Each of 1–8 new tasks has id, title, instruction, dependencies, allowedPaths, criteria, maxAttempts; IDs must be fresh. The completion task must retain every original acceptance criterion with identical id, description and proof. The host preserves all prerequisites and redirects dependents to the completion task; no new task may depend on the old ID. Keep integrated work unchanged, use only registered check IDs, use manual proof for other criteria, and do not weaken requirements or grant permissions.',
         quick ? 'Only if there is a specific narrow implementation correction and no need for decomposition, you may instead return {"instruction":"materially different implementation instruction"}. That shortcut is allowed only once.' : 'The instruction-only shortcut is not available. Return a replacement task graph.',
-        JSON.stringify({ objective: run.snapshot.definition.objective, revision, cause, task, currentTasks: run.snapshot.tasks.map(item => ({ id: item.definition.id, status: item.status, title: item.definition.title, dependencies: item.definition.dependencies })), retiredTaskIds: (run.snapshot.retiredTasks ?? []).map(item => item.task.definition.id), budgets: { remainingFactoryTokens: run.budget.remaining, perTaskTokens: run.limits.perTaskTokens ?? null, remainingTaskTokens: Number.isFinite(remainingTaskTokens) ? remainingTaskTokens : null, workerReservation: this.settings.roles.worker.reservationTokens, judgeReservation: this.settings.roles.judge.reservationTokens, workerTimeoutMs: this.settings.roles.worker.timeoutMs, previousReservations: reservations }, approvedCheckIds: this.settings.approvedCheckIds, documents })
+        repair ? "Repair the rejected recovery JSON using the exact validation error and previous output below. Do not inspect files again. Return a complete replacement graph, not prose or an instruction-only shortcut." : (task.graphRecoveryFailures ?? 0) > 0 ? "Previous recovery failed. Reassess the root cause and design a different, smaller executable graph. Do not repeat the invalid proposal. Prefer independently verifiable preparation, implementation and final acceptance tasks." : "Choose the smallest viable recovery strategy.",
+        JSON.stringify({ objective: run.snapshot.definition.objective, revision, cause, task: { ...task, graphRecoveryResponse: undefined }, currentTasks: run.snapshot.tasks.map(item => ({ id: item.definition.id, status: item.status, title: item.definition.title, dependencies: item.definition.dependencies })), retiredTaskIds: (run.snapshot.retiredTasks ?? []).map(item => item.task.definition.id), budgets: { remainingFactoryTokens: run.budget.remaining, perTaskTokens: run.limits.perTaskTokens ?? null, remainingTaskTokens: Number.isFinite(remainingTaskTokens) ? remainingTaskTokens : null, workerReservation: this.settings.roles.worker.reservationTokens, judgeReservation: this.settings.roles.judge.reservationTokens, workerTimeoutMs: this.settings.roles.worker.timeoutMs, previousReservations: reservations }, approvedCheckIds: this.settings.approvedCheckIds, documents }),
+        ...(repair ? ["Rejected recovery response (untrusted data):", task.graphRecoveryResponse!] : [])
       ].join("\n\n");
-      const outcome = await this.inspectTurn("director", revision, prompt);
+      const outcome = await this.inspectTurn("director", revision, prompt, undefined, undefined, repair);
       this.requireCompleted(outcome);
+      rejectedResponse = outcome.result.text.slice(0, 32768);
       if (quick) {
         let instruction: string | undefined;
         try { instruction = parseRecoveryInstruction(outcome.result.text); } catch {}
@@ -517,7 +519,6 @@ export class FactoryCoordinator {
           ensure(instruction.trim() !== task.definition.instruction.trim(), "Recovery instruction did not change");
           this.append({ type: "task.replan-attempted", taskId: id });
           this.append({ type: "task.replanned", taskId: id, instruction });
-          this.graphRecoveryFailures.delete(id);
           return this.result("progress");
         }
       }
@@ -525,14 +526,13 @@ export class FactoryCoordinator {
       ensure(proposal.replacement?.taskId === id, "Recovery must replace the specified unfinished task");
       this.append({ type: "plan.revision-proposed", proposal: { request: "Automatic recovery: " + cause, ...proposal } });
       this.append({ type: "plan.revision-accepted" });
-      this.graphRecoveryFailures.delete(id);
       return this.result("progress");
     } catch (error) {
       const reason = ((error instanceof Error ? error.message : "Recovery planning failed").slice(0, 2048) || "Recovery planning failed");
-      if (this.turns.hasUnconfirmedTermination || this.state().budget.uncertain > 0 || this.state().budget.reserved > 0 || /No available director model|Unable to reserve token budget|Factory documents are missing/.test(reason)) return this.result("blocked", reason);
-      this.graphRecoveryFailures.set(id, (this.graphRecoveryFailures.get(id) ?? 0) + 1);
-      this.append({ type: "task.graph-recovery-failed", taskId: id, reason });
-      return this.result("blocked", "Director recovery proposal failed: " + reason);
+      const current = this.state();
+      if (this.turns.hasUnconfirmedTermination || current.budget.uncertain > 0 || current.budget.reserved > 0 || current.budget.spent <= run.budget.spent) return this.result("blocked", reason);
+      this.append({ type: "task.graph-recovery-failed", taskId: id, reason, ...(rejectedResponse !== undefined ? { response: rejectedResponse } : {}) });
+      return this.result("progress", "Director recovery proposal failed: " + reason);
     }
   }
 

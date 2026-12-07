@@ -490,8 +490,11 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
     ensure(state.phase === "running" && state.definition.autonomy !== "strict-plan" && state.autoConfirmRequests === true && state.autonomousAcceptance === true && !state.pendingPlanRevision, "Automatic graph recovery is not authorized");
     ensure(!state.tasks.some(item => ["running", "submitted", "review", "verified"].includes(item.status)) && ["queued", "held", "failed", "rejected", "cancelled"].includes(task.status), "Graph recovery requires an idle unfinished task");
     ensure(nonempty(event.reason) && event.reason.length <= 2048, "Invalid graph recovery diagnostic");
+    ensure(event.response === undefined || (typeof event.response === "string" && event.response.length <= 32768), "Invalid rejected recovery response");
     task.graphRecoveryFailures = (task.graphRecoveryFailures ?? 0) + 1;
     task.recoveryDiagnostic = event.reason;
+    if (event.response !== undefined) task.graphRecoveryResponse = event.response;
+    else delete task.graphRecoveryResponse;
     return;
   }
   if (event.type === "task.replan-attempted" || event.type === "task.replanned" || event.type === "task.replan-failed") {

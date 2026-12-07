@@ -54,6 +54,7 @@ async function fixture(t, options = {}) {
   models.setAvailable("local", true);
   const launches = [];
   let directorCalls = 0;
+  let invalidRecoveries = 0;
   const directorPrompts = [];
   let judgeCalls = 0;
   const judgePrompts = [];
@@ -82,7 +83,15 @@ async function fixture(t, options = {}) {
           if (options.critic && message.includes("Resolve material Critic findings")) {
             response = JSON.stringify({ tasks: [{ id: "c", title: "Handle boundary input", instruction: "Create c.txt for boundary handling", dependencies: ["a", "b"], allowedPaths: ["c.txt"], criteria: [{ id: "c", description: "Boundary handling", proof: { kind: "check", checkId: "c" } }], maxAttempts: 2 }] });
           } else if (options.decompose && message.includes("Recover this exhausted task")) {
-            if (message.includes("That shortcut is allowed only once") && !options.perTaskTokens) response = JSON.stringify({ instruction: "Try a narrower implementation of the second file" });
+            if (invalidRecoveries < (options.invalidRecoveries ?? 0)) {
+              invalidRecoveries++;
+              if (invalidRecoveries % 2 === 0) {
+                assert.equal(launch.access, "no-tools");
+                assert.match(message, /Rejected recovery response/);
+                assert.ok(message.includes("malformed-" + (invalidRecoveries - 1)));
+              }
+              response = "malformed-" + invalidRecoveries;
+            } else if (message.includes("That shortcut is allowed only once") && !options.perTaskTokens) response = JSON.stringify({ instruction: "Try a narrower implementation of the second file" });
             else response = JSON.stringify({
               replacement: { taskId: "b", completionTaskId: "b-accept", reason: "Split the repeatedly failing implementation into preparation and completion" },
               tasks: [
@@ -581,3 +590,20 @@ for (const options of [{}, { perTaskTokens: 70 }]) {
     assert.equal(f.git("rev-parse", "HEAD"), f.base);
   });
 }
+
+
+test("Director adapts beyond three rejected recovery proposals in the same unattended execution", async t => {
+  const f = await fixture(t, { recover: true, decompose: true, autonomy: "autonomous", perTaskTokens: 70, totalTokens: 2000, invalidRecoveries: 4 });
+  await f.coordinator.proposePlan();
+  await f.coordinator.step();
+  const integrated = f.store.get("run").snapshot.tasks[0];
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed", result.reason);
+  assert.deepEqual(result.snapshot.snapshot.tasks[0], integrated);
+  const retired = result.snapshot.snapshot.retiredTasks[0].task;
+  assert.equal(retired.graphRecoveryFailures, 4);
+  assert.equal(retired.graphRecoveryResponse, "malformed-4");
+  assert.ok(result.snapshot.snapshot.tasks.every(task => task.status === "integrated"));
+  assert.ok(f.directorPrompts.some(prompt => prompt.includes("Rejected recovery response") && prompt.includes("malformed-3")));
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+});

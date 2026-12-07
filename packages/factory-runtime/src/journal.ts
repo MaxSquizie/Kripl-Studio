@@ -35,6 +35,7 @@ export interface FabricState {
   intents: Record<string, IntegrationIntent>;
   evidence: EvidenceRecord[];
   acceptances: Record<string, OwnerAcceptance>;
+  replanProposal: TaskNode[] | null;
   tokenUsage: number;
   tokenOverrun: number;
 }
@@ -43,6 +44,9 @@ export type FactoryEvent =
   | { kind: "run_created"; config: FabricRunConfig; roles: RoleSettings[]; checks: CheckDefinition[] }
   | { kind: "tasks_added"; tasks: TaskNode[] }
   | { kind: "tasks_revised"; tasks: TaskNode[] }
+  | { kind: "replan_proposed"; tasks: TaskNode[] }
+  | { kind: "replan_accepted" }
+  | { kind: "replan_discarded" }
   | { kind: "attempt_started"; taskId: string; attemptId: string; attemptNo: number }
   | { kind: "candidate_sealed"; taskId: string; attemptId: string; revision: string; files: string[] }
   | {
@@ -70,6 +74,7 @@ export function emptyFabricState(): FabricState {
     intents: {},
     evidence: [],
     acceptances: {},
+    replanProposal: null,
     tokenUsage: 0,
     tokenOverrun: 0
   };
@@ -237,8 +242,111 @@ function applyTasksRevised(state: FabricState, event: Extract<FactoryEvent, { ki
   }
 }
 
+function assertNeverStarted(state: FabricState, taskId: string): void {
+  const taskState = state.tasks[taskId];
+  if (!taskState) {
+    return;
+  }
+  if (taskState.attemptCount > 0 || taskState.currentAttemptId !== null || taskState.lastAttemptId !== null) {
+    throw new FactoryJournalError(`attempted task contract "${taskId}" is immutable`);
+  }
+  if (taskState.status !== "queued") {
+    throw new FactoryJournalError(
+      `only queued tasks can be revised, task "${taskId}" is "${taskState.status}"`
+    );
+  }
+}
+
+function validateReplanTasks(
+  state: FabricState,
+  event: Extract<FactoryEvent, { kind: "replan_proposed" }>,
+  requireNoPending = true
+): void {
+  requireRun(state);
+  if (requireNoPending && state.replanProposal !== null) {
+    throw new FactoryJournalError("a replan proposal is already pending");
+  }
+  if (!Array.isArray(event.tasks)) {
+    throw new FactoryJournalError("replan_proposed requires a task list");
+  }
+  const knownCheckIds = new Set(state.checks.map((check) => check.id));
+  const proposedIds = new Set<string>();
+  for (const task of event.tasks) {
+    if (proposedIds.has(task.id)) {
+      throw new FactoryJournalError(`duplicate replan task id "${task.id}"`);
+    }
+    proposedIds.add(task.id);
+    assertNeverStarted(state, task.id);
+    try {
+      validateTaskNode(task, knownCheckIds);
+    } catch (error) {
+      throw new FactoryJournalError(error instanceof Error ? error.message : String(error));
+    }
+  }
+  const replacements = new Map(event.tasks.map((task) => [task.id, task]));
+  const merged = Object.values(state.tasks)
+    .map((taskState) => replacements.get(taskState.node.id) ?? taskState.node)
+    .concat(event.tasks.filter((task) => !state.tasks[task.id]));
+  try {
+    validateDependencyGraph(merged);
+  } catch (error) {
+    throw new FactoryJournalError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function applyReplanProposed(state: FabricState, event: Extract<FactoryEvent, { kind: "replan_proposed" }>): void {
+  validateReplanTasks(state, event);
+  state.replanProposal = event.tasks.map((task) => structuredClone(task));
+}
+
+function applyReplanAccepted(state: FabricState): void {
+  const proposal = state.replanProposal;
+  if (proposal === null) {
+    throw new FactoryJournalError("no replan proposal is pending");
+  }
+  validateReplanTasks(state, { kind: "replan_proposed", tasks: proposal }, false);
+  for (const task of proposal) {
+    const taskState = state.tasks[task.id];
+    if (taskState) {
+      taskState.node = structuredClone(task);
+    } else {
+      state.tasks[task.id] = {
+        node: structuredClone(task),
+        status: "queued",
+        attemptCount: 0,
+        currentAttemptId: null,
+        lastAttemptId: null
+      };
+    }
+  }
+  state.replanProposal = null;
+}
+
+function applyReplanDiscarded(state: FabricState): void {
+  if (state.replanProposal === null) {
+    throw new FactoryJournalError("no replan proposal is pending");
+  }
+  state.replanProposal = null;
+}
+
+export function proposeReplan(state: FabricState): FactoryEvent | null {
+  if (state.replanProposal !== null) {
+    return null;
+  }
+  const exhausted = Object.values(state.tasks).some(
+    (taskState) => taskState.status === "failed" && taskState.attemptCount === taskState.node.maxAttempts
+  );
+  if (!exhausted) {
+    return null;
+  }
+  return { kind: "replan_proposed", tasks: [] };
+}
+
 function applyAttemptStarted(state: FabricState, event: Extract<FactoryEvent, { kind: "attempt_started" }>): void {
   requireRun(state);
+  if (state.replanProposal !== null) {
+    throw new FactoryJournalError("dispatch is blocked while a replan proposal is pending");
+  }
   const task = requireTask(state, event.taskId);
   if (event.attemptNo !== task.attemptCount + 1) {
     throw new FactoryJournalError(
@@ -506,6 +614,15 @@ export function applyEvent(state: FabricState, event: FactoryEvent): FabricState
       break;
     case "tasks_revised":
       applyTasksRevised(next, event);
+      break;
+    case "replan_proposed":
+      applyReplanProposed(next, event);
+      break;
+    case "replan_accepted":
+      applyReplanAccepted(next);
+      break;
+    case "replan_discarded":
+      applyReplanDiscarded(next);
       break;
     case "attempt_started":
       applyAttemptStarted(next, event);

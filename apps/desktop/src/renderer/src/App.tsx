@@ -20,6 +20,8 @@ import { WorkspaceSearchPalette, type WorkspaceSearchMode } from "./WorkspaceSea
 import { CommandPalette, type CommandItem } from "./CommandPalette";
 import { ContextMenu, type ContextMenuState } from "./ContextMenu";
 import { ToastStack, type ToastItem, type ToastKind } from "./Toasts";
+import { ModeSwitch, type WorkspaceMode } from "./factory/ModeSwitch";
+import { FabricsPanel } from "./factory/FabricsPanel";
 
 function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`;
@@ -399,6 +401,9 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [lightboxSrc]);
   const [terminalVisible, setTerminalVisible] = useState(false);
+  const [mode, setMode] = useState<WorkspaceMode>(() =>
+    readStored("kripl.workspaceMode", "agent") === "factory" ? "factory" : "agent"
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [workspaceSearchMode, setWorkspaceSearchMode] = useState<WorkspaceSearchMode | null>(null);
@@ -603,6 +608,10 @@ export function App() {
   useEffect(() => {
     writeStored("kripl.contextWindow", contextWindowOverride ? String(contextWindowOverride) : "");
   }, [contextWindowOverride]);
+
+  useEffect(() => {
+    writeStored("kripl.workspaceMode", mode);
+  }, [mode]);
 
   useEffect(() => {
     function onShortcut(event: KeyboardEvent) {
@@ -2431,6 +2440,8 @@ export function App() {
   const sortedSessions = useMemo(() => [...sessions].sort((a, b) => b.modifiedAt - a.modifiedAt), [sessions]);
   const sessionRail = useMemo(() => (
         <aside className="session-rail">
+          <ModeSwitch mode={mode} onChange={setMode} />
+          {mode === "agent" ? (
           <CollapsibleDetails
             className="status-card session-card"
             bodyClassName="sessions-body"
@@ -2589,6 +2600,9 @@ export function App() {
               </>
             )}
           </CollapsibleDetails>
+          ) : (
+            <FabricsPanel />
+          )}
 
           <RecentProjectsCard
             projects={recentProjects}
@@ -2603,7 +2617,7 @@ export function App() {
     sessions, sortedSessions, sessionSearchOpen, sessionQuery, sessionHits, renamingPath,
     renameValue, liveSessionPaths, liveProjectPaths, recentProjects, startSessionAction,
     resumeSessionAction, renameSessionAction, openSessionMenuAction, openProjectMenuAction,
-    openRecentProjectAction, refreshSessions]);
+    openRecentProjectAction, refreshSessions, mode]);
 
   return (
     <div className={"app-shell" + (terminalVisible ? " terminal-open" : "")}>

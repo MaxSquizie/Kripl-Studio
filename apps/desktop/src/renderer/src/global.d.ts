@@ -1,4 +1,5 @@
 import type { AgentEvent, AgentStatus, AttachedFile, AgentInteractionResponse, AgentSessionSearchHit, AgentSessionInfo, AgentSessionSnapshot, AgentSessionSummary, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
+import type { FactoryKriplSurface } from "./factory/factory-ipc";
 
 declare module "*.png" {
   const src: string;
@@ -123,6 +124,6 @@ declare global {
       setTerminalPanelVisible(visible: boolean): Promise<void>;
       onTerminalEvent(listener: (event: TerminalEvent) => void): () => void;
       onAgentEvent(listener: (event: AgentEvent) => void): () => void;
-    };
+    } & FactoryKriplSurface;
   }
 }

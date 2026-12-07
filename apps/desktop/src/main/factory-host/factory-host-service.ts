@@ -34,7 +34,7 @@ import type {
   TaskStepResult
 } from "@kripl/factory-runtime";
 import { PiFactoryAgentHost } from "@kripl/pi-adapter";
-import type { FactoryAgentRole } from "@kripl/pi-adapter";
+import type { FactoryAgentRole, FactoryAgentTurnUsage } from "@kripl/pi-adapter";
 import { runAdmitted } from "../admission.js";
 import { appendApprovedCheck, readApprovedChecks } from "./check-approvals.js";
 import type { ApprovedCheckRecord } from "./check-approvals.js";
@@ -77,6 +77,7 @@ export interface FactoryHostServiceOptions {
   defaultTurnTimeoutMs?: number;
   terminationTimeoutMs?: number;
   nativeDialogs?: FactoryNativeDialogs;
+  contextWindow?: number;
 }
 
 export interface FactoryExecutionRef {
@@ -238,6 +239,9 @@ export interface FactoryTurnActivity {
   phase: "running" | "completed" | "failed";
   startedAt: number;
   finishedAt: number | null;
+  contextWindow?: number | null;
+  contextTokens?: number | null;
+  usedTokens?: number | null;
 }
 
 export interface FactoryExecutionActivity {
@@ -444,15 +448,18 @@ class PiAgentTurnHost implements AgentTurnHost {
   private readonly piHost: PiFactoryAgentHost;
   private readonly resolveModelId: (role: RoleName) => string;
   private readonly onActivity: FactoryTurnActivityObserver;
+  private readonly contextWindow: number | null;
 
   constructor(
     piHost: PiFactoryAgentHost,
     resolveModelId: (role: RoleName) => string,
-    onActivity: FactoryTurnActivityObserver
+    onActivity: FactoryTurnActivityObserver,
+    contextWindow: number | null
   ) {
     this.piHost = piHost;
     this.resolveModelId = resolveModelId;
     this.onActivity = onActivity;
+    this.contextWindow = contextWindow;
   }
 
   async runTurn(request: AgentTurnRequest): Promise<AgentTurnResult> {
@@ -463,9 +470,13 @@ class PiAgentTurnHost implements AgentTurnHost {
       modelId,
       phase: "running",
       startedAt: Date.now(),
-      finishedAt: null
+      finishedAt: null,
+      contextWindow: this.contextWindow,
+      contextTokens: null,
+      usedTokens: null
     };
     this.onActivity(started, "started");
+    let turnUsage: FactoryAgentTurnUsage | null = null;
     try {
       const result = await runAdmitted(modelId, async () => {
         const turn = await piHost.runTurn({
@@ -476,6 +487,7 @@ class PiAgentTurnHost implements AgentTurnHost {
           ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
           ...(request.signal !== undefined ? { signal: request.signal } : {})
         });
+        turnUsage = turn.usage;
         return {
           role: request.role,
           turnSessionId: turn.sessionId ?? null,
@@ -483,6 +495,19 @@ class PiAgentTurnHost implements AgentTurnHost {
           usage: turn.usage
         };
       });
+      if (turnUsage !== null) {
+        if (
+          typeof turnUsage.inputTokens === "number" ||
+          typeof turnUsage.outputTokens === "number"
+        ) {
+          started.usedTokens =
+            (typeof turnUsage.inputTokens === "number" ? turnUsage.inputTokens : 0) +
+            (typeof turnUsage.outputTokens === "number" ? turnUsage.outputTokens : 0);
+        }
+        if (typeof turnUsage.contextTokens === "number") {
+          started.contextTokens = turnUsage.contextTokens;
+        }
+      }
       this.onActivity(started, "completed");
       return result;
     } catch (error) {
@@ -535,6 +560,16 @@ export class FactoryHostService {
     }
     if (options.endpoint !== undefined && typeof options.endpoint !== "string") {
       throw new FactoryHostError("endpoint must be a string");
+    }
+    if (
+      options.contextWindow !== undefined &&
+      (
+        typeof options.contextWindow !== "number" ||
+        !Number.isFinite(options.contextWindow) ||
+        options.contextWindow <= 0
+      )
+    ) {
+      throw new FactoryHostError("contextWindow must be a positive finite number");
     }
     this.options = options;
     this.endpoint =
@@ -614,7 +649,8 @@ export class FactoryHostService {
           phase: event,
           finishedAt: Date.now()
         });
-      }
+      },
+      this.options.contextWindow ?? null
     );
     const host = new FencedAgentTurnHost(inner, this.turnFencing, runId);
     this.agentHosts.set(runId, host);

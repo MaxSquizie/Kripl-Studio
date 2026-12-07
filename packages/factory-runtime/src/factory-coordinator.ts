@@ -75,6 +75,38 @@ export interface TaskIntegrationResult {
   sequence: number;
 }
 
+export interface OwnerAcceptanceRecord {
+  runId: string;
+  executionId: string;
+  taskId: string;
+  attemptId: string;
+  revision: string;
+  sequence: number;
+}
+
+export type ContinuousStopReason =
+  | "completed"
+  | "paused"
+  | "stopped"
+  | "bound_reached"
+  | "task_failed"
+  | "unavailable_verification"
+  | "acceptance_hold"
+  | "blocked";
+
+export interface ContinuousRunResult {
+  runId: string;
+  executionId: string;
+  stopReason: ContinuousStopReason;
+  detail: string | null;
+  stoppedTaskId: string | null;
+  stepsExecuted: number;
+  steps: readonly TaskStepResult[];
+  sequence: number;
+}
+
+const NO_PREVIOUS_REVISION = "0".repeat(40);
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -235,6 +267,7 @@ export class FactoryCoordinator {
   private readonly parsePlan: typeof parsePlanSubmission;
   private readonly integrationStep: typeof nextIntegrationStep;
   private activeExecution: ExecutionSnapshot | null = null;
+  private pendingControl: ExecutionControlRequest | null = null;
 
   constructor(store: FactorySqliteStore, workspace: GitWorkspaceHost, gate: GateRunner, agentHost: AgentTurnHost) {
     if (!store) {
@@ -272,12 +305,14 @@ export class FactoryCoordinator {
     const resolved = executionId === undefined ? randomUUID() : requireNonEmptyString(executionId, "execution id");
     const snapshot: ExecutionSnapshot = { executionId: resolved, control: "run" };
     this.activeExecution = snapshot;
+    this.pendingControl = null;
     return { ...snapshot };
   }
 
   endExecution(executionId: string): void {
     this.matchExecution(executionId);
     this.activeExecution = null;
+    this.pendingControl = null;
   }
 
   requestControl(executionId: string, request: ExecutionControlRequest): ExecutionSnapshot {
@@ -285,12 +320,25 @@ export class FactoryCoordinator {
       throw new FactoryCoordinatorError(`unknown execution control request "${String(request)}"`);
     }
     const execution = this.matchExecution(executionId);
-    const updated: ExecutionSnapshot = { executionId: execution.executionId, control: controlToState(request) };
-    this.activeExecution = updated;
-    return { ...updated };
+    this.pendingControl = request;
+    return { ...execution };
+  }
+
+  applyPendingControl(executionId: string): BoundaryDecision {
+    const execution = this.matchExecution(executionId);
+    if (this.pendingControl !== null && this.activeExecution !== null) {
+      const pending = this.pendingControl;
+      this.pendingControl = null;
+      this.activeExecution = { executionId: execution.executionId, control: controlToState(pending) };
+    }
+    return this.boundaryDecision(executionId);
   }
 
   observeBoundary(executionId: string): BoundaryDecision {
+    return this.applyPendingControl(executionId);
+  }
+
+  private boundaryDecision(executionId: string): BoundaryDecision {
     const execution = this.matchExecution(executionId);
     if (execution.control === "stopped") {
       return "stop";
@@ -402,6 +450,48 @@ export class FactoryCoordinator {
     }
     const sequence = this.appendJournal(runId, [{ kind: "replan_accepted" }], expectedSequence);
     return { runId, executionId, acceptedTaskIds: proposal.map((task) => task.id), sequence };
+  }
+
+  recordOwnerAcceptance(executionId: string, runId: string, taskId: string, expectedSequence: number): OwnerAcceptanceRecord {
+    const execution = this.matchExecution(executionId);
+    requireNonEmptyString(runId, "run id");
+    requireNonEmptyString(taskId, "task id");
+    const entry = this.store.listRuns().find((candidate) => candidate.id === runId);
+    if (entry === undefined) {
+      throw new FactoryCoordinatorError(`unknown run "${runId}"`);
+    }
+    if (entry.interrupted) {
+      throw new FactoryCoordinatorError(
+        `run "${runId}" is flagged interrupted and requires explicit host recovery before acceptance`
+      );
+    }
+    this.assertSequence(runId, expectedSequence);
+    const state = this.store.state(runId);
+    if (state.config === null) {
+      throw new FactoryCoordinatorError(`run "${runId}" has no created planning configuration`);
+    }
+    const task = state.tasks[taskId];
+    if (task === undefined) {
+      throw new FactoryCoordinatorError(`unknown task "${taskId}"`);
+    }
+    const attemptId = task.currentAttemptId;
+    if (attemptId === null) {
+      throw new FactoryCoordinatorError(
+        `task "${taskId}" has no active attempt; owner acceptance binds only to the current attempt`
+      );
+    }
+    const candidate = state.candidates[attemptId];
+    if (candidate === undefined) {
+      throw new FactoryCoordinatorError(
+        `attempt "${attemptId}" has no sealed candidate; owner acceptance binds only to a sealed revision`
+      );
+    }
+    const sequence = this.appendJournal(
+      runId,
+      [{ kind: "owner_acceptance_recorded", taskId, attemptId, revision: candidate.revision }],
+      expectedSequence
+    );
+    return { runId, executionId: execution.executionId, taskId, attemptId, revision: candidate.revision, sequence };
   }
 
   async runStep(
@@ -755,7 +845,7 @@ export class FactoryCoordinator {
     }
 
     const observedBefore = await this.workspace.resultRevision();
-    const previousRevision = observedBefore ?? "";
+    const previousRevision = observedBefore ?? NO_PREVIOUS_REVISION;
     const preparation = await this.workspace.prepareIntegration(step.candidateRevision);
     if (preparation.kind === "conflict") {
       throw new FactoryCoordinatorError(
@@ -813,11 +903,7 @@ export class FactoryCoordinator {
     }
 
     try {
-      await this.workspace.promote(
-        targetRevision,
-        previousRevision.length === 0 ? null : previousRevision,
-        evidence
-      );
+      await this.workspace.promote(targetRevision, observedBefore, evidence);
     } catch (error) {
       throw new FactoryCoordinatorError(
         `promotion of task "${step.taskId}" to "${targetRevision}" failed; the integration intent remains pending and dispatch stays blocked until explicit host reconciliation: ${errorMessage(error)}`
@@ -847,6 +933,144 @@ export class FactoryCoordinator {
       observedRevision,
       sequence: this.store.sequence(runId)
     };
+  }
+
+  async runContinuous(
+    executionId: string,
+    runId: string,
+    stepBound?: number | undefined
+  ): Promise<ContinuousRunResult> {
+    this.matchExecution(executionId);
+    requireNonEmptyString(runId, "run id");
+    if (stepBound !== undefined && (!Number.isInteger(stepBound) || stepBound <= 0)) {
+      throw new FactoryCoordinatorError("step bound must be a positive integer");
+    }
+    const entry = this.store.listRuns().find((candidate) => candidate.id === runId);
+    if (entry === undefined) {
+      throw new FactoryCoordinatorError(`unknown run "${runId}"`);
+    }
+    if (entry.interrupted) {
+      throw new FactoryCoordinatorError(
+        `run "${runId}" is flagged interrupted and requires explicit host recovery before new work`
+      );
+    }
+    const initialState = this.store.state(runId);
+    if (initialState.config === null) {
+      throw new FactoryCoordinatorError(`run "${runId}" has no created planning configuration`);
+    }
+    const bound = Math.min(stepBound ?? initialState.config.maxSteps, initialState.config.maxSteps);
+    const steps: TaskStepResult[] = [];
+    const finish = (
+      stopReason: ContinuousStopReason,
+      detail: string | null,
+      stoppedTaskId: string | null
+    ): ContinuousRunResult => ({
+      runId,
+      executionId,
+      stopReason,
+      detail,
+      stoppedTaskId,
+      stepsExecuted: steps.length,
+      steps,
+      sequence: this.store.sequence(runId)
+    });
+    for (let stepNo = 0; stepNo < bound; stepNo += 1) {
+      const decision = this.observeBoundary(executionId);
+      if (decision === "pause") {
+        return finish("paused", null, null);
+      }
+      if (decision === "stop") {
+        return finish("stopped", null, null);
+      }
+      const state = this.store.state(runId);
+      if (state.replanProposal !== null) {
+        return finish("blocked", "a plan revision proposal is pending until the owner accepts or discards it", null);
+      }
+      if (this.store.listPendingIntents(runId).length > 0) {
+        return finish("blocked", "an integration intent is pending until it is reconciled", null);
+      }
+      const uncertain = this.store.listReservations(runId).find((record) => record.status === "uncertain");
+      if (uncertain !== undefined) {
+        return finish(
+          "blocked",
+          `reservation "${uncertain.attemptId}" is uncertain and blocks new work until reconciled`,
+          uncertain.taskId
+        );
+      }
+      const unsettled = Object.values(state.tasks).find(
+        (candidate) =>
+          candidate.status === "in_progress" && this.derivePhase(state, candidate.node.id) === "integration_ready"
+      );
+      if (unsettled !== undefined) {
+        try {
+          await this.integrateStep(executionId, runId, unsettled.node.id, this.store.sequence(runId));
+        } catch (error) {
+          if (error instanceof FactoryCoordinatorError) {
+            return finish("blocked", error.message, unsettled.node.id);
+          }
+          throw error;
+        }
+        continue;
+      }
+      let task: TaskState;
+      try {
+        task = this.selectStepTask(state, null);
+      } catch {
+        const tasks = Object.values(state.tasks);
+        const failed = tasks.find((candidate) => candidate.status === "failed");
+        if (failed !== undefined) {
+          return finish("task_failed", `task "${failed.node.id}" exhausted its bounded attempts`, failed.node.id);
+        }
+        const unresolved = tasks.find(
+          (candidate) => candidate.status === "in_progress" || candidate.status === "integrating"
+        );
+        if (unresolved !== undefined) {
+          return finish("blocked", `task "${unresolved.node.id}" is "${unresolved.status}" and unsettled`, unresolved.node.id);
+        }
+        return finish("completed", null, null);
+      }
+      let step: TaskStepResult;
+      try {
+        step = await this.runStep(executionId, runId, task.node.id, this.store.sequence(runId));
+      } catch (error) {
+        if (error instanceof FactoryCoordinatorError) {
+          return finish("blocked", error.message, task.node.id);
+        }
+        throw error;
+      }
+      steps.push(step);
+      if (step.phase === "acceptance_hold") {
+        return finish(
+          "acceptance_hold",
+          `task "${step.taskId}" holds for explicit owner acceptance before integration`,
+          step.taskId
+        );
+      }
+      if (step.phase === "integration_ready") {
+        try {
+          await this.integrateStep(executionId, runId, step.taskId, this.store.sequence(runId));
+        } catch (error) {
+          if (error instanceof FactoryCoordinatorError) {
+            return finish("blocked", error.message, step.taskId);
+          }
+          throw error;
+        }
+        continue;
+      }
+      if (step.taskStatus === "in_progress") {
+        return finish(
+          "unavailable_verification",
+          `verification of task "${step.taskId}" is unavailable and the run does not continue past unavailable proof`,
+          step.taskId
+        );
+      }
+      return finish(
+        "task_failed",
+        `attempt "${step.attemptId}" of task "${step.taskId}" did not reach integration`,
+        step.taskId
+      );
+    }
+    return finish("bound_reached", null, null);
   }
 
   private stepResult(

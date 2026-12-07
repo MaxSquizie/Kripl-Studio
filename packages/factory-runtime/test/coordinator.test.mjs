@@ -630,7 +630,12 @@ test("increasing an exhausted budget resumes the same graph without replaying in
   assert.equal(stopped.kind, "blocked");
   const original = stopped.snapshot.snapshot.tasks[0];
   assert.equal(original.status, "integrated", stopped.reason);
-  assert.equal(stopped.snapshot.snapshot.tasks[1].status, "queued");
+  const held = stopped.snapshot.snapshot.tasks[1];
+  assert.equal(held.status, "held");
+  assert.equal(held.reason, "Factory token budget exhausted");
+  assert.equal(held.attempts, 1);
+  assert.ok(held.candidateRevision);
+  assert.ok(f.store.submittedCandidates("run").some(candidate => candidate.taskId === held.definition.id && candidate.revision === held.candidateRevision));
   const revision = await f.workspace.resultRevision();
   const spent = stopped.snapshot.budget.spent;
   const extended = f.store.updateBudget("run", stopped.snapshot.snapshot.sequence, { limits: { totalTokens: 500, perTaskTokens: 80 }, criticTokenBudget: null });
@@ -640,6 +645,8 @@ test("increasing an exhausted budget resumes the same graph without replaying in
   const completed = await f.coordinator.runUntilBlocked();
   assert.equal(completed.kind, "completed", completed.reason);
   assert.deepEqual(completed.snapshot.snapshot.tasks[0], original);
+  assert.equal(completed.snapshot.snapshot.tasks[1].attempts, held.attempts);
+  assert.equal(completed.snapshot.snapshot.tasks[1].candidateRevision, held.candidateRevision);
   assert.ok(completed.snapshot.budget.spent > spent);
   assert.equal(f.launches.filter(item => item.role === "worker").length, 2);
 });

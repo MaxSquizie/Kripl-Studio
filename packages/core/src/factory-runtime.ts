@@ -57,7 +57,7 @@ export type FactoryCheckInput = Omit<FactoryConfiguredCheck, "id">;
 
 export interface FactoryGateEvidence {
   revision: string;
-  results: { criterionId: string; status: "passed" | "failed" | "unavailable" }[];
+  results: { criterionId: string; status: "passed" | "failed" | "unavailable"; diagnostic?: string }[];
 }
 
 export interface FactoryJudgeEvidence {

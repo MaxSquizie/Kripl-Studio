@@ -159,6 +159,7 @@ export function revisedTaskStates(state: FactorySnapshot, definitions: FactoryTa
 
 function gatePassed(task: FactoryTaskState, evidence: FactoryGateEvidence, expected: string, semantic = false): boolean {
   ensure(revision(expected) && evidence.revision === expected, "Stale gate evidence");
+  ensure(evidence.results.every(result => result.diagnostic === undefined || typeof result.diagnostic === "string" && result.diagnostic.length <= 2048), "Invalid check diagnostic");
   const ids = evidence.results.map(r => r.criterionId);
   ensure(unique(ids) && ids.length === task.definition.criteria.length, "Incomplete or duplicate gate evidence");
   const results = new Map(evidence.results.map(r => [r.criterionId, r.status]));
@@ -190,7 +191,7 @@ function retryFeedback(task: FactoryTaskState): string | undefined {
   const criteria = (task.gate?.results ?? []).filter(result => result.status !== "passed").filter(result => {
     const criterion = task.definition.criteria.find(item => item.id === result.criterionId);
     return criterion?.proof.kind !== "manual";
-  }).map(result => "Gate: " + (task.definition.criteria.find(item => item.id === result.criterionId)?.description ?? result.criterionId) + " — " + result.status);
+  }).map(result => "Gate: " + (task.definition.criteria.find(item => item.id === result.criterionId)?.description ?? result.criterionId) + " — " + result.status + (result.diagnostic ? "\n" + result.diagnostic : ""));
   const feedback = [task.reason, task.workerDiagnostic, ...(task.judge?.findings ?? []), task.reviewDiagnostic?.error, task.recoveryDiagnostic, ...criteria].filter(Boolean).join("\n");
   return (feedback || task.retryFeedback)?.slice(0, 32768);
 }

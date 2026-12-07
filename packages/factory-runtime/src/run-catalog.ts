@@ -2,7 +2,7 @@ import type { FactoryAutonomy, FactoryCreateRequest, FactoryDocument, FactoryMod
 import { factoryAllowsUnlimitedBudget, FACTORY_MAX_TOKEN_LIMIT } from "@kripl/core";
 import { randomUUID } from "node:crypto";
 import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
-import { dirname, basename, isAbsolute, relative, sep } from "node:path";
+import { dirname, basename, isAbsolute, join, relative, sep } from "node:path";
 import { realpath, rm } from "node:fs/promises";
 import { FactoryDocumentStore } from "./document-store.js";
 import { FactoryGitWorkspace } from "./git-workspace.js";

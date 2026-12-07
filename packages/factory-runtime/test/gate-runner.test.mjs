@@ -39,10 +39,13 @@ test("approved checks run on sealed snapshot, duplicate proof uses one execution
 
 test("nonzero exits, unknown commands and manual proofs never pass", async t => {
   const { workspace, candidate } = await fixture(t);
-  const runner = new FactoryGateRunner([check("bad", "process.exit(7)")]);
+  const runner = new FactoryGateRunner([check("bad", "console.error('failure: boundary input');process.exit(7)")]);
   const report = await runner.run(workspace, task([criterion("a", "bad"), criterion("b", "unknown"), { id: "c", description: "Owner check", proof: { kind: "manual" } }]), candidate.revision);
   assert.deepEqual(report.evidence.results.map(r => r.status), ["failed", "unavailable", "unavailable"]);
   assert.equal(report.checks[0].exitCode, 7);
+  assert.match(report.evidence.results[0].diagnostic, /exit code 7/);
+  assert.match(report.evidence.results[0].diagnostic, /failure: boundary input/);
+  assert.equal(report.evidence.results[1].diagnostic, "not-approved");
   assert.equal(report.checks[1].reason, "not-approved");
 });
 

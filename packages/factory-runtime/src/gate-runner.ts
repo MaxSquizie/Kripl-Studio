@@ -71,7 +71,12 @@ export class FactoryGateRunner {
           : { checkId, status: "unavailable", durationMs: 0, reason: "not-approved" };
         results.set(checkId, result);
       }
-      evidence.results.push({ criterionId: criterion.id, status: result.status });
+      const diagnostic = result.status === "passed" ? undefined : [
+        result.reason, result.exitCode === undefined ? undefined : "exit code " + result.exitCode,
+        result.stderr ? "stderr: " + result.stderr.slice(-1000) : undefined,
+        result.stdout ? "stdout: " + result.stdout.slice(-1000) : undefined
+      ].filter(Boolean).join("\n").slice(0, 2048);
+      evidence.results.push({ criterionId: criterion.id, status: result.status, ...(diagnostic ? { diagnostic } : {}) });
     }
     return { evidence, checks: [...results.values()] };
   }
@@ -113,12 +118,12 @@ export class FactoryGateRunner {
           execution.child.stdin?.end(probe.input, "utf8");
         }
         const output = await execution;
-        if (probe) { result.stdout = output.stdout.slice(0, 4096); result.stderr = output.stderr.slice(0, 4096); }
+        result.stdout = output.stdout.slice(-4096); result.stderr = output.stderr.slice(-4096);
         result.status = "passed";
         result.exitCode = 0;
       } catch (error) {
         const info = error as { code?: unknown; killed?: boolean; signal?: unknown; stdout?: unknown; stderr?: unknown };
-        if (probe) { if (typeof info.stdout === "string") result.stdout = info.stdout.slice(0, 4096); if (typeof info.stderr === "string") result.stderr = info.stderr.slice(0, 4096); }
+        if (typeof info.stdout === "string") result.stdout = info.stdout.slice(-4096); if (typeof info.stderr === "string") result.stderr = info.stderr.slice(-4096);
         if (typeof info?.code === "number" && Number.isSafeInteger(info.code) && !info.killed && !info.signal) {
           result.status = "failed";
           result.exitCode = info.code;

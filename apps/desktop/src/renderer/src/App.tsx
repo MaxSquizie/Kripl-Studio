@@ -22,6 +22,7 @@ import { ContextMenu, type ContextMenuState } from "./ContextMenu";
 import { ToastStack, type ToastItem, type ToastKind } from "./Toasts";
 import { ModeSwitch, type WorkspaceMode } from "./factory/ModeSwitch";
 import { FabricsPanel } from "./factory/FabricsPanel";
+import { FactoryColumn } from "./factory/FactoryColumn";
 
 function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`;
@@ -404,6 +405,9 @@ export function App() {
   const [mode, setMode] = useState<WorkspaceMode>(() =>
     readStored("kripl.workspaceMode", "agent") === "factory" ? "factory" : "agent"
   );
+  const [factorySelectedRunId, setFactorySelectedRunId] = useState<string | null>(() =>
+    readStored("kripl.factory.selectedRun", "") || null
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [workspaceSearchMode, setWorkspaceSearchMode] = useState<WorkspaceSearchMode | null>(null);
@@ -612,6 +616,11 @@ export function App() {
   useEffect(() => {
     writeStored("kripl.workspaceMode", mode);
   }, [mode]);
+
+  useEffect(() => {
+    if (factorySelectedRunId) writeStored("kripl.factory.selectedRun", factorySelectedRunId);
+    else localStorage.removeItem("kripl.factory.selectedRun");
+  }, [factorySelectedRunId]);
 
   useEffect(() => {
     function onShortcut(event: KeyboardEvent) {
@@ -2601,7 +2610,10 @@ export function App() {
             )}
           </CollapsibleDetails>
           ) : (
-            <FabricsPanel />
+            <FabricsPanel
+              selectedRunId={factorySelectedRunId}
+              onSelectRun={setFactorySelectedRunId}
+            />
           )}
 
           <RecentProjectsCard
@@ -2617,7 +2629,8 @@ export function App() {
     sessions, sortedSessions, sessionSearchOpen, sessionQuery, sessionHits, renamingPath,
     renameValue, liveSessionPaths, liveProjectPaths, recentProjects, startSessionAction,
     resumeSessionAction, renameSessionAction, openSessionMenuAction, openProjectMenuAction,
-    openRecentProjectAction, refreshSessions, mode]);
+    openRecentProjectAction, refreshSessions, mode, factorySelectedRunId, setFactorySelectedRunId,
+    probe.models]);
 
   return (
     <div className={"app-shell" + (terminalVisible ? " terminal-open" : "")}>
@@ -2681,6 +2694,9 @@ export function App() {
       )}
 
       <div className="workspace">
+        {mode === "factory" ? (
+          <FactoryColumn runId={factorySelectedRunId} models={probe.models.map((model) => model.id)} />
+        ) : (
         <WorkspaceSidebar
           workspace={workspace}
           entries={workspaceEntries}
@@ -2698,6 +2714,7 @@ export function App() {
           onOpenSettings={showSettingsAction}
           onShowShortcuts={showShortcutsAction}
         />
+        )}
 
         <main
           className="agent-column"

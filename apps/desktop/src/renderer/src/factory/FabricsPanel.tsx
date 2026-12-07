@@ -9,7 +9,6 @@ import type {
   FactoryTaskSnapshot
 } from "./factory-ipc";
 
-const FACTORY_MODE_KEY = "kripl.factory.selectedRun";
 const ACTIVITY_POLL_MS = 3_000;
 
 function formatTokens(count: number): string {
@@ -38,25 +37,14 @@ interface DiffSelection {
   path: string;
 }
 
-function persistSelectedRun(runId: string | null): void {
-  try {
-    if (runId) localStorage.setItem(FACTORY_MODE_KEY, runId);
-    else localStorage.removeItem(FACTORY_MODE_KEY);
-  } catch {
-    void 0;
-  }
+interface FabricsPanelProps {
+  selectedRunId: string | null;
+  onSelectRun(runId: string | null): void;
 }
 
-export function FabricsPanel() {
+export function FabricsPanel({ selectedRunId, onSelectRun }: FabricsPanelProps) {
   const [runs, setRuns] = useState<FactoryRunSnapshot[] | null>(null);
   const [error, setError] = useState("");
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem(FACTORY_MODE_KEY);
-    } catch {
-      return null;
-    }
-  });
   const [activity, setActivity] = useState<FactoryExecutionActivity | null>(null);
   const [decisions, setDecisions] = useState<FactoryOwnerDecisionSnapshot | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -125,10 +113,8 @@ export function FabricsPanel() {
   }, [selectedRunId, selectedRun?.sequence]);
 
   const selectRun = useCallback((runId: string) => {
-    const next = selectedRunId === runId ? null : runId;
-    setSelectedRunId(next);
-    persistSelectedRun(next);
-  }, [selectedRunId]);
+    onSelectRun(selectedRunId === runId ? null : runId);
+  }, [selectedRunId, onSelectRun]);
 
   const openFileDiff = useCallback((runId: string, candidate: FactoryCandidateSnapshot, path: string) => {
     setDiffSelection({ attemptId: candidate.attemptId, path });

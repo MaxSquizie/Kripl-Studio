@@ -2,6 +2,8 @@ export type FactoryPlanningMode = "autonomous" | "plan-first" | "strict-plan";
 
 export type FactoryTaskStatus = "queued" | "in_progress" | "integrating" | "integrated" | "failed";
 
+export type FactoryWorkerRole = "director" | "worker" | "judge";
+
 export type FactoryAcceptancePhase =
   | "worker_done"
   | "gate_run"
@@ -43,6 +45,14 @@ export interface FactoryRoleSnapshot {
   timeoutMs: number;
 }
 
+export interface FactoryWorkerSnapshot {
+  id: string;
+  name: string;
+  role: FactoryWorkerRole;
+  modelId: string;
+  instructions: string | null;
+}
+
 export interface FactoryTaskSnapshot {
   id: string;
   title: string;
@@ -55,6 +65,7 @@ export interface FactoryTaskSnapshot {
   attemptCount: number;
   currentAttemptId: string | null;
   lastAttemptId: string | null;
+  assignedWorkerId: string | null;
 }
 
 export interface FactoryRunSnapshot {
@@ -68,6 +79,7 @@ export interface FactoryRunSnapshot {
   sequence: number;
   planned: boolean;
   roles: FactoryRoleSnapshot[];
+  workers: FactoryWorkerSnapshot[];
   tasks: FactoryTaskSnapshot[];
   tokenUsage: number;
   tokenOverrun: number;
@@ -100,6 +112,8 @@ export interface FactoryCandidateSnapshot {
   attemptId: string;
   revision: string;
   files: string[];
+  workerId: string;
+  workerName: string;
 }
 
 export interface FactoryCandidateDiff {
@@ -292,6 +306,36 @@ export interface FactoryAcceptanceCommand extends FactoryExecutionCommand {
   taskId: string;
 }
 
+export interface FactoryWorkerProfileInput {
+  id: string;
+  name: string;
+  role: FactoryWorkerRole;
+  modelId: string;
+  instructions: string | null;
+}
+
+export interface FactoryWorkerUpsertCommand extends FactoryExecutionCommand {
+  profile: FactoryWorkerProfileInput;
+}
+
+export interface FactoryWorkerUpsertResult {
+  runId: string;
+  worker: FactoryWorkerSnapshot;
+  sequence: number;
+}
+
+export interface FactoryWorkerAssignCommand extends FactoryExecutionCommand {
+  taskId: string;
+  workerId?: string | null;
+}
+
+export interface FactoryWorkerAssignmentResult {
+  runId: string;
+  taskId: string;
+  workerId: string | null;
+  sequence: number;
+}
+
 export interface FactoryCheckCommand extends FactoryExecutionCommand {
   checkId: string;
   argv: string[];
@@ -321,6 +365,8 @@ export interface FactoryKriplSurface {
   factoryRun(request: FactoryRunCommand): Promise<FactoryContinuousRunResult>;
   factoryControl(request: FactoryControlCommand): Promise<FactoryExecutionSnapshot>;
   factoryAcceptTask(request: FactoryAcceptanceCommand): Promise<FactoryOwnerAcceptanceRecord>;
+  factoryUpsertWorker(request: FactoryWorkerUpsertCommand): Promise<FactoryWorkerUpsertResult>;
+  factoryAssignWorker(request: FactoryWorkerAssignCommand): Promise<FactoryWorkerAssignmentResult>;
   factoryRegisterCheck(request: FactoryCheckCommand): Promise<FactoryCheckRegistrationResult>;
   factoryRecoveryStatus(): Promise<FactoryRecoveryScan>;
   factoryRecoverRun(runId: string): Promise<FactoryRunRecoveryResult>;

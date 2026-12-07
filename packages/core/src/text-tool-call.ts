@@ -1,24 +1,7 @@
-/**
- * Text-based tool call detection.
- *
- * Local models that lack native function calling often "imitate" a tool call by
- * emitting plain JSON in the assistant text, e.g.:
- *
- *   {"tool":"read","path":"C:\\Users\\me\\file.txt"}
- *   or  {"name":"bash","arguments":{"command":"ls"}}
- *
- * The Kripl Pi extension (kripl-text-tools.ts) uses this same algorithm to turn
- * such text into a real tool call so the agent loop executes it. The renderer
- * uses `cleanAssistantToolText` to replace the raw JSON blob in the chat with a
- * compact marker once the matching tool execution starts.
- */
-
 export interface TextToolCall {
   name: string;
   args: Record<string, unknown>;
-  /** Start index of the JSON object in the source text. */
   spanStart: number;
-  /** End index (exclusive) of the JSON object in the source text. */
   spanEnd: number;
 }
 
@@ -26,7 +9,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Index of the closing brace for the object opened at `start`, or undefined. */
 function balancedObjectEnd(text: string, start: number): number | undefined {
   let depth = 0;
   let inString = false;
@@ -59,17 +41,12 @@ function lenientParse(raw: string): Record<string, unknown> | undefined {
       const parsed: unknown = JSON.parse(candidate);
       if (isRecord(parsed)) return parsed;
     } catch {
-      // Try the next variant.
+      continue;
     }
   }
   return undefined;
 }
 
-/**
- * Find the first text-based tool call in `text` whose name is one of
- * `activeTools` (compared case-insensitively). Returns undefined when the text
- * does not contain a recognizable, executable tool call.
- */
 export function findTextToolCall(
   text: string,
   activeTools: ReadonlySet<string>
@@ -107,7 +84,6 @@ export function findTextToolCall(
   return undefined;
 }
 
-/** Compact one-line marker such as `⚙ read(path=C:\a.txt)`. */
 export function describeTextToolCall(call: TextToolCall): string {
   const parts = Object.entries(call.args)
     .filter(([, value]) => value !== undefined)
@@ -115,11 +91,6 @@ export function describeTextToolCall(call: TextToolCall): string {
   return `⚙ ${call.name}${parts.length > 0 ? `(${parts.join(" ")})` : ""}`;
 }
 
-/**
- * Replace the JSON span of a recognized tool call with a compact marker so the
- * chat does not show raw model output. Returns the input unchanged when no
- * matching call is present (e.g. the stream was still incomplete).
- */
 export function cleanAssistantToolText(
   text: string,
   activeTools: ReadonlySet<string>

@@ -10,7 +10,6 @@ export interface AgentSessionSummary {
   firstMessage: string;
 }
 
-/** One full-text match inside a saved chat (session search). */
 export interface AgentSessionSearchHit {
   sessionPath: string;
   sessionName?: string;
@@ -26,7 +25,6 @@ export interface AgentSessionMessage {
   isError?: boolean;
 }
 
-/** Session metadata without loading the conversation transcript. */
 export interface AgentSessionInfo {
   sessionFile?: string;
   sessionId: string;

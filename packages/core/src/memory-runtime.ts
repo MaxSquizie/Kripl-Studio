@@ -41,11 +41,7 @@ export class NoopMemoryRuntime implements MemoryRuntime {
     return [];
   }
 
-  async observe(_event: RuntimeEventEnvelope): Promise<void> {
-    // Intentionally disabled.
-  }
+  async observe(_event: RuntimeEventEnvelope): Promise<void> {}
 
-  async dispose(): Promise<void> {
-    // Nothing to dispose.
-  }
+  async dispose(): Promise<void> {}
 }

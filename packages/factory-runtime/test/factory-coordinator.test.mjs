@@ -1,0 +1,504 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+
+import { FactoryCoordinator, FactoryCoordinatorError } from "../src/factory-coordinator.ts";
+import { DomainValidationError } from "../src/graph.ts";
+import { FactorySqliteStore, FactoryStoreError, StaleSequenceError } from "../src/store.ts";
+import { GitWorkspaceHost } from "../src/git-workspace.ts";
+import { GateRunner } from "../src/gate.ts";
+
+const execFileAsync = promisify(execFile);
+
+const RESULT_REF = "refs/heads/kripl/factory-result";
+
+const BASE_ROLES = [
+  { role: "worker", modelId: "local-a", maxTokensPerTurn: 8000, maxAttempts: 3, timeoutMs: 120000 },
+  { role: "judge", modelId: "local-a", maxTokensPerTurn: 4000, maxAttempts: 2, timeoutMs: 60000 }
+];
+
+const UNIT_TESTS = {
+  id: "unit-tests",
+  description: "Run unit tests",
+  kind: "command",
+  argv: [process.execPath, "-e", "void 0"],
+  timeoutMs: 60000
+};
+
+function taskNode(id, overrides = {}) {
+  return {
+    id,
+    title: `Task ${id}`,
+    instruction: `Prove the planning operation behavior for ${id}`,
+    writeScope: [`src/${id}/`],
+    dependsOn: [],
+    checkIds: ["unit-tests"],
+    maxAttempts: 2,
+    ...overrides
+  };
+}
+
+function directorPlan(tasks) {
+  return { role: "director", tasks };
+}
+
+function directorPlanResponse(tasks) {
+  return JSON.stringify(directorPlan(tasks));
+}
+
+class ScriptedAgentHost {
+  constructor(responses) {
+    this.responses = [...responses];
+    this.calls = [];
+    this.disposed = false;
+  }
+
+  async runTurn(request) {
+    if (this.disposed) {
+      throw new Error("the scripted agent-turn host is disposed");
+    }
+    this.calls.push(request);
+    const next = this.responses.shift();
+    if (next === undefined) {
+      throw new Error("no scripted director response remains");
+    }
+    return { role: request.role, turnSessionId: null, response: next, usage: null };
+  }
+
+  async dispose() {
+    this.disposed = true;
+  }
+}
+
+async function git(cwd, args) {
+  const { stdout } = await execFileAsync("git", args, { cwd, windowsHide: true });
+  return stdout;
+}
+
+async function createSourceRepository(root) {
+  const repositoryPath = join(root, "source");
+  await mkdir(repositoryPath, { recursive: true });
+  await git(repositoryPath, ["init", "--initial-branch=main"]);
+  await git(repositoryPath, ["config", "user.name", "Planning Test"]);
+  await git(repositoryPath, ["config", "user.email", "planning@kripl.local"]);
+  await git(repositoryPath, ["config", "core.autocrlf", "false"]);
+  await writeFile(join(repositoryPath, "seed.txt"), "seed\n");
+  await git(repositoryPath, ["add", "seed.txt"]);
+  await git(repositoryPath, ["commit", "-m", "seed"]);
+  const revision = (await git(repositoryPath, ["rev-parse", "HEAD"])).trim();
+  return { repositoryPath, revision };
+}
+
+async function createFixture(suffix) {
+  const root = await mkdtemp(join(tmpdir(), `kripl-planning-${randomBytes(5).toString("hex")}-${suffix}-`));
+  const source = await createSourceRepository(root);
+  const workspace = await GitWorkspaceHost.create({
+    sourcePath: source.repositoryPath,
+    privateRoot: join(root, "private"),
+    resultRef: RESULT_REF
+  });
+  const databasePath = join(root, "factory.db");
+  const store = new FactorySqliteStore(databasePath);
+  const gate = await GateRunner.create({
+    repositoryPath: workspace.repositoryPath,
+    inspectionRoot: join(root, "inspection")
+  });
+  return { root, source, workspace, gate, store, databasePath };
+}
+
+async function disposeFixture(fixture) {
+  fixture.store.close();
+  await rm(fixture.root, { recursive: true, force: true });
+}
+
+function seedRunDraft(store, fixture, runId) {
+  store.createRunDraft({
+    id: runId,
+    name: `Fabric ${runId}`,
+    objective: "Prove the committed planning operation contracts",
+    totalTokenBudget: 100000,
+    maxSteps: 20,
+    workspaceRoot: join(fixture.root, "private"),
+    repositoryPath: fixture.workspace.repositoryPath,
+    resultRef: RESULT_REF,
+    roles: BASE_ROLES,
+    checks: [UNIT_TESTS]
+  });
+}
+
+test("initiatePlanning", async () => {
+  const fixture = await createFixture("initiate");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-initiate";
+    seedRunDraft(store, fixture, runId);
+    const agentHost = new ScriptedAgentHost([directorPlanResponse([taskNode("t1")])]);
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    assert.throws(
+      () => coordinator.initiatePlanning("exec-1", runId, "autonomous", 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /no execution is active for this coordinator/.test(error.message)
+    );
+
+    coordinator.startExecution("exec-1");
+
+    assert.throws(
+      () => coordinator.initiatePlanning("exec-1", runId, "supervised", 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /unknown planning mode "supervised"/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.initiatePlanning("exec-2", runId, "autonomous", 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /execution "exec-2" does not match the active execution "exec-1"/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.initiatePlanning("exec-1", "  ", "autonomous", 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /run id must be a non-empty string/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.initiatePlanning("exec-1", "missing-run", "autonomous", 0),
+      (error) =>
+        error instanceof FactoryStoreError &&
+        /unknown run "missing-run"/.test(error.message)
+    );
+
+    const freshId = "fabric-fresh-slate";
+    seedRunDraft(store, fixture, freshId);
+    assert.throws(
+      () => coordinator.initiatePlanning("exec-1", freshId, "plan-first", 1.5),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /expectedSequence must be a non-negative integer/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.initiatePlanning("exec-1", freshId, "plan-first", 3),
+      (error) =>
+        error instanceof StaleSequenceError &&
+        error.currentSequence === 0 &&
+        /stale journal sequence: current sequence is 0/.test(error.message)
+    );
+
+    const initiation = coordinator.initiatePlanning("exec-1", runId, "autonomous", 0);
+    assert.deepEqual(initiation, {
+      runId,
+      executionId: "exec-1",
+      mode: "autonomous",
+      sequence: store.sequence(runId)
+    });
+    assert.ok(initiation.sequence > 0);
+    const state = store.state(runId);
+    assert.equal(state.config.id, runId);
+    assert.equal(state.config.objective, "Prove the committed planning operation contracts");
+    assert.deepEqual(state.roles, BASE_ROLES);
+    assert.deepEqual(state.checks, [UNIT_TESTS]);
+    assert.equal(store.listRuns().find((entry) => entry.id === runId).draft, false);
+    assert.equal(agentHost.calls.length, 0);
+
+    assert.throws(
+      () => coordinator.initiatePlanning("exec-1", runId, "strict-plan", initiation.sequence),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /planning is already initiated for run "fabric-initiate"/.test(error.message)
+    );
+  } finally {
+    await disposeFixture(fixture);
+  }
+});
+
+test("submitOwnerPlan", async () => {
+  const fixture = await createFixture("owner-plan");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-owner-plan";
+    const shapeId = "fabric-owner-plan-shape";
+    seedRunDraft(store, fixture, runId);
+    seedRunDraft(store, fixture, shapeId);
+    const agentHost = new ScriptedAgentHost([directorPlanResponse([taskNode("t1")])]);
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    const plan = directorPlan([taskNode("t1"), taskNode("t2", { dependsOn: ["t1"] })]);
+
+    assert.throws(
+      () => coordinator.submitOwnerPlan("exec-1", runId, plan, 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /no execution is active for this coordinator/.test(error.message)
+    );
+
+    coordinator.startExecution("exec-1");
+
+    assert.throws(
+      () => coordinator.submitOwnerPlan("exec-1", "missing-run", plan, 0),
+      (error) =>
+        error instanceof FactoryStoreError &&
+        /unknown run "missing-run"/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.submitOwnerPlan("exec-1", runId, plan, 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /run "fabric-owner-plan" has no created planning configuration/.test(error.message)
+    );
+
+    const initiation = coordinator.initiatePlanning("exec-1", runId, "strict-plan", 0);
+    const submission = coordinator.submitOwnerPlan("exec-1", runId, plan, initiation.sequence);
+    assert.deepEqual(submission, {
+      runId,
+      executionId: "exec-1",
+      taskIds: ["t1", "t2"],
+      sequence: store.sequence(runId)
+    });
+    assert.ok(submission.sequence > initiation.sequence);
+    const planned = store.state(runId);
+    assert.equal(planned.tasks.t1.status, "queued");
+    assert.deepEqual(planned.tasks.t2.node.dependsOn, ["t1"]);
+
+    store.append(runId, [{ kind: "replan_proposed", tasks: [taskNode("t1", { title: "Rewritten t1" })] }], submission.sequence);
+    assert.throws(
+      () => coordinator.submitOwnerPlan("exec-1", runId, plan, store.sequence(runId)),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /run "fabric-owner-plan" already carries a plan and accepts the owner plan only once/.test(error.message)
+    );
+
+    const shapeInitiation = coordinator.initiatePlanning("exec-1", shapeId, "plan-first", 0);
+
+    assert.throws(
+      () => coordinator.submitOwnerPlan("exec-1", shapeId, [], shapeInitiation.sequence),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /plan submission must be a JSON object/.test(error.message)
+    );
+    assert.throws(
+      () =>
+        coordinator.submitOwnerPlan(
+          "exec-1",
+          shapeId,
+          { role: "director", tasks: [taskNode("t1")], notes: "extra" },
+          shapeInitiation.sequence
+        ),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /plan submission must not contain the field "notes"/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.submitOwnerPlan("exec-1", shapeId, directorPlan([]), shapeInitiation.sequence),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /plan submission tasks must be a non-empty array/.test(error.message)
+    );
+    assert.throws(
+      () =>
+        coordinator.submitOwnerPlan(
+          "exec-1",
+          shapeId,
+          { role: "worker", tasks: [taskNode("t1")] },
+          shapeInitiation.sequence
+        ),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /plan submission role must be pinned to "director"/.test(error.message)
+    );
+    assert.throws(
+      () =>
+        coordinator.submitOwnerPlan(
+          "exec-1",
+          shapeId,
+          directorPlan([taskNode("t1", { title: "   " })]),
+          shapeInitiation.sequence
+        ),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /plan task at index 0 title must be a non-empty bounded string/.test(error.message)
+    );
+    assert.throws(
+      () =>
+        coordinator.submitOwnerPlan(
+          "exec-1",
+          shapeId,
+          directorPlan([taskNode("t1", { maxAttempts: 0 })]),
+          shapeInitiation.sequence
+        ),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /plan task at index 0 maxAttempts must be a positive integer/.test(error.message)
+    );
+    assert.throws(
+      () =>
+        coordinator.submitOwnerPlan(
+          "exec-1",
+          shapeId,
+          directorPlan([taskNode("t1", { writeScope: [] })]),
+          shapeInitiation.sequence
+        ),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /requires a non-empty write scope/.test(error.message)
+    );
+    assert.throws(
+      () =>
+        coordinator.submitOwnerPlan(
+          "exec-1",
+          shapeId,
+          directorPlan([taskNode("t1", { checkIds: ["ghost-check"] })]),
+          shapeInitiation.sequence
+        ),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /references unknown check id "ghost-check"/.test(error.message)
+    );
+    assert.throws(
+      () =>
+        coordinator.submitOwnerPlan(
+          "exec-1",
+          shapeId,
+          directorPlan([
+            taskNode("ta", { dependsOn: ["tb"] }),
+            taskNode("tb", { dependsOn: ["ta"] })
+          ]),
+          shapeInitiation.sequence
+        ),
+      (error) =>
+        error instanceof DomainValidationError &&
+        /task dependency cycle detected/.test(error.message)
+    );
+
+    assert.throws(
+      () => coordinator.submitOwnerPlan("exec-1", shapeId, plan, shapeInitiation.sequence + 1),
+      (error) =>
+        error instanceof StaleSequenceError &&
+        error.currentSequence === shapeInitiation.sequence &&
+        /stale journal sequence/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.submitOwnerPlan("exec-1", shapeId, plan, 1.5),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /expectedSequence must be a non-negative integer/.test(error.message)
+    );
+  } finally {
+    await disposeFixture(fixture);
+  }
+});
+
+test("acceptOwnerPlanRevision", async () => {
+  const fixture = await createFixture("revision");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-revision";
+    const draftOnlyId = "fabric-revision-draft";
+    seedRunDraft(store, fixture, runId);
+    seedRunDraft(store, fixture, draftOnlyId);
+    const agentHost = new ScriptedAgentHost([directorPlanResponse([taskNode("t1")])]);
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    assert.throws(
+      () => coordinator.acceptOwnerPlanRevision("exec-1", runId, 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /no execution is active for this coordinator/.test(error.message)
+    );
+
+    coordinator.startExecution("exec-1");
+
+    assert.throws(
+      () => coordinator.acceptOwnerPlanRevision("exec-1", "  ", 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /run id must be a non-empty string/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.acceptOwnerPlanRevision("exec-1", "missing-run", 0),
+      (error) =>
+        error instanceof FactoryStoreError &&
+        /unknown run "missing-run"/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.acceptOwnerPlanRevision("exec-1", draftOnlyId, 0),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /run "fabric-revision-draft" has no created planning configuration/.test(error.message)
+    );
+
+    const initiation = coordinator.initiatePlanning("exec-1", runId, "plan-first", 0);
+    const submission = coordinator.submitOwnerPlan(
+      "exec-1",
+      runId,
+      directorPlan([taskNode("t1"), taskNode("t2")]),
+      initiation.sequence
+    );
+
+    assert.throws(
+      () => coordinator.acceptOwnerPlanRevision("exec-1", runId, submission.sequence),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /no plan revision is pending for run "fabric-revision"/.test(error.message)
+    );
+
+    const revisedT1 = taskNode("t1", { instruction: "New instruction for a never-started task" });
+    const addedTask = taskNode("tnew");
+    store.append(
+      runId,
+      [{ kind: "replan_proposed", tasks: [revisedT1, addedTask] }],
+      submission.sequence
+    );
+    assert.notEqual(store.state(runId).replanProposal, null);
+
+    const acceptance = coordinator.acceptOwnerPlanRevision("exec-1", runId, store.sequence(runId));
+    assert.deepEqual(acceptance, {
+      runId,
+      executionId: "exec-1",
+      acceptedTaskIds: ["t1", "tnew"],
+      sequence: store.sequence(runId)
+    });
+    assert.ok(acceptance.sequence > submission.sequence);
+    const revised = store.state(runId);
+    assert.equal(revised.replanProposal, null);
+    assert.equal(revised.tasks.t1.node.instruction, "New instruction for a never-started task");
+    assert.equal(revised.tasks.tnew.status, "queued");
+    assert.equal(revised.tasks.tnew.attemptCount, 0);
+
+    assert.throws(
+      () => coordinator.acceptOwnerPlanRevision("exec-1", runId, acceptance.sequence),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /no plan revision is pending for run "fabric-revision"/.test(error.message)
+    );
+
+    const revisedT2 = taskNode("t2", { title: "Rewritten t2" });
+    const addedTask2 = taskNode("tnew2");
+    store.append(
+      runId,
+      [{ kind: "replan_proposed", tasks: [revisedT2, addedTask2] }],
+      acceptance.sequence
+    );
+
+    assert.throws(
+      () => coordinator.acceptOwnerPlanRevision("exec-1", runId, acceptance.sequence),
+      (error) =>
+        error instanceof StaleSequenceError &&
+        error.currentSequence === acceptance.sequence + 1 &&
+        /stale journal sequence/.test(error.message)
+    );
+    assert.throws(
+      () => coordinator.acceptOwnerPlanRevision("exec-1", runId, store.sequence(runId) + 0.5),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /expectedSequence must be a non-negative integer/.test(error.message)
+    );
+  } finally {
+    await disposeFixture(fixture);
+  }
+});

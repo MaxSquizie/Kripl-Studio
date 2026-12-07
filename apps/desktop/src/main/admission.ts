@@ -10,6 +10,7 @@ const DEFAULT_ADMISSION_CAPACITY = 1;
 let admissionScheduler: InferenceAdmissionScheduler | undefined;
 let admissionEndpoint: string | undefined;
 let admissionModelId: string | undefined;
+let admissionTokenBudget: number | undefined;
 let nextAdmissionId = 1;
 
 function admissionServerId(normalizedEndpoint: string): string {
@@ -23,9 +24,18 @@ function admissionIsQuiescent(snapshot: AdmissionSnapshot): boolean {
   );
 }
 
-export function reconfigureAdmission(endpoint: string, modelId: string): void {
+export function reconfigureAdmission(
+  endpoint: string,
+  modelId: string,
+  tokenBudget?: number
+): void {
   const normalized = normalizeLocalOpenAIBaseUrl(endpoint);
-  if (admissionScheduler && admissionEndpoint === normalized && admissionModelId === modelId) {
+  if (
+    admissionScheduler &&
+    admissionEndpoint === normalized &&
+    admissionModelId === modelId &&
+    admissionTokenBudget === tokenBudget
+  ) {
     return;
   }
   if (
@@ -43,10 +53,12 @@ export function reconfigureAdmission(endpoint: string, modelId: string): void {
         modelIds: [modelId]
       }
     ],
-    validateEndpoint: normalizeLocalOpenAIBaseUrl
+    validateEndpoint: normalizeLocalOpenAIBaseUrl,
+    ...(tokenBudget !== undefined ? { tokenBudget } : {})
   });
   admissionEndpoint = normalized;
   admissionModelId = modelId;
+  admissionTokenBudget = tokenBudget;
 }
 
 export function sharedAdmissionScheduler(): InferenceAdmissionScheduler {
@@ -54,6 +66,13 @@ export function sharedAdmissionScheduler(): InferenceAdmissionScheduler {
     throw new Error("Shared admission scheduler is not configured.");
   }
   return admissionScheduler;
+}
+
+export function sharedAdmissionEndpoint(): string {
+  if (!admissionEndpoint) {
+    throw new Error("Shared admission scheduler is not configured.");
+  }
+  return admissionEndpoint;
 }
 
 function abortReason(signal: AbortSignal): Error {

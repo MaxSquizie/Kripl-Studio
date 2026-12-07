@@ -1,12 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import type { StatementSync } from "node:sqlite";
 
-import type { FabricState } from "./journal.js";
-import { applyEvent, emptyFabricState } from "./journal.js";
-import type { FactoryEvent } from "./journal.js";
-import { validateCheckDefinition, validateRoleSettings } from "./graph.js";
-import type { CheckDefinition, IntegrationIntent, RoleSettings } from "./types.js";
-import { ROLE_NAMES } from "./types.js";
+import type { FabricState } from "./journal.ts";
+import { applyEvent, emptyFabricState } from "./journal.ts";
+import type { FactoryEvent } from "./journal.ts";
+import { validateCheckDefinition, validateRoleSettings } from "./graph.ts";
+import type { CheckDefinition, IntegrationIntent, RoleSettings } from "./types.ts";
+import { ROLE_NAMES } from "./types.ts";
 
 export const FACTORY_STORE_SCHEMA_VERSION = 3;
 

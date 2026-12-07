@@ -3,8 +3,8 @@ import { lstat, mkdir, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
-import { isNormalizedRelativePath } from "./graph.js";
-import type { EvidenceRecord } from "./types.js";
+import { isNormalizedRelativePath } from "./graph.ts";
+import type { EvidenceRecord } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 

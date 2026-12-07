@@ -1,7 +1,7 @@
 import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState, AgentInteractionRequest, FactoryCheckInput, FactoryConfiguredCheck, FactoryBudgetSettings } from "@kripl/core";
 import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, unlink, lstat } from "node:fs/promises";
+import { mkdir, open, unlink, lstat, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { AgentOperationQueue } from "./agent-operation-queue.js";
@@ -59,7 +59,8 @@ function parseCheck(value: unknown): FactoryCheckInput {
   ensure(Array.isArray(input.args) && input.args.length <= 64 && input.args.every(arg => typeof arg === "string" && arg.length <= 4096 && !arg.includes("\0")), "Invalid check arguments");
   ensure(typeof input.timeoutMs === "number" && Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0 && input.timeoutMs <= 30 * 60 * 1000, "Invalid check timeout");
   ensure((input.criticOnly === undefined || typeof input.criticOnly === "boolean") && (input.acceptsCriticInput === undefined || typeof input.acceptsCriticInput === "boolean") && (!input.acceptsCriticInput || input.criticOnly === true), "Invalid Critic check authorization");
-  return { description: input.description.trim(), executable: input.executable, args: [...input.args] as string[], timeoutMs: input.timeoutMs, ...(input.criticOnly === true ? { criticOnly: true } : {}), ...(input.acceptsCriticInput === true ? { acceptsCriticInput: true } : {}) };
+  ensure(input.requiredAtCompletion === undefined || typeof input.requiredAtCompletion === "boolean" && (!input.requiredAtCompletion || !input.acceptsCriticInput), "Mandatory checks must be fixed commands");
+  return { description: input.description.trim(), executable: input.executable, args: [...input.args] as string[], timeoutMs: input.timeoutMs, ...(input.requiredAtCompletion === true ? { requiredAtCompletion: true } : {}), ...(input.criticOnly === true ? { criticOnly: true } : {}), ...(input.acceptsCriticInput === true ? { acceptsCriticInput: true } : {}) };
 }
 
 function parseCommand(value: unknown): FactoryDesktopCommand {
@@ -432,7 +433,10 @@ export class FactoryDesktopService {
           await coordinator.retry(command.taskId);
         } else if (command.kind === "plan" || command.kind === "step" || command.kind === "run" || command.kind === "replan") {
           const kind = command.kind;
-          if (checks.some(check => !check.criticOnly) && !allowed) return { view: this.catalog.get(id), reason: "Command checks disabled by owner policy" };
+          if (checks.some(check => !check.criticOnly || check.requiredAtCompletion) && !allowed) return { view: this.catalog.get(id), reason: "Command checks disabled by owner policy" };
+          for (const check of checks.filter(item => item.requiredAtCompletion)) {
+            if (!(await stat(check.executable).catch(() => undefined))?.isFile()) return { view: this.catalog.get(id), reason: "Preflight: mandatory check executable unavailable — " + check.description };
+          }
           const outcome: FactoryDesktopCommandResult = await execution.withInference(async () => {
             const live: FactoryExecutionState = { id: randomUUID(), kind, startedAt: Date.now() };
             this.executions.set(id, live);

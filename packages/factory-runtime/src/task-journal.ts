@@ -314,8 +314,10 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       const probe = event.probe;
       validateCriticAudit(state, { stage: "product", revision: event.revision, planKey: event.planKey, findings: [], limitations: [], probes: [probe] });
       ensure(probe.retest === undefined || probe.retest === true, "Invalid retest marker");
+      ensure(probe.required === undefined || probe.required === true, "Invalid required marker");
       const check = state.checks?.find(item => item.id === probe.checkId);
       ensure(check && (probe.input === undefined || check.acceptsCriticInput === true) && (check.acceptsCriticInput || probe.expectedExitCode === 0), "Unapproved Critic experiment");
+      ensure(Boolean(probe.required) === Boolean(check.requiredAtCompletion && probe.input === undefined && probe.expectedExitCode === 0), "Invalid mandatory check evidence");
       const pending = state.criticPendingProbes;
       const probes = pending?.revision === event.revision && pending.planKey === event.planKey ? pending.probes : [];
       ensure(probes.length < 8 && !probes.some(item => criticProbeKey(item) === criticProbeKey(probe)), "Duplicate or excessive Critic experiments");
@@ -339,6 +341,9 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
         ensure(JSON.stringify(recorded) === JSON.stringify(event.audit.probes), "Product audit must contain the recorded host experiments");
         for (const prior of state.criticRequiredProbes ?? []) {
           ensure(event.audit.probes.some(probe => criticProbeKey(probe) === criticProbeKey(prior) && probe.expectedExitCode === prior.expectedExitCode && (probe.retest || probe.status === "failed")), "Required failed experiment was not repeated");
+        }
+        for (const check of state.checks ?? []) {
+          if (check.requiredAtCompletion) ensure(event.audit.probes.some(probe => probe.checkId === check.id && probe.required && probe.input === undefined && probe.expectedExitCode === 0), "Mandatory final check missing");
         }
         state.criticProduct = event.audit;
         delete state.criticProductStale;
@@ -379,7 +384,10 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
         nonempty(check.executable) && Array.isArray(check.args) && check.args.length <= 64 &&
         check.args.every(arg => typeof arg === "string" && arg.length <= 4096 && !arg.includes("\0")) &&
         Number.isSafeInteger(check.timeoutMs) && check.timeoutMs > 0 && check.timeoutMs <= 30 * 60 * 1000, "Invalid approved check");
+      ensure(check.requiredAtCompletion === undefined || typeof check.requiredAtCompletion === "boolean" && (!check.requiredAtCompletion || state.criticEnabled === true && !check.acceptsCriticInput), "Mandatory final checks require Critic and a fixed command");
       const checks = state.checks ?? [];
+      const mandatoryKeys = new Set([...(state.criticRequiredProbes ?? []).map(criticProbeKey), ...checks.filter(item => item.requiredAtCompletion).map(item => JSON.stringify([item.id, null])), ...(check.requiredAtCompletion ? [JSON.stringify([check.id, null])] : [])]);
+      ensure(mandatoryKeys.size <= 8 && (!check.requiredAtCompletion || !state.criticPendingProbes), "No capacity for another mandatory check during this audit");
       ensure(checks.length < 32 && !checks.some(item => item.id === check.id || item.description === check.description), "Duplicate check or registry full");
       state.checks = [...checks, check];
       if (check.criticOnly && state.criticProduct) { state.criticProductStale = true; delete state.criticFinalJudge; }

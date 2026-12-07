@@ -113,10 +113,8 @@ export class FactoryGateRunner {
           windowsHide: true,
           shell: false
         });
-        if (probe) {
-          execution.child.stdin?.on("error", () => {});
-          execution.child.stdin?.end(probe.input, "utf8");
-        }
+        execution.child.stdin?.on("error", () => {});
+        execution.child.stdin?.end(probe?.input ?? "", "utf8");
         const output = await execution;
         result.stdout = output.stdout.slice(-4096); result.stderr = output.stderr.slice(-4096);
         result.status = "passed";

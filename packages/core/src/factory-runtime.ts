@@ -47,6 +47,7 @@ export interface FactoryApprovedCheck {
   timeoutMs: number;
   criticOnly?: boolean;
   acceptsCriticInput?: boolean;
+  requiredAtCompletion?: boolean;
 }
 
 export interface FactoryConfiguredCheck extends FactoryApprovedCheck {
@@ -165,6 +166,7 @@ export interface FactoryCriticProbeRequest {
 
 export interface FactoryCriticProbeEvidence extends FactoryCriticProbeRequest {
   retest?: true;
+  required?: true;
   status: "passed" | "failed" | "unavailable";
   exitCode?: number;
   stdout?: string;
@@ -183,7 +185,7 @@ export interface FactoryCriticAudit {
 }
 
 export function factoryCriticBlocks(audit: FactoryCriticAudit): boolean {
-  return audit.findings.some(finding => finding.severity === "blocking") || audit.probes.some(probe => probe.status === "failed" || (probe.retest && probe.status === "unavailable"));
+  return audit.findings.some(finding => finding.severity === "blocking") || audit.probes.some(probe => probe.status === "failed" || ((probe.retest || probe.required) && probe.status === "unavailable"));
 }
 
 export interface FactorySnapshot {

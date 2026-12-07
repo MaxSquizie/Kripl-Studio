@@ -46,10 +46,15 @@ async function fixture(t, options = {}) {
     id, executable: process.execPath, timeoutMs: 10000,
     args: ["-e", "if(require('node:fs').readFileSync('" + id + ".txt','utf8')!=='" + id + "\\n')process.exit(2)"]
   }));
-  if (options.critic) {
+  if (options.critic && !options.mandatoryFinal) {
     const probe = { id: "hostile-input", description: "Test boundary input", executable: process.execPath, args: ["-e", "const fs=require('node:fs');const input=fs.readFileSync(0,'utf8');if(input==='bad-input'&&!fs.existsSync('c.txt')){console.error('unhandled input');process.exit(3)}"], timeoutMs: 10000, criticOnly: true, acceptsCriticInput: true };
     checks.push(probe);
     store.append("run", store.get("run").snapshot.sequence, { type: "check.approved", check: probe });
+  }
+  if (options.mandatoryFinal) {
+    const check = { id: "final-build", description: "Full product verification", executable: process.execPath, args: ["-e", "if(!require('node:fs').existsSync('c.txt'))process.exit(3)"], timeoutMs: 10000, criticOnly: true, requiredAtCompletion: true };
+    checks.push(check);
+    store.append("run", store.get("run").snapshot.sequence, { type: "check.approved", check });
   }
   const gate = new FactoryGateRunner(checks);
   const slots = options.slots ?? 1;
@@ -91,9 +96,9 @@ async function fixture(t, options = {}) {
               if (invalidRecoveries % 2 === 0) {
                 assert.equal(launch.access, "no-tools");
                 assert.match(message, /Rejected recovery response/);
-                assert.ok(message.includes("malformed-" + (invalidRecoveries - 1)));
+                assert.ok(message.includes(options.repeatInvalid ? "malformed-same" : "malformed-" + (invalidRecoveries - 1)));
               }
-              response = "malformed-" + invalidRecoveries;
+              response = options.repeatInvalid ? "malformed-same" : "malformed-" + invalidRecoveries;
             } else if (message.includes("That shortcut is allowed only once") && !options.perTaskTokens) response = JSON.stringify({ instruction: "Try a narrower implementation of the second file" });
             else response = JSON.stringify({
               replacement: { taskId: "b", completionTaskId: "b-accept", reason: "Split the repeatedly failing implementation into preparation and completion" },
@@ -649,4 +654,32 @@ test("increasing an exhausted budget resumes the same graph without replaying in
   assert.equal(completed.snapshot.snapshot.tasks[1].candidateRevision, held.candidateRevision);
   assert.ok(completed.snapshot.budget.spent > spent);
   assert.equal(f.launches.filter(item => item.role === "worker").length, 2);
+});
+
+
+test("owner-required product verification executes before model-selected experiments and prevents acceptance until fixed", async t => {
+  const f = await fixture(t, { recover: true, critic: true, mandatoryFinal: true, autonomy: "autonomous", totalTokens: 2000 });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed", result.reason);
+  const snapshot = result.snapshot.snapshot;
+  assert.ok(snapshot.tasks.some(task => task.definition.id === "c" && task.status === "integrated"));
+  assert.equal(snapshot.criticProduct.probes[0].checkId, "final-build");
+  assert.equal(snapshot.criticProduct.probes[0].required, true);
+  assert.equal(snapshot.criticProduct.probes[0].retest, true);
+  assert.equal(snapshot.criticProduct.probes[0].status, "passed");
+  assert.equal(snapshot.criticAttempts.product, 2);
+  assert.equal(snapshot.criticFinalJudge.verdict, "accept");
+});
+
+test("repeated identical invalid recovery proposals stop spending without losing integrated work", async t => {
+  const f = await fixture(t, { recover: true, decompose: true, autonomy: "autonomous", perTaskTokens: 70, totalTokens: 2000, invalidRecoveries: 10, repeatInvalid: true });
+  await f.coordinator.proposePlan();
+  await f.coordinator.step();
+  const integrated = f.store.get("run").snapshot.tasks[0];
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "blocked");
+  assert.match(result.reason, /Recovery stagnation/);
+  assert.deepEqual(result.snapshot.snapshot.tasks[0], integrated);
+  assert.equal(result.snapshot.snapshot.tasks.find(task => task.definition.id === "b").graphRecoveryFailures, 4);
 });

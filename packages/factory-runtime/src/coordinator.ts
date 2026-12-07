@@ -212,7 +212,7 @@ export class FactoryCoordinator {
         if (result.kind === "completed") return result;
         if (result.kind === "blocked") {
           const run = this.state();
-          if (/^(Factory|Critic) token budget exhausted$/.test(result.reason ?? "") || !this.automatic(run) || stopRequested() || this.turns.hasUnconfirmedTermination || run.budget.uncertain > 0 || run.budget.reserved > 0 || run.snapshot.sequence === sequence) return result;
+          if (/^(Factory|Critic) token budget exhausted$|^Recovery stagnation:/.test(result.reason ?? "") || !this.automatic(run) || stopRequested() || this.turns.hasUnconfirmedTermination || run.budget.uncertain > 0 || run.budget.reserved > 0 || run.snapshot.sequence === sequence) return result;
         }
       }
       return this.result("blocked", "Execution step limit reached");
@@ -396,18 +396,21 @@ export class FactoryCoordinator {
       const probes: FactoryCriticProbeEvidence[] = stage === "product" && pending?.revision === revision && pending.planKey === planKey ? [...pending.probes] : [];
       const limitations: string[] = [];
       if (stage === "product") {
-        for (const prior of run.snapshot.criticRequiredProbes ?? []) {
+        const required = run.snapshot.criticRequiredProbes ?? [];
+        const mandatory: import("@kripl/core").FactoryCriticProbeRequest[] = checks.filter(check => check.requiredAtCompletion).map(check => ({ checkId: check.id, scenario: "Owner-required final check: " + check.description, expectedExitCode: 0 }));
+        const obligations = new Map([...mandatory, ...required].map(request => [criticProbeKey(request), request]));
+        for (const prior of obligations.values()) {
           if (probes.some(item => criticProbeKey(item) === criticProbeKey(prior))) continue;
           const { checkId, scenario, expectedExitCode, input } = prior;
           const request = { checkId, scenario, expectedExitCode, ...(input === undefined ? {} : { input }) };
-          const probe: FactoryCriticProbeEvidence = { ...await this.gate.runCriticProbe(this.workspace, revision, request), retest: true };
+          const probe: FactoryCriticProbeEvidence = { ...await this.gate.runCriticProbe(this.workspace, revision, request), ...(required.some(item => criticProbeKey(item) === criticProbeKey(request)) ? { retest: true as const } : {}), ...(mandatory.some(item => criticProbeKey(item) === criticProbeKey(request)) ? { required: true as const } : {}) };
           this.append({ type: "critic.probe-recorded", revision, planKey, probe });
           probes.push(probe);
         }
-        if (checks.length && probes.length < 8) {
-          const design = await this.inspectTurn("critic", revision, criticProbePrompt(run.snapshot, revision, checks, documents));
+        if (checks.some(check => !check.requiredAtCompletion) && probes.length < 8) {
+          const design = await this.inspectTurn("critic", revision, criticProbePrompt(run.snapshot, revision, checks.filter(check => !check.requiredAtCompletion), documents));
           this.requireCompleted(design);
-          for (const request of parseCriticProbes(design.result.text, checks)) {
+          for (const request of parseCriticProbes(design.result.text, checks.filter(check => !check.requiredAtCompletion))) {
             if (probes.length >= 8) break;
             if (probes.some(item => criticProbeKey(item) === criticProbeKey(request))) continue;
             const probe = await this.gate.runCriticProbe(this.workspace, revision, request);
@@ -492,6 +495,8 @@ export class FactoryCoordinator {
     return this.result("blocked", reason);
   }
 
+  private readonly repeatedRecovery = new Map<string, { signature: string; repeats: number }>();
+
   private automatic(run: FactoryStoredRun): boolean {
     return run.snapshot.autoConfirmRequests === true && run.snapshot.autonomousAcceptance === true;
   }
@@ -532,12 +537,18 @@ export class FactoryCoordinator {
       ensure(proposal.replacement?.taskId === id, "Recovery must replace the specified unfinished task");
       this.append({ type: "plan.revision-proposed", proposal: { request: "Automatic recovery: " + cause, ...proposal } });
       this.append({ type: "plan.revision-accepted" });
+      this.repeatedRecovery.delete(id);
       return this.result("progress");
     } catch (error) {
       const reason = ((error instanceof Error ? error.message : "Recovery planning failed").slice(0, 2048) || "Recovery planning failed");
       const current = this.state();
       if (this.turns.hasUnconfirmedTermination || current.budget.uncertain > 0 || current.budget.reserved > 0 || current.budget.spent <= run.budget.spent) return this.result("blocked", reason);
       this.append({ type: "task.graph-recovery-failed", taskId: id, reason, ...(rejectedResponse !== undefined ? { response: rejectedResponse } : {}) });
+      const signature = JSON.stringify([reason.replace(/\s+/g, " ").trim(), rejectedResponse?.replace(/\s+/g, " ").trim() ?? ""]);
+      const previous = this.repeatedRecovery.get(id);
+      const repeats = previous?.signature === signature ? previous.repeats + 1 : 1;
+      this.repeatedRecovery.set(id, { signature, repeats });
+      if (repeats >= 4) return this.result("blocked", "Recovery stagnation: Director returned the same failure four times despite alternating repair and fresh inspection. Integrated work is retained; revise the objective, configuration or strategy before resuming.");
       return this.result("progress", "Director recovery proposal failed: " + reason);
     }
   }

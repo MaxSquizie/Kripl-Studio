@@ -2,6 +2,7 @@ import type { AgentEvent, AgentStatus, AttachedFile, AgentInteractionResponse, A
 import type {
   ContinuousRunResult,
   OwnerAcceptanceRecord,
+  OwnerPlanRevisionProposal,
   OwnerPlanSubmission,
   PlanRevisionAcceptance,
   PlanningInitiation,
@@ -20,6 +21,7 @@ import type {
   FactoryHandoffResult,
   FactoryOwnerDecisionSnapshot,
   FactoryRecoveryScan,
+  FactoryRunDocumentListing,
   FactoryRunRecoveryResult,
   FactoryRunSnapshot,
   FactoryWorkerAssignmentResult,
@@ -96,6 +98,7 @@ const IPC = {
   factoryEndExecution: "kripl:factory-end-execution",
   factoryPlan: "kripl:factory-plan",
   factorySubmitOwnerPlan: "kripl:factory-submit-owner-plan",
+  factoryProposeOwnerPlanRevision: "kripl:factory-propose-owner-plan-revision",
   factoryAcceptPlanRevision: "kripl:factory-accept-plan-revision",
   factoryStep: "kripl:factory-step",
   factoryRetry: "kripl:factory-retry",
@@ -110,6 +113,7 @@ const IPC = {
   factoryHandoff: "kripl:factory-handoff",
   factoryRuns: "kripl:factory-runs",
   factoryChecks: "kripl:factory-checks",
+  factoryDocuments: "kripl:factory-documents",
   factoryCandidates: "kripl:factory-candidates",
   factoryCandidateDiff: "kripl:factory-candidate-diff",
   factoryActivity: "kripl:factory-activity",
@@ -467,6 +471,9 @@ const api = {
   factorySubmitOwnerPlan: (request: FactoryOwnerPlanCommand) =>
     ipcRenderer.invoke(IPC.factorySubmitOwnerPlan, request) as Promise<OwnerPlanSubmission>,
 
+  factoryProposeOwnerPlanRevision: (request: FactoryOwnerPlanCommand) =>
+    ipcRenderer.invoke(IPC.factoryProposeOwnerPlanRevision, request) as Promise<OwnerPlanRevisionProposal>,
+
   factoryAcceptPlanRevision: (request: FactoryExecutionCommand) =>
     ipcRenderer.invoke(IPC.factoryAcceptPlanRevision, request) as Promise<PlanRevisionAcceptance>,
 
@@ -508,6 +515,9 @@ const api = {
 
   factoryListApprovedChecks: (runId: string) =>
     ipcRenderer.invoke(IPC.factoryChecks, runId) as Promise<ApprovedCheckRecord[]>,
+
+  factoryListDocuments: (runId: string) =>
+    ipcRenderer.invoke(IPC.factoryDocuments, runId) as Promise<FactoryRunDocumentListing[]>,
 
   factoryListCandidates: (runId: string) =>
     ipcRenderer.invoke(IPC.factoryCandidates, runId) as Promise<FactoryCandidateSnapshot[]>,

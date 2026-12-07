@@ -5,6 +5,7 @@ import { resolvePermissionEffect } from "@kripl/permissions";
 import {
   deriveAcceptancePhase,
   FactoryCoordinator,
+  FactoryDocumentStore,
   FactorySqliteStore,
   GateRunner,
   GitWorkspaceHost,
@@ -19,8 +20,11 @@ import type {
   AgentTurnRequest,
   AgentTurnResult,
   ContinuousRunResult,
+  DocumentFormat,
+  DocumentRole,
   ExecutionControlRequest,
   OwnerAcceptanceRecord,
+  OwnerPlanRevisionProposal,
   OwnerPlanSubmission,
   PlanRevisionAcceptance,
   PlanningInitiation,
@@ -92,6 +96,15 @@ export interface FactoryPlanRequest extends FactoryOperationRef {
 
 export interface FactoryOwnerPlanRequest extends FactoryOperationRef {
   plan: unknown;
+}
+
+export interface FactoryRunDocumentListing {
+  id: string;
+  name: string;
+  role: DocumentRole;
+  format: DocumentFormat;
+  digest: string;
+  byteLength: number;
 }
 
 export interface FactoryStepRequest extends FactoryOperationRef {
@@ -925,6 +938,26 @@ export class FactoryHostService {
     });
   }
 
+  async proposeOwnerPlanRevision(
+    input: FactoryOwnerPlanRequest
+  ): Promise<OwnerPlanRevisionProposal> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    const { runId, executionId, plan, expectedSequence } = input;
+    this.requireActiveExecution(runId, executionId);
+    const prepared = await this.prepare(runId);
+    return this.withExecutionLock(async () => {
+      this.assertSequence(runId, expectedSequence);
+      return prepared.coordinator.proposeOwnerPlanRevision(
+        executionId,
+        runId,
+        plan,
+        expectedSequence
+      );
+    });
+  }
+
   async acceptPlanRevision(input: FactoryOperationRef): Promise<PlanRevisionAcceptance> {
     const { runId, executionId, expectedSequence } = input;
     this.requireActiveExecution(runId, executionId);
@@ -1226,6 +1259,26 @@ export class FactoryHostService {
     const store = this.database();
     const binding = store.getRunBinding(runId);
     return readApprovedChecks(binding.workspaceRoot);
+  }
+
+  async listRunDocuments(runId: string): Promise<FactoryRunDocumentListing[]> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    if (typeof runId !== "string" || runId.trim().length === 0 || runId.length > 256) {
+      throw new FactoryHostError("the document listing requires a bounded run id");
+    }
+    const binding = this.database().getRunBinding(runId);
+    const documentStore = new FactoryDocumentStore(join(binding.workspaceRoot, "documents"));
+    const records = await documentStore.listDocuments();
+    return records.map((record) => ({
+      id: record.id,
+      name: record.name,
+      role: record.role,
+      format: record.format,
+      digest: record.digest,
+      byteLength: record.byteLength
+    }));
   }
 
   async listRunSnapshots(): Promise<FactoryRunSnapshot[]> {

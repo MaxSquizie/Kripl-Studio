@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import type {
   ContinuousRunResult,
   OwnerAcceptanceRecord,
+  OwnerPlanRevisionProposal,
   OwnerPlanSubmission,
   PlanRevisionAcceptance,
   PlanningInitiation,
@@ -42,6 +43,7 @@ import type {
   FactoryHostService,
   FactoryOwnerDecisionSnapshot,
   FactoryRecoveryScan,
+  FactoryRunDocumentListing,
   FactoryRunRecoveryResult,
   FactoryRunSnapshot,
   FactoryWorkerAssignmentResult,
@@ -136,6 +138,7 @@ const IPC = {
   factoryEndExecution: "kripl:factory-end-execution",
   factoryPlan: "kripl:factory-plan",
   factorySubmitOwnerPlan: "kripl:factory-submit-owner-plan",
+  factoryProposeOwnerPlanRevision: "kripl:factory-propose-owner-plan-revision",
   factoryAcceptPlanRevision: "kripl:factory-accept-plan-revision",
   factoryStep: "kripl:factory-step",
   factoryRetry: "kripl:factory-retry",
@@ -150,6 +153,7 @@ const IPC = {
   factoryHandoff: "kripl:factory-handoff",
   factoryRuns: "kripl:factory-runs",
   factoryChecks: "kripl:factory-checks",
+  factoryDocuments: "kripl:factory-documents",
   factoryCandidates: "kripl:factory-candidates",
   factoryCandidateDiff: "kripl:factory-candidate-diff",
   factoryActivity: "kripl:factory-activity",
@@ -2195,6 +2199,17 @@ function registerIpc(): void {
   );
 
   ipcMain.handle(
+    IPC.factoryProposeOwnerPlanRevision,
+    async (_event, request: unknown): Promise<OwnerPlanRevisionProposal> => {
+      const record = factoryRecord(request);
+      return requireFactoryService().proposeOwnerPlanRevision({
+        ...factoryRef(record),
+        plan: record.plan
+      });
+    }
+  );
+
+  ipcMain.handle(
     IPC.factoryAcceptPlanRevision,
     async (_event, request: unknown): Promise<PlanRevisionAcceptance> => {
       return requireFactoryService().acceptPlanRevision(factoryRef(factoryRecord(request)));
@@ -2389,6 +2404,15 @@ function registerIpc(): void {
     IPC.factoryChecks,
     async (_event, runId: unknown) => {
       return requireFactoryService().listApprovedChecks(
+        factoryText(runId, "factory run id", 256)
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryDocuments,
+    async (_event, runId: unknown): Promise<FactoryRunDocumentListing[]> => {
+      return requireFactoryService().listRunDocuments(
         factoryText(runId, "factory run id", 256)
       );
     }

@@ -62,8 +62,8 @@ export class FactoryHostError extends Error {
 export interface FactoryHostServiceOptions {
   databasePath: string;
   agentDir: string;
-  endpoint: string;
-  modelId: string;
+  endpoint?: string;
+  modelId?: string;
   networkMode?: NetworkMode;
   permissionPolicy?: PermissionPolicy;
   roleInstructions?: Partial<Record<FactoryAgentRole, string>>;
@@ -321,7 +321,7 @@ class PiAgentTurnHost implements AgentTurnHost {
 
 export class FactoryHostService {
   private readonly options: FactoryHostServiceOptions;
-  private readonly endpoint: string;
+  private readonly endpoint: string | undefined;
   private store: FactorySqliteStore | undefined;
   private readonly preparedRuns = new Map<string, PreparedRun>();
   private readonly preparingRuns = new Map<string, Promise<PreparedRun>>();
@@ -347,11 +347,18 @@ export class FactoryHostService {
     if (typeof options.agentDir !== "string" || options.agentDir.length === 0) {
       throw new FactoryHostError("agentDir must be a non-empty string");
     }
-    if (typeof options.modelId !== "string" || options.modelId.trim().length === 0) {
+    if (
+      options.modelId !== undefined &&
+      (typeof options.modelId !== "string" || options.modelId.trim().length === 0)
+    ) {
       throw new FactoryHostError("modelId must be a non-empty string");
     }
+    if (options.endpoint !== undefined && typeof options.endpoint !== "string") {
+      throw new FactoryHostError("endpoint must be a string");
+    }
     this.options = options;
-    this.endpoint = normalizeLocalOpenAIBaseUrl(options.endpoint);
+    this.endpoint =
+      options.endpoint === undefined ? undefined : normalizeLocalOpenAIBaseUrl(options.endpoint);
     this.nativeDialogs = options.nativeDialogs ?? electronNativeDialogs;
     this.turnFencing = new FactoryTurnFencing(() => this.resolveTurnTarget());
     this.startupRecoveryPromise = this.runStartupRecovery();
@@ -375,9 +382,16 @@ export class FactoryHostService {
     if (existing !== undefined) {
       return existing;
     }
+    const endpoint = this.endpoint;
+    const modelId = this.options.modelId;
+    if (endpoint === undefined || modelId === undefined) {
+      throw new FactoryHostError(
+        "the factory model connection is not configured; agent turns cannot start"
+      );
+    }
     this.sharedAgentHost ??= new PiFactoryAgentHost({
       agentDir: this.options.agentDir,
-      localModel: { baseUrl: this.endpoint, modelId: this.options.modelId },
+      localModel: { baseUrl: endpoint, modelId },
       ...(this.options.permissionPolicy !== undefined
         ? { permissionPolicy: this.options.permissionPolicy }
         : {}),

@@ -17,7 +17,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath } from "node:url";
 import { reconfigureAdmission, runAdmitted } from "./admission.js";
 import { BrowserRuntime } from "./browser-runtime.js";
-import { registerFactoryStartupRecovery } from "./factory-host/index.js";
+import {
+  registerFactoryStartupRecovery,
+  startFactoryHostLifecycle
+} from "./factory-host/index.js";
+import type { FactoryHostLifecycle } from "./factory-host/index.js";
 import { ToolBridgeServer } from "./tool-bridge.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -165,6 +169,7 @@ const contextRuntime = new InspectableContextRuntime({ maxEvents: 120 });
 const workspaceRuntime = new LocalWorkspaceRuntime();
 const terminalRuntime = new PtyTerminalRuntime();
 let desktopStateStore: JsonDesktopStateStore | undefined;
+let factoryLifecycle: FactoryHostLifecycle | undefined;
 
 
 function emptyBrowserState(): BrowserState {
@@ -2072,6 +2077,10 @@ void app.whenReady().then(async () => {
       `factory startup recovery settled recovered=${outcome.recoveredRuns.length} blocked=${outcome.blockedRuns.length}`
     );
   });
+  factoryLifecycle = startFactoryHostLifecycle(app.getPath("userData"));
+  if (factoryLifecycle.startupFailure !== null) {
+    diagMain(`factory host startup failed: ${factoryLifecycle.startupFailure}`);
+  }
   createTray();
   initializeAutoUpdates();
   const window = createWindow();
@@ -2101,6 +2110,21 @@ app.on("child-process-gone", (_event, details) => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  if (factoryLifecycle !== undefined) {
+    const lifecycle = factoryLifecycle;
+    factoryLifecycle = undefined;
+    const report = lifecycle.markNonFinishedRunsInterrupted();
+    if (report.failure !== null) {
+      diagMain(`factory interrupted-run marker failed: ${report.failure}`);
+    } else if (report.markedRunIds.length > 0) {
+      diagMain(
+        `factory marked interrupted runs on shutdown: ${report.markedRunIds.join(", ")}`
+      );
+    }
+    void lifecycle.dispose().catch((error) => {
+      diagMain(`factory host dispose failed: ${String(error)}`);
+    });
+  }
   browserUnsubscribe?.();
   browserUnsubscribe = undefined;
   terminalUnsubscribe?.();

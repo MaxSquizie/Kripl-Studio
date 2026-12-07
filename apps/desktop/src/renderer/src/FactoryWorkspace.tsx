@@ -185,6 +185,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       if (selectedRef.current === id) {
         setView(result.view);
         setReason(result.reason ?? "");
+        if (result.report) { detailVersion.current++; setDetail({ title: "Factory report", kind: "text", text: result.report }); }
         if (kind === "owner-plan") setOwnerPlan("");
         if ((kind === "owner-plan" || kind === "owner-revision") && !result.reason) setTaskEditor(null);
         if ((kind === "replan" || kind === "owner-revision") && !result.reason) setDirectorRequest("");
@@ -365,8 +366,9 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
       <main className="factory-center">
         <header className="factory-toolbar">
           <span className="factory-toolbar-title">{detail ? detail.title : creating ? "New fabric" : taskEditor ? (snapshot?.tasks.some(task => task.definition.id === taskEditor.id) ? "Edit task" : "New task") : snapshot?.definition.name ?? "Factory"}</span>
-          {detail ? <div className="factory-actions">{editableTasks && detailTask?.status === "queued" && detailTask.attempts === 0 && <button onClick={() => editTask(detailTask.definition)}>Edit task</button>}<button className="icon-button" title="Close detail" onClick={() => { detailVersion.current++; setDetail(null); }}>×</button></div> : snapshot && !creating && !taskEditor && <div className="factory-actions">
+          {detail ? <div className="factory-actions">{editableTasks && detailTask?.status === "queued" && detailTask.attempts === 0 && <button onClick={() => editTask(detailTask.definition)}>Edit task</button>}{detail.title === "Factory report" && <button onClick={() => void navigator.clipboard.writeText(detail.text).catch(error => setError(message(error)))}>Copy report</button>}<button className="icon-button" title="Close detail" onClick={() => { detailVersion.current++; setDetail(null); }}>×</button></div> : snapshot && !creating && !taskEditor && <div className="factory-actions">
             {phase !== "completed" && (view?.recoveryRequired || /lock|reconcil|recover/i.test(error || reason)) && <button type="button" disabled={Boolean(busy || execution)} onClick={() => command("recover")}>Recover</button>}
+            <button type="button" disabled={Boolean(busy || execution)} onClick={() => command("report")}>Report</button>
             <button type="button" disabled={Boolean(busy || execution) || !snapshot.tasks.some(task => task.status === "integrated")} title="Export integrated history without changing the source project" onClick={() => command("export-result")}>Export</button>
             {(busy || execution) && <span className="factory-busy" title={execution?.control ? "Waiting for current task to finish" : undefined}>{execution?.control === "pause" ? "Pausing" : execution?.control === "stop" ? "Stopping" : execution?.kind === "run" ? "Running" : busy || execution?.kind}…</span>}
             {phase === "draft" && snapshot.tasks.length === 0 && snapshot.definition.autonomy !== "strict-plan" && <button disabled={disabled || Boolean(checkEditor)} onClick={() => command(snapshot.definition.autonomy === "autonomous" ? "run" : "plan")}>{snapshot.definition.autonomy === "autonomous" ? "Run" : "Plan"}</button>}

@@ -323,7 +323,8 @@ export interface FactoryBudgetSettings {
 export interface FactoryTokenReservation {
   id: string;
   tokens: number;
-  role?: "critic";
+  role?: FactoryRole;
+  modelId?: string;
   attempt?: { taskId: string; attemptId: string };
 }
 
@@ -466,7 +467,7 @@ export interface FactoryDesktopApi {
 }
 
 export type FactoryDesktopCommand =
-  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning" | "delete" | "enable-critic" | "export-result" | "recover"; expectedSequence: number }
+  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning" | "delete" | "enable-critic" | "export-result" | "recover" | "report"; expectedSequence: number }
   | { kind: "owner-plan" | "replan" | "owner-revision"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
   | { kind: "update-budget"; expectedSequence: number; budget: FactoryBudgetSettings }
@@ -480,6 +481,7 @@ export type FactoryDesktopCommand =
 export interface FactoryDesktopCommandResult {
   view: FactoryRunView;
   deleted?: true;
+  report?: string;
   reason?: string;
 }
 

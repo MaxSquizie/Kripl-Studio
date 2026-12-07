@@ -198,3 +198,24 @@ test("changing durable budgets retains charged and estimated usage across reopen
   const capped = b.updateBudget("run", unlimited.snapshot.sequence, { limits: { totalTokens: 1200 }, criticTokenBudget: null });
   assert.equal(capped.budget.remaining, 160);
 });
+
+
+test("durable factory report attributes new usage to roles and leaves legacy usage unknown", t => {
+  const f = fixture(t);
+  const a = f.open();
+  start(a);
+  a.reserve("run", { id: "worker", tokens: 10, role: "worker", modelId: "local", attempt: { taskId: "a", attemptId: "attempt-a" } });
+  a.settle("run", "worker", 12);
+  a.reserve("run", { id: "legacy", tokens: 10 });
+  a.settleEstimated("run", "legacy", 10);
+  a.recordOutcome("run", 3, "Paused for review");
+  f.close(a);
+  const b = f.open();
+  const report = b.report("run");
+  assert.match(report, /worker \/ local: 12 charged/);
+  assert.match(report, /unknown \/ unknown: 10 charged \(10 estimated\)/);
+  assert.match(report, /Charged: 22/);
+  assert.match(report, /Paused for review/);
+  assert.match(report, /No successful final executable experiment recorded/);
+  assert.match(report, /Worker attempts: 1/);
+});

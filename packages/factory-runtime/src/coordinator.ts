@@ -720,7 +720,7 @@ export class FactoryCoordinator {
         const consumed = this.store.listReservations(this.runId).filter(item => item.role === "critic").reduce((sum, item) => sum + (item.actualTokens ?? item.estimatedTokens ?? item.tokens), 0);
         if (config.reservationTokens > this.settings.criticTokenBudget - consumed) throw new Blocked("Critic token budget exhausted");
       }
-      this.store.reserve(this.runId, { id: reservationId, tokens: config.reservationTokens, ...(role === "critic" ? { role: "critic" as const } : {}), ...(attempt ? { attempt } : {}) });
+      this.store.reserve(this.runId, { id: reservationId, tokens: config.reservationTokens, role, modelId: lease.model.id, ...(attempt ? { attempt } : {}) });
     } catch (error) {
       this.models.release(lease.id);
       if (error instanceof Blocked) throw error;

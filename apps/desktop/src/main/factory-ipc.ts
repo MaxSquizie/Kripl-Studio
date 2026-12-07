@@ -68,7 +68,7 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(typeof item.expectedSequence === "number" && Number.isSafeInteger(item.expectedSequence) && item.expectedSequence >= 0, "Invalid factory sequence");
   const expectedSequence = item.expectedSequence;
   switch (item.kind) {
-    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning": case "delete": case "enable-critic": case "export-result": case "recover":
+    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning": case "delete": case "enable-critic": case "export-result": case "recover": case "report":
       return { kind: item.kind, expectedSequence };
     case "replan":
       ensure(typeof item.text === "string" && item.text.trim().length > 0 && item.text.length <= 32768, "Invalid Director request");
@@ -303,6 +303,7 @@ export class FactoryDesktopService {
   command(runId: unknown, value: unknown): Promise<FactoryDesktopCommandResult> {
     const id = identifier(runId);
     const command = parseCommand(value);
+    if (command.kind === "report") return Promise.resolve({ view: this.get(id), report: this.store.report(id) });
     return this.operations.run(async () => {
       if (command.kind === "recover") return this.recover(id, command.expectedSequence);
       const current = this.catalog.get(id);
@@ -432,7 +433,7 @@ export class FactoryDesktopService {
         } else if (command.kind === "plan" || command.kind === "step" || command.kind === "run" || command.kind === "replan") {
           const kind = command.kind;
           if (checks.some(check => !check.criticOnly) && !allowed) return { view: this.catalog.get(id), reason: "Command checks disabled by owner policy" };
-          return await execution.withInference(async () => {
+          const outcome: FactoryDesktopCommandResult = await execution.withInference(async () => {
             const live: FactoryExecutionState = { id: randomUUID(), kind, startedAt: Date.now() };
             this.executions.set(id, live);
             try {
@@ -470,6 +471,8 @@ export class FactoryDesktopService {
               }
             }
           }, snapshot.autoConfirmRequests === true);
+          this.store.recordOutcome(id, outcome.view.run.snapshot.sequence, outcome.reason ?? outcome.view.run.snapshot.phase);
+          return { ...outcome, ...(kind === "run" ? { report: this.store.report(id) } : {}) };
         }
         return { view: this.catalog.get(id) };
       } finally {

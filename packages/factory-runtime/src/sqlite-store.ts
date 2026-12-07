@@ -3,7 +3,7 @@ import type { FactoryBudgetLimits, FactoryBudgetSettings, FactoryBudgetSnapshot,
 import { factoryAllowsUnlimitedBudget, FACTORY_MAX_TOKEN_LIMIT } from "@kripl/core";
 import { FactoryTaskJournal, assertIntegrationEvidence } from "./task-journal.js";
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 const CACHE_LIMIT = 16;
 const MAX_TOKENS = FACTORY_MAX_TOKEN_LIMIT;
 
@@ -101,6 +101,9 @@ export class FactorySqliteStore {
           if (!this.db.prepare("PRAGMA table_info(factory_runs)").all().some(row => row.name === "unlimited_budget")) this.db.exec("ALTER TABLE factory_runs ADD COLUMN unlimited_budget INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_budget IN (0, 1))");
           this.db.exec("PRAGMA user_version = 6");
         }
+        if (version < 7) {
+          this.db.exec("ALTER TABLE token_reservations ADD COLUMN agent_role TEXT CHECK(agent_role IS NULL OR agent_role IN ('director', 'worker', 'judge', 'researcher', 'critic')); ALTER TABLE token_reservations ADD COLUMN model_id TEXT; ALTER TABLE factory_runs ADD COLUMN last_outcome TEXT; PRAGMA user_version = 7;");
+        }
       });
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
@@ -130,6 +133,90 @@ export class FactorySqliteStore {
 
   get(runId: string): FactoryStoredRun {
     return this.transaction(() => this.readRun(runId), false);
+  }
+
+  recordOutcome(runId: string, expectedSequence: number, reason: string): void {
+    this.transaction(() => {
+      this.checkedJournal(runId, expectedSequence);
+      this.db.prepare("UPDATE factory_runs SET last_outcome = ? WHERE id = ?").run(JSON.stringify({ sequence: expectedSequence, timestamp: Date.now(), reason: reason.slice(0, 2048) }), runId);
+    });
+  }
+
+  report(runId: string): string {
+    return this.transaction(() => {
+      const row = this.runRow(runId);
+      const journal = this.loadJournal(runId, row);
+      const { snapshot, budget } = this.readRun(runId);
+      const records = journal.events();
+      const last = records.at(-1);
+      const outcome = typeof row.last_outcome === "string" ? decode<{ sequence: number; timestamp: number; reason: string }>(row.last_outcome) : undefined;
+      const tasks = snapshot.tasks;
+      const retired = snapshot.retiredTasks ?? [];
+      const counts = new Map<string, number>();
+      for (const task of tasks) counts.set(task.status, (counts.get(task.status) ?? 0) + 1);
+      const usage = this.db.prepare("SELECT COALESCE(agent_role, role, 'unknown') AS agent, COALESCE(model_id, 'unknown') AS model, COUNT(*) AS turns, COALESCE(SUM(CASE WHEN state = 'settled' THEN actual ELSE 0 END), 0) AS spent, COALESCE(SUM(CASE WHEN state = 'settled' AND estimated = 1 THEN actual ELSE 0 END), 0) AS estimated FROM token_reservations WHERE run_id = ? GROUP BY agent, model ORDER BY spent DESC").all(runId);
+      const integrated = records.filter(record => record.event.type === "task.integrated");
+      const checks = integrated.flatMap(record => {
+        const event = record.event;
+        if (event.type !== "task.integrated") return [];
+        const task = tasks.find(item => item.definition.id === event.taskId);
+        return event.gate.results.filter(result => task?.definition.criteria.some(criterion => criterion.id === result.criterionId && criterion.proof.kind === "check"));
+      });
+      const probe = snapshot.criticProduct?.probes ?? [];
+      const revision = [...integrated].reverse().find(record => record.event.type === "task.integrated")?.event;
+      const timestamp = (value: number | undefined) => value === undefined ? "Unknown" : new Date(value).toISOString();
+      const number = (value: unknown) => integer(value).toLocaleString("en-US");
+      const start = records.find(record => record.event.type === "run.started")?.timestamp ?? records[0]?.timestamp;
+      const end = Math.max(last?.timestamp ?? 0, outcome?.timestamp ?? 0) || undefined;
+      const lines = [
+        "# Factory report: " + snapshot.definition.name,
+        "Objective: " + snapshot.definition.objective,
+        "Status: " + snapshot.phase + (outcome?.sequence === snapshot.sequence ? " — " + outcome.reason : ""),
+        "Base: " + snapshot.definition.baseRevision,
+        "Recorded result: " + (revision?.type === "task.integrated" ? revision.revision : snapshot.definition.baseRevision),
+        "Started: " + timestamp(start) + " | Last recorded activity: " + timestamp(end),
+        ...(start !== undefined && end !== undefined ? ["Recorded elapsed span: " + Math.max(0, Math.round((end - start) / 1000)) + " s (includes pauses)"] : []),
+        this.readIntent(runId) ? "Warning: pending integration; actual Git head needs reconciliation." : "",
+        "",
+        "## Progress",
+        tasks.length + " active plan tasks; " + retired.length + " replaced; " + integrated.length + " integrated events.",
+        [...counts].map(([status, count]) => status + ": " + count).join(" | "),
+        "Worker attempts: " + records.filter(record => record.event.type === "task.started").length,
+        "Accepted plan revisions: " + records.filter(record => record.event.type === "plan.revision-accepted").length,
+        "Rejected recovery proposals: " + records.filter(record => record.event.type === "task.graph-recovery-failed").length,
+        "",
+        "## Token accounting",
+        "Charged: " + number(budget.spent) + " | Estimated: " + number(budget.estimated ?? 0) + " | Reserved: " + number(budget.reserved) + " | Uncertain: " + budget.uncertain,
+        "Limit: " + (budget.limit === null ? "unlimited" : number(budget.limit)),
+        ...usage.map(item => String(item.agent) + " / " + String(item.model) + ": " + number(item.spent) + " charged (" + number(item.estimated) + " estimated), " + number(item.turns) + " reservations"),
+        "Historical reservations without attribution remain unknown.",
+        "",
+        "## Verification",
+        "Executable criterion results on integrated tasks: " + checks.filter(result => result.status === "passed").length + " passed (not individual test counts).",
+        "Final experiments: " + probe.filter(item => item.status === "passed").length + " passed, " + probe.filter(item => item.status === "failed").length + " failed, " + probe.filter(item => item.status === "unavailable").length + " unavailable.",
+        "Final Judge: " + (snapshot.criticFinalJudge?.verdict ?? "not recorded"),
+        ...(!probe.some(item => item.status === "passed") ? ["No successful final executable experiment recorded."] : []),
+        ...(snapshot.criticProduct?.limitations ?? []).map(item => "Limitation: " + item),
+        ...(snapshot.criticProduct?.findings ?? []).map(item => item.severity + ": " + item.title + " — " + item.evidence),
+        ...(snapshot.criticFinalJudge?.findings ?? []).map(item => "Judge: " + item),
+        ...(snapshot.criticDiagnostic ? ["Critic diagnostic: " + snapshot.criticDiagnostic] : []),
+        "",
+        "## Tasks",
+        ...tasks.flatMap(task => [
+          "- [" + task.status + "] " + task.definition.title + " (" + task.attempts + " attempts)" + (task.integrationRevision ? " · " + task.integrationRevision.slice(0, 12) : ""),
+          ...task.definition.criteria.map(criterion => "  " + criterion.id + ": " + criterion.description + " — " + (task.gate?.results.find(result => result.criterionId === criterion.id)?.status ?? "not checked") + (criterion.proof.kind === "manual" ? " (manual/semantic, not an executed test)" : " (executable criterion)")),
+          ...(task.reason ? ["  Reason: " + task.reason] : []),
+          ...(task.recoveryDiagnostic ? ["  Recovery: " + task.recoveryDiagnostic] : []),
+          ...(task.judge?.findings ?? []).map(item => "  Judge: " + item)
+        ]),
+        "",
+        "## Replaced tasks",
+        ...retired.map(item => "- " + item.task.definition.title + " → " + item.replacementIds.join(", ") + ": " + item.reason),
+        "",
+        "Generated from the durable journal and usage ledger; no model-generated statistics."
+      ];
+      return lines.join("\n");
+    }, false);
   }
 
   configuration(runId: string): FactoryRunConfiguration | null {
@@ -233,7 +320,7 @@ export class FactorySqliteStore {
   listReservations(runId: string): FactoryReservationRecord[] {
     return this.transaction(() => {
       this.runRow(runId);
-      return this.db.prepare("SELECT id, task_id, attempt_id, reserved, actual, state, estimated, role FROM token_reservations WHERE run_id = ? ORDER BY rowid")
+      return this.db.prepare("SELECT id, task_id, attempt_id, reserved, actual, state, estimated, role, agent_role, model_id FROM token_reservations WHERE run_id = ? ORDER BY rowid")
         .all(runId).map(row => {
           const { id, task_id, attempt_id, state } = row;
           ensure(typeof id === "string", "Invalid reservation identity");
@@ -242,7 +329,9 @@ export class FactorySqliteStore {
             (typeof task_id === "string" && typeof attempt_id === "string"), "Invalid reservation scope");
           ensure((state === "settled") === (row.actual !== null), "Invalid reservation usage");
           ensure(row.role === null || row.role === "critic", "Invalid reservation role");
-          const record: FactoryReservationRecord = { id, tokens: integer(row.reserved), state, ...(row.role === "critic" ? { role: "critic" as const } : {}) };
+          const role = row.agent_role ?? row.role;
+          ensure(role === null || role === "director" || role === "worker" || role === "judge" || role === "researcher" || role === "critic", "Invalid agent role");
+          const record: FactoryReservationRecord = { id, tokens: integer(row.reserved), state, ...(role === null ? {} : { role }), ...(typeof row.model_id === "string" ? { modelId: row.model_id } : {}) };
           if (typeof task_id === "string" && typeof attempt_id === "string") {
             record.attempt = { taskId: task_id, attemptId: attempt_id };
           }
@@ -324,15 +413,17 @@ export class FactorySqliteStore {
         }
       }
       ensure(run.budget.remaining === null || reservation.tokens <= run.budget.remaining, "Factory token budget exhausted");
-      ensure(reservation.role === undefined || (reservation.role === "critic" && !attempt && run.snapshot.criticEnabled), "Invalid Critic reservation");
+      ensure(reservation.role === undefined || ["director", "worker", "judge", "researcher", "critic"].includes(reservation.role), "Invalid agent role");
+      ensure(reservation.role !== "critic" || (!attempt && run.snapshot.criticEnabled), "Invalid Critic reservation");
+      ensure(reservation.modelId === undefined || validId(reservation.modelId), "Invalid reservation model");
       if (reservation.role === "critic") {
         const row = this.db.prepare("SELECT configuration FROM factory_run_configurations WHERE run_id = ?").get(runId);
         const config = row ? decode<FactoryRunConfiguration>(row.configuration) : undefined;
         const cap = config?.coordinator.criticTokenBudget ?? run.budget.limit;
         ensure(cap === null || reservation.tokens <= cap - (run.budget.criticSpent ?? 0) - (run.budget.criticReserved ?? 0), "Critic token budget exhausted");
       }
-      this.db.prepare("INSERT INTO token_reservations(run_id, id, task_id, attempt_id, reserved, state, role) VALUES (?, ?, ?, ?, ?, 'open', ?)")
-        .run(runId, reservation.id, attempt?.taskId ?? null, attempt?.attemptId ?? null, reservation.tokens, reservation.role ?? null);
+      this.db.prepare("INSERT INTO token_reservations(run_id, id, task_id, attempt_id, reserved, state, role, agent_role, model_id) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)")
+        .run(runId, reservation.id, attempt?.taskId ?? null, attempt?.attemptId ?? null, reservation.tokens, reservation.role === "critic" ? "critic" : null, reservation.role ?? null, reservation.modelId ?? null);
       return this.readBudget(runId);
     });
   }
@@ -478,7 +569,7 @@ export class FactorySqliteStore {
   }
 
   private runRow(runId: string) {
-    const row = this.db.prepare("SELECT definition, head, total_limit, task_limit, unlimited_budget FROM factory_runs WHERE id = ?").get(runId);
+    const row = this.db.prepare("SELECT definition, head, total_limit, task_limit, unlimited_budget, last_outcome FROM factory_runs WHERE id = ?").get(runId);
     ensure(row, "Unknown factory");
     return row;
   }

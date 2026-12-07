@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { FactoryCoordinator, FactoryCoordinatorError } from "../src/factory-coordinator.ts";
 import { DomainValidationError } from "../src/graph.ts";
 import { FactorySqliteStore, FactoryStoreError, StaleSequenceError } from "../src/store.ts";
-import { GitWorkspaceHost } from "../src/git-workspace.ts";
+import { GitWorkspaceError, GitWorkspaceHost } from "../src/git-workspace.ts";
 import { GateRunner } from "../src/gate.ts";
 
 const execFileAsync = promisify(execFile);
@@ -894,6 +894,235 @@ test("manualProofHoldsAcceptance", async () => {
     assert.equal(resumed.stepsExecuted, 0);
     assert.equal(store.state(runId).tasks.t1.status, "integrated");
     assert.ok((await workspace.resultRevision()) !== null);
+  } finally {
+    await disposeFixture(fixture);
+  }
+});
+
+const ZERO_PREVIOUS_REVISION = "0".repeat(40);
+
+class ObservedPromotionWorkspace {
+  constructor(inner, runId, store) {
+    this.inner = inner;
+    this.runId = runId;
+    this.store = store;
+    this.promotions = [];
+  }
+
+  get repositoryPath() {
+    return this.inner.repositoryPath;
+  }
+
+  get resultRef() {
+    return this.inner.resultRef;
+  }
+
+  get sourceRevision() {
+    return this.inner.sourceRevision;
+  }
+
+  async resultRevision() {
+    return this.inner.resultRevision();
+  }
+
+  async beginAttempt(taskId, attemptId) {
+    return this.inner.beginAttempt(taskId, attemptId);
+  }
+
+  async sealAttempt(attempt, writeScope) {
+    return this.inner.sealAttempt(attempt, writeScope);
+  }
+
+  async prepareIntegration(candidateRevision) {
+    return this.inner.prepareIntegration(candidateRevision);
+  }
+
+  async promote(revision, expectedPreviousRevision, evidence) {
+    this.promotions.push({
+      revision,
+      expectedPreviousRevision,
+      evidence,
+      pendingIntents: this.store.listPendingIntents(this.runId)
+    });
+    return this.inner.promote(revision, expectedPreviousRevision, evidence);
+  }
+}
+
+test("durableIntentIntegrationCarriesTargetCandidateRevisionAndPromotesWithCas", async () => {
+  const fixture = await createFixture("durable-intent");
+  try {
+    const { store, workspace, gate, source } = fixture;
+    const runId = "fabric-durable-intent";
+    seedRunDraft(store, fixture, runId);
+    registerUnitTests(gate);
+    const agentHost = new CompletingAgentHost();
+    const observedWorkspace = new ObservedPromotionWorkspace(workspace, runId, store);
+    const coordinator = new FactoryCoordinator(store, observedWorkspace, gate, agentHost);
+
+    coordinator.startExecution("exec-intent");
+    const initiation = coordinator.initiatePlanning("exec-intent", runId, "strict-plan", 0);
+    const submission = coordinator.submitOwnerPlan(
+      "exec-intent",
+      runId,
+      directorPlan([taskNode("t1")]),
+      initiation.sequence
+    );
+    assert.deepEqual(submission.taskIds, ["t1"]);
+
+    await assert.rejects(
+      () => coordinator.integrateStep("exec-intent", runId, "t1", store.sequence(runId)),
+      (error) =>
+        error instanceof FactoryCoordinatorError && /is not integration-ready/.test(error.message)
+    );
+    assert.deepEqual(store.listPendingIntents(runId), []);
+    assert.equal(await workspace.resultRevision(), null);
+
+    const step = await coordinator.runStep("exec-intent", runId, "t1", store.sequence(runId));
+    assert.equal(step.phase, "integration_ready");
+    assert.equal(step.taskStatus, "in_progress");
+
+    const stateAfterStep = store.state(runId);
+    const candidateRevision = stateAfterStep.candidates["t1#1"].revision;
+    assert.deepEqual(store.listPendingIntents(runId), []);
+    assert.equal(await workspace.resultRevision(), null);
+
+    const integrated = await coordinator.integrateStep("exec-intent", runId, "t1", store.sequence(runId));
+    assert.equal(integrated.runId, runId);
+    assert.equal(integrated.executionId, "exec-intent");
+    assert.equal(integrated.taskId, "t1");
+    assert.equal(integrated.attemptId, "t1#1");
+    assert.equal(integrated.previousRevision, ZERO_PREVIOUS_REVISION);
+    assert.equal(integrated.targetRevision, candidateRevision);
+    assert.equal(integrated.observedRevision, candidateRevision);
+    assert.equal(integrated.sequence, store.sequence(runId));
+    assert.equal(await workspace.resultRevision(), candidateRevision);
+
+    assert.equal(observedWorkspace.promotions.length, 1);
+    const promotion = observedWorkspace.promotions[0];
+    assert.equal(promotion.revision, candidateRevision);
+    assert.equal(promotion.expectedPreviousRevision, null);
+    assert.deepEqual(promotion.pendingIntents, [
+      {
+        taskId: "t1",
+        attemptId: "t1#1",
+        candidateRevision,
+        previousRevision: ZERO_PREVIOUS_REVISION,
+        observedRevision: null
+      }
+    ]);
+    assert.deepEqual(
+      promotion.evidence,
+      stateAfterStep.evidence.filter(
+        (record) => record.attemptId === "t1#1" && record.outcome === "passed"
+      )
+    );
+
+    assert.deepEqual(store.listPendingIntents(runId), []);
+    const finalState = store.state(runId);
+    assert.equal(finalState.tasks.t1.status, "integrated");
+    assert.deepEqual(finalState.intents, {});
+
+    const secondAttempt = await workspace.beginAttempt("t2", "t2#1");
+    const secondScopeDirectory = join(secondAttempt.worktreePath, "src", "t2");
+    await mkdir(secondScopeDirectory, { recursive: true });
+    await writeFile(join(secondScopeDirectory, "artifact.txt"), "second candidate\n");
+    const secondCandidate = await workspace.sealAttempt(secondAttempt, ["src/t2/"]);
+    assert.notEqual(secondCandidate.revision, candidateRevision);
+
+    const staleEvidence = [
+      { taskId: "t1", attemptId: "t1#1", checkId: "unit-tests", revision: candidateRevision, outcome: "passed" }
+    ];
+    await assert.rejects(
+      () => workspace.promote(secondCandidate.revision, source.revision, []),
+      (error) => error instanceof GitWorkspaceError && /promotion of .* failed/.test(error.message)
+    );
+    await assert.rejects(
+      () => workspace.promote(secondCandidate.revision, null, staleEvidence),
+      (error) => error instanceof GitWorkspaceError && /is bound to/.test(error.message)
+    );
+    assert.equal(await workspace.resultRevision(), candidateRevision);
+
+    const promoted = await workspace.promote(secondCandidate.revision, candidateRevision, []);
+    assert.equal(promoted, secondCandidate.revision);
+    assert.equal(await workspace.resultRevision(), secondCandidate.revision);
+  } finally {
+    await disposeFixture(fixture);
+  }
+});
+
+test("integrationIntentFencesDispatchAndReconcilesObservedRef", async () => {
+  const fixture = await createFixture("intent-reconcile");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-intent-reconcile";
+    seedRunDraft(store, fixture, runId);
+    registerUnitTests(gate);
+    const agentHost = new CompletingAgentHost();
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    coordinator.startExecution("exec-reconcile");
+    const initiation = coordinator.initiatePlanning("exec-reconcile", runId, "strict-plan", 0);
+    const submission = coordinator.submitOwnerPlan(
+      "exec-reconcile",
+      runId,
+      directorPlan([taskNode("t1"), taskNode("t2", { dependsOn: ["t1"] })]),
+      initiation.sequence
+    );
+    assert.deepEqual(submission.taskIds, ["t1", "t2"]);
+
+    const step = await coordinator.runStep("exec-reconcile", runId, "t1", store.sequence(runId));
+    assert.equal(step.phase, "integration_ready");
+    assert.equal(step.taskStatus, "in_progress");
+    const candidateRevision = store.state(runId).candidates["t1#1"].revision;
+
+    store.recordIntegrationIntent(
+      runId,
+      { taskId: "t1", attemptId: "t1#1", candidateRevision, previousRevision: ZERO_PREVIOUS_REVISION },
+      store.sequence(runId)
+    );
+    assert.equal(store.state(runId).tasks.t1.status, "integrating");
+    const pending = store.listPendingIntents(runId);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].observedRevision, null);
+
+    await assert.rejects(
+      () => coordinator.integrateStep("exec-reconcile", runId, "t1", store.sequence(runId)),
+      (error) =>
+        error instanceof FactoryCoordinatorError &&
+        /an integration intent is pending for run "fabric-intent-reconcile" until it is reconciled/.test(
+          error.message
+        )
+    );
+    await assert.rejects(
+      () => coordinator.runStep("exec-reconcile", runId, null, store.sequence(runId)),
+      (error) =>
+        error instanceof FactoryCoordinatorError && /an integration intent is pending/.test(error.message)
+    );
+    const blocked = await coordinator.runContinuous("exec-reconcile", runId);
+    assert.equal(blocked.stopReason, "blocked");
+    assert.match(blocked.detail, /integration intent is pending until it is reconciled/);
+    assert.equal(blocked.stoppedTaskId, null);
+
+    store.observeIntegrationRef(runId, "t1", ZERO_PREVIOUS_REVISION);
+    assert.equal(store.reconcileIntegration(runId, "t1"), "held");
+    assert.equal(store.state(runId).tasks.t1.status, "integrating");
+    assert.equal(store.listPendingIntents(runId).length, 1);
+
+    store.observeIntegrationRef(runId, "t1", "e".repeat(40));
+    assert.throws(
+      () => store.reconcileIntegration(runId, "t1"),
+      (error) =>
+        error instanceof FactoryStoreError && /unexpected observed revision/.test(error.message)
+    );
+
+    store.observeIntegrationRef(runId, "t1", candidateRevision);
+    assert.equal(store.reconcileIntegration(runId, "t1"), "integrated");
+    assert.deepEqual(store.listPendingIntents(runId), []);
+    const reconciled = store.state(runId);
+    assert.equal(reconciled.tasks.t1.status, "integrated");
+    assert.equal(reconciled.tasks.t1.lastAttemptId, "t1#1");
+    assert.deepEqual(reconciled.intents, {});
+    assert.equal(await workspace.resultRevision(), null);
   } finally {
     await disposeFixture(fixture);
   }

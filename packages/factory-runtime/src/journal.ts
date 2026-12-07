@@ -5,6 +5,7 @@ import type {
   EvidenceRecord,
   FabricRunConfig,
   IntegrationIntent,
+  OwnerAcceptance,
   RoleSettings,
   TaskNode,
   TaskState
@@ -33,6 +34,7 @@ export interface FabricState {
   candidates: Record<string, CandidateRevision>;
   intents: Record<string, IntegrationIntent>;
   evidence: EvidenceRecord[];
+  acceptances: Record<string, OwnerAcceptance>;
   tokenUsage: number;
   tokenOverrun: number;
 }
@@ -51,6 +53,7 @@ export type FactoryEvent =
       revision: string;
       outcome: EvidenceOutcome;
     }
+  | { kind: "owner_acceptance_recorded"; taskId: string; attemptId: string; revision: string }
   | { kind: "integration_intent_recorded"; intent: IntegrationIntent }
   | { kind: "integration_completed"; taskId: string; attemptId: string; revision: string }
   | { kind: "task_failed"; taskId: string; attemptId: string; attemptNo: number; reason: string }
@@ -66,6 +69,7 @@ export function emptyFabricState(): FabricState {
     candidates: {},
     intents: {},
     evidence: [],
+    acceptances: {},
     tokenUsage: 0,
     tokenOverrun: 0
   };
@@ -321,6 +325,51 @@ function applyEvidenceRecorded(state: FabricState, event: Extract<FactoryEvent, 
   });
 }
 
+function applyOwnerAcceptanceRecorded(
+  state: FabricState,
+  event: Extract<FactoryEvent, { kind: "owner_acceptance_recorded" }>
+): void {
+  requireRun(state);
+  const task = requireTask(state, event.taskId);
+  assertCurrentAttempt(task, event.attemptId);
+  const candidate = state.candidates[event.attemptId];
+  if (!candidate || candidate.revision !== event.revision) {
+    throw new FactoryJournalError(
+      `owner acceptance revision does not match the sealed candidate for attempt "${event.attemptId}"`
+    );
+  }
+  for (const record of state.evidence) {
+    if (record.attemptId === event.attemptId && record.outcome !== "passed") {
+      throw new FactoryJournalError(
+        `evidence for check "${record.checkId}" on attempt "${event.attemptId}" is "${record.outcome}" and blocks acceptance`
+      );
+    }
+  }
+  for (const checkId of task.node.checkIds) {
+    const check = state.checks.find((definition) => definition.id === checkId);
+    if (!check || check.kind !== "command") {
+      continue;
+    }
+    const passed = state.evidence.some(
+      (record) =>
+        record.attemptId === event.attemptId &&
+        record.checkId === checkId &&
+        record.revision === event.revision &&
+        record.outcome === "passed"
+    );
+    if (!passed) {
+      throw new FactoryJournalError(
+        `missing passed evidence for check "${checkId}" on attempt "${event.attemptId}"`
+      );
+    }
+  }
+  state.acceptances[event.attemptId] = {
+    taskId: task.node.id,
+    attemptId: event.attemptId,
+    revision: event.revision
+  };
+}
+
 function applyIntegrationIntentRecorded(
   state: FabricState,
   event: Extract<FactoryEvent, { kind: "integration_intent_recorded" }>
@@ -446,6 +495,9 @@ export function applyEvent(state: FabricState, event: FactoryEvent): FabricState
       break;
     case "evidence_recorded":
       applyEvidenceRecorded(next, event);
+      break;
+    case "owner_acceptance_recorded":
+      applyOwnerAcceptanceRecorded(next, event);
       break;
     case "integration_intent_recorded":
       applyIntegrationIntentRecorded(next, event);

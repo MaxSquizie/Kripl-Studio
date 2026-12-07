@@ -62,6 +62,12 @@ export interface IntegrationIntent {
 
 export type EvidenceOutcome = "passed" | "failed" | "unavailable";
 
+export interface OwnerAcceptance {
+  taskId: string;
+  attemptId: string;
+  revision: string;
+}
+
 export interface EvidenceRecord {
   taskId: string;
   attemptId: string;

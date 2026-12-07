@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 
 import { StaleSequenceError } from "./store.ts";
 import type { FactorySqliteStore } from "./store.ts";
-import type { GitWorkspaceHost } from "./git-workspace.ts";
+import type { AttemptWorkspace, GitWorkspaceHost, SealedCandidate } from "./git-workspace.ts";
 import type { GateRunner } from "./gate.ts";
 import type { RoleName } from "./types.ts";
-import type { FabricRunConfig, TaskNode } from "./types.ts";
-import type { FactoryEvent } from "./journal.ts";
+import type { FabricRunConfig, TaskNode, TaskState, TaskStatus } from "./types.ts";
+import type { FactoryEvent, FabricState } from "./journal.ts";
 import { DomainValidationError, validateDependencyGraph, validateTaskNode } from "./graph.ts";
 import { deriveAcceptancePhase, nextIntegrationStep, parseJudgeReview } from "./coordinator.ts";
 import type { AcceptancePhase, IntegrationStep, JudgeReviewInput } from "./coordinator.ts";
@@ -51,6 +51,40 @@ export type BoundaryDecision = "continue" | "pause" | "stop";
 export interface ExecutionSnapshot {
   executionId: string;
   control: "run" | "paused" | "stopped";
+}
+
+export interface TaskStepResult {
+  runId: string;
+  executionId: string;
+  taskId: string;
+  attemptId: string;
+  attemptNo: number;
+  sequence: number;
+  phase: AcceptancePhase;
+  taskStatus: TaskStatus;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function knownTokenTotal(usage: AgentTurnUsage | null | undefined): number | null {
+  if (usage === null || usage === undefined) {
+    return null;
+  }
+  const input = usage.inputTokens;
+  const output = usage.outputTokens;
+  if (
+    typeof input !== "number" ||
+    typeof output !== "number" ||
+    !Number.isInteger(input) ||
+    !Number.isInteger(output) ||
+    input < 0 ||
+    output < 0
+  ) {
+    return null;
+  }
+  return input + output;
 }
 
 function requireNonEmptyString(value: unknown, label: string): string {
@@ -357,6 +391,412 @@ export class FactoryCoordinator {
     }
     const sequence = this.appendJournal(runId, [{ kind: "replan_accepted" }], expectedSequence);
     return { runId, executionId, acceptedTaskIds: proposal.map((task) => task.id), sequence };
+  }
+
+  async runStep(
+    executionId: string,
+    runId: string,
+    taskId: string | null,
+    expectedSequence: number
+  ): Promise<TaskStepResult> {
+    const execution = this.matchExecution(executionId);
+    const decision = this.observeBoundary(executionId);
+    if (decision !== "continue") {
+      throw new FactoryCoordinatorError(
+        `execution "${executionId}" is ${decision}; a new step cannot start at this boundary`
+      );
+    }
+    requireNonEmptyString(runId, "run id");
+    const entry = this.store.listRuns().find((candidate) => candidate.id === runId);
+    if (entry === undefined) {
+      throw new FactoryCoordinatorError(`unknown run "${runId}"`);
+    }
+    if (entry.interrupted) {
+      throw new FactoryCoordinatorError(
+        `run "${runId}" is flagged interrupted and requires explicit host recovery before new work`
+      );
+    }
+    this.assertSequence(runId, expectedSequence);
+    const state = this.store.state(runId);
+    if (state.config === null) {
+      throw new FactoryCoordinatorError(`run "${runId}" has no created planning configuration`);
+    }
+    if (state.replanProposal !== null) {
+      throw new FactoryCoordinatorError(`dispatch is blocked while a plan revision proposal is pending`);
+    }
+    if (this.store.listPendingIntents(runId).length > 0) {
+      throw new FactoryCoordinatorError(
+        `an integration intent is pending for run "${runId}" until it is reconciled`
+      );
+    }
+    const uncertain = this.store.listReservations(runId).find((record) => record.status === "uncertain");
+    if (uncertain !== undefined) {
+      throw new FactoryCoordinatorError(
+        `reservation "${uncertain.attemptId}" is uncertain and blocks new work until reconciled`
+      );
+    }
+    const workerRole = state.roles.find((role) => role.role === "worker");
+    const judgeRole = state.roles.find((role) => role.role === "judge");
+    if (workerRole === undefined) {
+      throw new FactoryCoordinatorError(`run "${runId}" has no worker role configuration`);
+    }
+    if (judgeRole === undefined) {
+      throw new FactoryCoordinatorError(`run "${runId}" has no judge role configuration`);
+    }
+    const task = this.selectStepTask(state, taskId);
+    const selectedTaskId = task.node.id;
+    const attemptNo = task.attemptCount + 1;
+    const attemptId = `${selectedTaskId}#${attemptNo}`;
+    let sequence = this.appendJournal(
+      runId,
+      [{ kind: "attempt_started", taskId: selectedTaskId, attemptId, attemptNo }],
+      expectedSequence
+    );
+
+    let attempt: AttemptWorkspace;
+    try {
+      attempt = await this.workspace.beginAttempt(selectedTaskId, attemptId);
+    } catch (error) {
+      const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
+      sequence = this.appendJournal(
+        runId,
+        [
+          {
+            kind: "task_failed",
+            taskId: selectedTaskId,
+            attemptId,
+            attemptNo,
+            reason: `attempt workspace could not be created: ${errorMessage(error)}`
+          }
+        ],
+        sequence
+      );
+      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+    }
+
+    try {
+      this.store.reserveTokens(
+        runId,
+        selectedTaskId,
+        attemptId,
+        workerRole.maxTokensPerTurn + judgeRole.maxTokensPerTurn
+      );
+    } catch (error) {
+      const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
+      sequence = this.appendJournal(
+        runId,
+        [
+          {
+            kind: "task_failed",
+            taskId: selectedTaskId,
+            attemptId,
+            attemptNo,
+            reason: `token reservation failed: ${errorMessage(error)}`
+          }
+        ],
+        sequence
+      );
+      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+    }
+
+    let workerTurn: AgentTurnResult;
+    try {
+      workerTurn = await this.agentHost.runTurn({
+        role: "worker",
+        worktreePath: attempt.worktreePath,
+        prompt: this.workerPrompt(state, task),
+        writeScope: [...task.node.writeScope],
+        timeoutMs: workerRole.timeoutMs
+      });
+    } catch (error) {
+      this.store.markReservationUncertain(runId, attemptId);
+      throw new FactoryCoordinatorError(
+        `worker turn for attempt "${attemptId}" did not confirm completion; reservation "${attemptId}" is uncertain and blocks new work until reconciled: ${errorMessage(error)}`
+      );
+    }
+    const workerTokens = knownTokenTotal(workerTurn.usage);
+    if (workerTokens === null) {
+      this.store.markReservationUncertain(runId, attemptId);
+      throw new FactoryCoordinatorError(
+        `worker turn for attempt "${attemptId}" reported unknown usage; reservation "${attemptId}" is uncertain and blocks new work until authoritative reconciliation`
+      );
+    }
+
+    let sealed: SealedCandidate;
+    try {
+      sealed = await this.workspace.sealAttempt(attempt, task.node.writeScope);
+    } catch (error) {
+      this.store.settleReservation(runId, attemptId, workerTokens);
+      sequence = this.store.sequence(runId);
+      const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
+      sequence = this.appendJournal(
+        runId,
+        [
+          {
+            kind: "task_failed",
+            taskId: selectedTaskId,
+            attemptId,
+            attemptNo,
+            reason: `candidate sealing failed: ${errorMessage(error)}`
+          }
+        ],
+        sequence
+      );
+      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+    }
+    sequence = this.appendJournal(
+      runId,
+      [{ kind: "candidate_sealed", taskId: selectedTaskId, attemptId, revision: sealed.revision, files: sealed.files }],
+      sequence
+    );
+
+    const commandCheckIds = task.node.checkIds.filter((checkId) =>
+      state.checks.some((check) => check.id === checkId && check.kind === "command")
+    );
+    const gateResults =
+      commandCheckIds.length === 0
+        ? []
+        : await this.gate.runAll(
+            commandCheckIds.map((checkId) => ({
+              taskId: selectedTaskId,
+              attemptId,
+              checkId,
+              revision: sealed.revision
+            }))
+          );
+    if (gateResults.length > 0) {
+      sequence = this.appendJournal(
+        runId,
+        gateResults.map((result) => ({
+          kind: "evidence_recorded" as const,
+          taskId: selectedTaskId,
+          attemptId,
+          checkId: result.checkId,
+          revision: result.revision,
+          outcome: result.outcome
+        })),
+        sequence
+      );
+    }
+    const failedChecks = gateResults.filter((result) => result.outcome === "failed");
+    const unavailableChecks = gateResults.filter((result) => result.outcome === "unavailable");
+    if (failedChecks.length > 0) {
+      this.store.settleReservation(runId, attemptId, workerTokens);
+      sequence = this.store.sequence(runId);
+      const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
+      sequence = this.appendJournal(
+        runId,
+        [
+          {
+            kind: "task_failed",
+            taskId: selectedTaskId,
+            attemptId,
+            attemptNo,
+            reason: `approved checks failed: ${failedChecks.map((result) => `"${result.checkId}"`).join(", ")}`
+          }
+        ],
+        sequence
+      );
+      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+    }
+    if (unavailableChecks.length > 0) {
+      this.store.settleReservation(runId, attemptId, workerTokens);
+      sequence = this.store.sequence(runId);
+      const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
+      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+    }
+
+    let judgeTurn: AgentTurnResult;
+    try {
+      judgeTurn = await this.agentHost.runTurn({
+        role: "judge",
+        worktreePath: attempt.worktreePath,
+        prompt: this.judgePrompt(state, task, sealed.files),
+        writeScope: [],
+        timeoutMs: judgeRole.timeoutMs
+      });
+    } catch (error) {
+      this.store.markReservationUncertain(runId, attemptId);
+      throw new FactoryCoordinatorError(
+        `judge turn for attempt "${attemptId}" did not confirm completion; reservation "${attemptId}" is uncertain and blocks new work until reconciled: ${errorMessage(error)}`
+      );
+    }
+    const judgeTokens = knownTokenTotal(judgeTurn.usage);
+    if (judgeTokens === null) {
+      this.store.markReservationUncertain(runId, attemptId);
+      throw new FactoryCoordinatorError(
+        `judge turn for attempt "${attemptId}" reported unknown usage; reservation "${attemptId}" is uncertain and blocks new work until authoritative reconciliation`
+      );
+    }
+    this.store.settleReservation(runId, attemptId, workerTokens + judgeTokens);
+    sequence = this.store.sequence(runId);
+
+    let review: JudgeReviewInput;
+    try {
+      review = this.parseReview(JSON.parse(judgeTurn.response));
+    } catch (error) {
+      const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
+      sequence = this.appendJournal(
+        runId,
+        [
+          {
+            kind: "task_failed",
+            taskId: selectedTaskId,
+            attemptId,
+            attemptNo,
+            reason: `judge review is invalid: ${errorMessage(error)}`
+          }
+        ],
+        sequence
+      );
+      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+    }
+    sequence = this.appendJournal(
+      runId,
+      [
+        {
+          kind: "judge_reviewed",
+          taskId: selectedTaskId,
+          attemptId,
+          revision: sealed.revision,
+          verdict: review.verdict,
+          findings: review.findings
+        }
+      ],
+      sequence
+    );
+    if (review.verdict === "reject") {
+      const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
+      sequence = this.appendJournal(
+        runId,
+        [
+          {
+            kind: "task_failed",
+            taskId: selectedTaskId,
+            attemptId,
+            attemptNo,
+            reason:
+              review.findings.length > 0
+                ? `judge rejected the candidate: ${review.findings.join("; ")}`
+                : "judge rejected the candidate"
+          }
+        ],
+        sequence
+      );
+      return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+    }
+    const phase = this.derivePhase(this.store.state(runId), selectedTaskId);
+    return this.stepResult(runId, execution.executionId, selectedTaskId, attemptId, attemptNo, phase, sequence);
+  }
+
+  private stepResult(
+    runId: string,
+    executionId: string,
+    taskId: string,
+    attemptId: string,
+    attemptNo: number,
+    phase: AcceptancePhase,
+    sequence: number
+  ): TaskStepResult {
+    const task = this.store.state(runId).tasks[taskId];
+    return {
+      runId,
+      executionId,
+      taskId,
+      attemptId,
+      attemptNo,
+      sequence,
+      phase,
+      taskStatus: task === undefined ? "failed" : task.status
+    };
+  }
+
+  private selectStepTask(state: FabricState, taskId: string | null): TaskState {
+    if (taskId !== null) {
+      const task = state.tasks[taskId];
+      if (task === undefined) {
+        throw new FactoryCoordinatorError(`unknown task "${taskId}"`);
+      }
+      if (task.status !== "queued") {
+        throw new FactoryCoordinatorError(`task "${task.node.id}" is "${task.status}" and not dispatchable`);
+      }
+      return task;
+    }
+    for (const task of Object.values(state.tasks)) {
+      if (task.status !== "queued") {
+        continue;
+      }
+      if (task.node.dependsOn.some((dependency) => state.tasks[dependency]?.status !== "integrated")) {
+        continue;
+      }
+      return task;
+    }
+    throw new FactoryCoordinatorError("no queued task with integrated dependencies is dispatchable");
+  }
+
+  private rejectionFeedback(state: FabricState, taskId: string): string[] {
+    const feedback: string[] = [];
+    for (const [attemptId, candidate] of Object.entries(state.candidates)) {
+      if (candidate.taskId !== taskId) {
+        continue;
+      }
+      const parts: string[] = [];
+      for (const record of state.evidence) {
+        if (record.attemptId === attemptId && record.outcome !== "passed") {
+          parts.push(`check "${record.checkId}" outcome "${record.outcome}"`);
+        }
+      }
+      const review = state.reviews[attemptId];
+      if (review !== undefined && review.verdict === "reject") {
+        parts.push(
+          review.findings.length > 0
+            ? `judge findings: ${review.findings.join("; ")}`
+            : "judge rejected the candidate"
+        );
+      }
+      if (parts.length > 0) {
+        feedback.push(`attempt "${attemptId}": ${parts.join("; ")}`);
+      }
+    }
+    return feedback;
+  }
+
+  private checkDescriptions(state: FabricState, task: TaskState): string {
+    return task.node.checkIds
+      .map((checkId) => {
+        const check = state.checks.find((definition) => definition.id === checkId);
+        return check === undefined ? checkId : `"${check.id}" (${check.kind}): ${check.description}`;
+      })
+      .join("; ");
+  }
+
+  private workerPrompt(state: FabricState, task: TaskState): string {
+    const lines = [
+      `Objective: ${state.config === null ? "" : state.config.objective}`,
+      `Task "${task.node.id}": ${task.node.title}`,
+      `Instruction: ${task.node.instruction}`,
+      `Write scope: ${task.node.writeScope.join(", ")}`,
+      `Verification criteria: ${this.checkDescriptions(state, task)}`
+    ];
+    const feedback = this.rejectionFeedback(state, task.node.id);
+    if (feedback.length > 0) {
+      lines.push("Rejection feedback from earlier attempts:");
+      for (const line of feedback) {
+        lines.push(`- ${line}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  private judgePrompt(state: FabricState, task: TaskState, files: readonly string[]): string {
+    return [
+      `Objective: ${state.config === null ? "" : state.config.objective}`,
+      `Task "${task.node.id}": ${task.node.title}`,
+      `Instruction: ${task.node.instruction}`,
+      `Sealed candidate files: ${files.join(", ")}`,
+      `Verification criteria: ${this.checkDescriptions(state, task)}`,
+      'Review the sealed candidate independently and respond with strict JSON only: {"role":"judge","verdict":"accept"|"reject","findings":[string]}.'
+    ].join("\n");
   }
 
   acceptancePhase(runId: string, taskId: string): AcceptancePhase {

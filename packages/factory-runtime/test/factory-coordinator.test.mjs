@@ -1127,3 +1127,114 @@ test("integrationIntentFencesDispatchAndReconcilesObservedRef", async () => {
     await disposeFixture(fixture);
   }
 });
+
+test("unavailableVerificationStopsContinuousRunAndHoldsAcceptance", async () => {
+  const fixture = await createFixture("unavailable");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-unavailable";
+    const missingCheck = {
+      id: "missing-check",
+      description: "Check bound to an absolute executable path that does not exist",
+      kind: "command",
+      argv: [join(fixture.root, "absent-gate-executable.bin")],
+      timeoutMs: 60000
+    };
+    store.createRunDraft({
+      id: runId,
+      name: `Fabric ${runId}`,
+      objective: "Prove the unavailable verification stop behavior",
+      totalTokenBudget: 100000,
+      maxSteps: 20,
+      workspaceRoot: join(fixture.root, "private"),
+      repositoryPath: fixture.workspace.repositoryPath,
+      resultRef: RESULT_REF,
+      roles: BASE_ROLES,
+      checks: [UNIT_TESTS, missingCheck]
+    });
+    registerUnitTests(gate);
+    gate.registerCommand({
+      id: missingCheck.id,
+      description: missingCheck.description,
+      argv: missingCheck.argv,
+      timeoutMs: missingCheck.timeoutMs
+    });
+    const agentHost = new SteppingAgentHost("t1", ["worker response for the unavailable verification run"]);
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    coordinator.startExecution("exec-unavailable");
+    const initiation = coordinator.initiatePlanning("exec-unavailable", runId, "strict-plan", 0);
+    const submission = coordinator.submitOwnerPlan(
+      "exec-unavailable",
+      runId,
+      directorPlan([taskNode("t1", { checkIds: ["unit-tests", "missing-check"] })]),
+      initiation.sequence
+    );
+    assert.deepEqual(submission.taskIds, ["t1"]);
+
+    const result = await coordinator.runContinuous("exec-unavailable", runId);
+    assert.equal(result.runId, runId);
+    assert.equal(result.executionId, "exec-unavailable");
+    assert.equal(result.stopReason, "unavailable_verification");
+    assert.equal(result.stoppedTaskId, "t1");
+    assert.equal(result.stepsExecuted, 1);
+    assert.equal(result.steps[0].attemptId, "t1#1");
+    assert.equal(result.steps[0].phase, "gate_run");
+    assert.equal(result.steps[0].taskStatus, "in_progress");
+    assert.equal(result.sequence, store.sequence(runId));
+
+    assert.equal(agentHost.workerCalls.length, 1);
+    assert.equal(agentHost.judgeCalls.length, 0);
+
+    const state = store.state(runId);
+    assert.equal(state.tasks.t1.status, "in_progress");
+    assert.equal(state.tasks.t1.currentAttemptId, "t1#1");
+    assert.ok(state.candidates["t1#1"] !== undefined);
+    assert.deepEqual(
+      state.evidence.filter((record) => record.attemptId === "t1#1"),
+      [
+        {
+          taskId: "t1",
+          attemptId: "t1#1",
+          checkId: "unit-tests",
+          revision: state.candidates["t1#1"].revision,
+          outcome: "passed"
+        },
+        {
+          taskId: "t1",
+          attemptId: "t1#1",
+          checkId: "missing-check",
+          revision: state.candidates["t1#1"].revision,
+          outcome: "unavailable"
+        }
+      ]
+    );
+    assert.equal(state.reviews["t1#1"], undefined);
+    assert.equal(coordinator.acceptancePhase(runId, "t1"), "gate_run");
+    assert.notEqual(coordinator.acceptancePhase(runId, "t1"), "integration_ready");
+    assert.equal(coordinator.pendingIntegration(runId, "t1"), null);
+    assert.equal(await workspace.resultRevision(), null);
+    assert.deepEqual(
+      store.listReservations(runId).map((record) => [record.attemptId, record.status]),
+      [["t1#1", "settled"]]
+    );
+
+    const blocked = await coordinator.runContinuous("exec-unavailable", runId);
+    assert.equal(blocked.stopReason, "blocked");
+    assert.equal(blocked.stoppedTaskId, "t1");
+    assert.equal(blocked.stepsExecuted, 0);
+    assert.match(blocked.detail, /task "t1" is "in_progress" and unsettled/);
+
+    assert.throws(
+      () => coordinator.recordOwnerAcceptance("exec-unavailable", runId, "t1", store.sequence(runId)),
+      (error) =>
+        error instanceof FactoryStoreError &&
+        /evidence for check "missing-check" on attempt "t1#1" is "unavailable" and blocks acceptance/.test(
+          error.message
+        )
+    );
+    assert.equal(await workspace.resultRevision(), null);
+  } finally {
+    await disposeFixture(fixture);
+  }
+});

@@ -43,7 +43,9 @@ import type {
   FactoryOwnerDecisionSnapshot,
   FactoryRecoveryScan,
   FactoryRunRecoveryResult,
-  FactoryRunSnapshot
+  FactoryRunSnapshot,
+  FactoryWorkerAssignmentResult,
+  FactoryWorkerUpsertResult
 } from "./factory-host/index.js";
 import { ToolBridgeServer } from "./tool-bridge.js";
 
@@ -140,6 +142,8 @@ const IPC = {
   factoryRun: "kripl:factory-run",
   factoryControl: "kripl:factory-control",
   factoryAcceptTask: "kripl:factory-accept-task",
+  factoryUpsertWorker: "kripl:factory-upsert-worker",
+  factoryAssignWorker: "kripl:factory-assign-worker",
   factoryRegisterCheck: "kripl:factory-register-check",
   factoryRecoveryStatus: "kripl:factory-recovery-status",
   factoryRecoverRun: "kripl:factory-recover-run",
@@ -2262,6 +2266,48 @@ function registerIpc(): void {
       return requireFactoryService().acceptTask({
         ...factoryRef(record),
         taskId: factoryTaskId(record.taskId)
+      });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryUpsertWorker,
+    async (_event, request: unknown): Promise<FactoryWorkerUpsertResult> => {
+      const record = factoryRecord(request);
+      const profile = factoryRecord(record.profile);
+      const role = profile.role;
+      if (role !== "director" && role !== "worker" && role !== "judge") {
+        throw new Error("Invalid worker profile role.");
+      }
+      const instructions =
+        profile.instructions === undefined || profile.instructions === null
+          ? null
+          : factoryText(profile.instructions, "worker profile instructions", 65_536);
+      return requireFactoryService().upsertWorkerProfile({
+        ...factoryRef(record),
+        profile: {
+          id: factoryText(profile.id, "worker profile id", 256),
+          name: factoryText(profile.name, "worker profile name", 512),
+          role,
+          modelId: factoryText(profile.modelId, "worker profile model id", 256),
+          instructions
+        }
+      });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryAssignWorker,
+    async (_event, request: unknown): Promise<FactoryWorkerAssignmentResult> => {
+      const record = factoryRecord(request);
+      let workerId: string | null = null;
+      if (record.workerId !== undefined && record.workerId !== null) {
+        workerId = factoryText(record.workerId, "factory worker id", 256);
+      }
+      return requireFactoryService().assignTaskWorker({
+        ...factoryRef(record),
+        taskId: factoryTaskId(record.taskId),
+        workerId
       });
     }
   );

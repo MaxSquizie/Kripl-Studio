@@ -6,6 +6,7 @@ import type {
   PlanRevisionAcceptance,
   PlanningInitiation,
   PlanningMode,
+  RoleName,
   TaskStepResult
 } from "@kripl/factory-runtime";
 import type {
@@ -20,7 +21,9 @@ import type {
   FactoryOwnerDecisionSnapshot,
   FactoryRecoveryScan,
   FactoryRunRecoveryResult,
-  FactoryRunSnapshot
+  FactoryRunSnapshot,
+  FactoryWorkerAssignmentResult,
+  FactoryWorkerUpsertResult
 } from "../main/factory-host/index.js";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 
@@ -99,6 +102,8 @@ const IPC = {
   factoryRun: "kripl:factory-run",
   factoryControl: "kripl:factory-control",
   factoryAcceptTask: "kripl:factory-accept-task",
+  factoryUpsertWorker: "kripl:factory-upsert-worker",
+  factoryAssignWorker: "kripl:factory-assign-worker",
   factoryRegisterCheck: "kripl:factory-register-check",
   factoryRecoveryStatus: "kripl:factory-recovery-status",
   factoryRecoverRun: "kripl:factory-recover-run",
@@ -143,6 +148,21 @@ interface FactoryControlCommand extends FactoryExecutionCommand {
 
 interface FactoryAcceptanceCommand extends FactoryExecutionCommand {
   taskId: string;
+}
+
+interface FactoryWorkerUpsertCommand extends FactoryExecutionCommand {
+  profile: {
+    id: string;
+    name: string;
+    role: RoleName;
+    modelId: string;
+    instructions?: string | null;
+  };
+}
+
+interface FactoryWorkerAssignCommand extends FactoryExecutionCommand {
+  taskId: string;
+  workerId?: string | null;
 }
 
 interface FactoryCheckCommand extends FactoryExecutionCommand {
@@ -464,6 +484,12 @@ const api = {
 
   factoryAcceptTask: (request: FactoryAcceptanceCommand) =>
     ipcRenderer.invoke(IPC.factoryAcceptTask, request) as Promise<OwnerAcceptanceRecord>,
+
+  factoryUpsertWorker: (request: FactoryWorkerUpsertCommand) =>
+    ipcRenderer.invoke(IPC.factoryUpsertWorker, request) as Promise<FactoryWorkerUpsertResult>,
+
+  factoryAssignWorker: (request: FactoryWorkerAssignCommand) =>
+    ipcRenderer.invoke(IPC.factoryAssignWorker, request) as Promise<FactoryWorkerAssignmentResult>,
 
   factoryRegisterCheck: (request: FactoryCheckCommand) =>
     ipcRenderer.invoke(IPC.factoryRegisterCheck, request) as Promise<FactoryCheckRegistrationResult>,

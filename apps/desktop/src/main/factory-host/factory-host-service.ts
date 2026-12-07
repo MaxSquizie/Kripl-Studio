@@ -13,6 +13,7 @@ import {
   validateCheckDefinition
 } from "@kripl/factory-runtime";
 import type { CheckDefinition, TokenReservationRecord } from "@kripl/factory-runtime";
+import type { FactoryEvent } from "@kripl/factory-runtime";
 import type {
   AgentTurnHost,
   AgentTurnRequest,
@@ -131,6 +132,44 @@ export interface FactoryHandoffRequest extends FactoryOperationRef {
   checkoutPath: string;
 }
 
+export interface FactoryWorkerProfileInput {
+  id: string;
+  name: string;
+  role: RoleName;
+  modelId: string;
+  instructions: string | null;
+}
+
+export interface FactoryWorkerUpsertRequest extends FactoryOperationRef {
+  profile: FactoryWorkerProfileInput;
+}
+
+export interface FactoryWorkerSnapshot {
+  id: string;
+  name: string;
+  role: RoleName;
+  modelId: string;
+  instructions: string | null;
+}
+
+export interface FactoryWorkerUpsertResult {
+  runId: string;
+  worker: FactoryWorkerSnapshot;
+  sequence: number;
+}
+
+export interface FactoryWorkerAssignRequest extends FactoryOperationRef {
+  taskId: string;
+  workerId?: string | null;
+}
+
+export interface FactoryWorkerAssignmentResult {
+  runId: string;
+  taskId: string;
+  workerId: string | null;
+  sequence: number;
+}
+
 export interface FactoryHandoffResult {
   runId: string;
   taskId: string;
@@ -159,6 +198,7 @@ export interface FactoryTaskSnapshot {
   attemptCount: number;
   currentAttemptId: string | null;
   lastAttemptId: string | null;
+  assignedWorkerId: string | null;
 }
 
 export interface FactoryRunSnapshot {
@@ -172,6 +212,7 @@ export interface FactoryRunSnapshot {
   sequence: number;
   planned: boolean;
   roles: FactoryRoleSnapshot[];
+  workers: FactoryWorkerSnapshot[];
   tasks: FactoryTaskSnapshot[];
   tokenUsage: number;
   tokenOverrun: number;
@@ -204,6 +245,8 @@ export interface FactoryCandidateSnapshot {
   attemptId: string;
   revision: string;
   files: string[];
+  workerId: string;
+  workerName: string;
 }
 
 export interface FactoryCandidateDiff {
@@ -1108,6 +1151,74 @@ export class FactoryHostService {
     });
   }
 
+  async upsertWorkerProfile(input: FactoryWorkerUpsertRequest): Promise<FactoryWorkerUpsertResult> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    const { runId, executionId, expectedSequence, profile } = input;
+    if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+      throw new FactoryHostError("a worker profile upsert requires a profile object");
+    }
+    this.requireActiveExecution(runId, executionId);
+    const store = this.database();
+    const event: FactoryEvent = {
+      kind: "worker_profile_upserted",
+      profile: {
+        id: profile.id,
+        name: profile.name,
+        role: profile.role,
+        modelId: profile.modelId,
+        instructions: profile.instructions ?? null
+      }
+    };
+    return this.withExecutionLock(async () => {
+      this.assertSequence(runId, expectedSequence);
+      store.append(runId, [event], expectedSequence);
+      const worker = store.state(runId).workers[profile.id];
+      if (worker === undefined) {
+        throw new FactoryHostError(`worker profile "${profile.id}" was not journaled`);
+      }
+      return {
+        runId,
+        worker: {
+          id: worker.id,
+          name: worker.name,
+          role: worker.role,
+          modelId: worker.modelId,
+          instructions: worker.instructions
+        },
+        sequence: store.sequence(runId)
+      };
+    });
+  }
+
+  async assignTaskWorker(input: FactoryWorkerAssignRequest): Promise<FactoryWorkerAssignmentResult> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    const { runId, executionId, expectedSequence, taskId } = input;
+    if (typeof taskId !== "string" || taskId.trim().length === 0) {
+      throw new FactoryHostError("worker assignment requires a non-empty taskId");
+    }
+    const workerId = input.workerId ?? null;
+    if (workerId !== null && (typeof workerId !== "string" || workerId.trim().length === 0)) {
+      throw new FactoryHostError(
+        "worker assignment requires a non-empty workerId or an explicit unassignment"
+      );
+    }
+    this.requireActiveExecution(runId, executionId);
+    const store = this.database();
+    const event: FactoryEvent =
+      workerId === null
+        ? { kind: "task_worker_unassigned", taskId }
+        : { kind: "task_worker_assigned", taskId, workerId };
+    return this.withExecutionLock(async () => {
+      this.assertSequence(runId, expectedSequence);
+      store.append(runId, [event], expectedSequence);
+      return { runId, taskId, workerId, sequence: store.sequence(runId) };
+    });
+  }
+
   async listApprovedChecks(runId: string): Promise<ApprovedCheckRecord[]> {
     if (this.disposed) {
       throw new FactoryHostError("the factory host service is disposed");
@@ -1141,6 +1252,13 @@ export class FactoryHostService {
           maxAttempts: role.maxAttempts,
           timeoutMs: role.timeoutMs
         })),
+        workers: Object.values(state.workers).map((worker) => ({
+          id: worker.id,
+          name: worker.name,
+          role: worker.role,
+          modelId: worker.modelId,
+          instructions: worker.instructions
+        })),
         tasks: Object.values(state.tasks).map((task) => ({
           id: task.node.id,
           title: task.node.title,
@@ -1152,7 +1270,8 @@ export class FactoryHostService {
           status: task.status,
           attemptCount: task.attemptCount,
           currentAttemptId: task.currentAttemptId,
-          lastAttemptId: task.lastAttemptId
+          lastAttemptId: task.lastAttemptId,
+          assignedWorkerId: state.assignments[task.node.id] ?? null
         })),
         tokenUsage: state.tokenUsage,
         tokenOverrun: state.tokenOverrun,
@@ -1170,7 +1289,9 @@ export class FactoryHostService {
       taskId: candidate.taskId,
       attemptId: candidate.attemptId,
       revision: candidate.revision,
-      files: [...candidate.files]
+      files: [...candidate.files],
+      workerId: candidate.workerId,
+      workerName: candidate.workerName
     }));
   }
 

@@ -102,7 +102,11 @@ export class FactorySqliteStore {
           this.db.exec("PRAGMA user_version = 6");
         }
         if (version < 7) {
-          this.db.exec("ALTER TABLE token_reservations ADD COLUMN agent_role TEXT CHECK(agent_role IS NULL OR agent_role IN ('director', 'worker', 'judge', 'researcher', 'critic')); ALTER TABLE token_reservations ADD COLUMN model_id TEXT; ALTER TABLE factory_runs ADD COLUMN last_outcome TEXT; PRAGMA user_version = 7;");
+          const columns = this.db.prepare("PRAGMA table_info(token_reservations)").all();
+          if (!columns.some(row => row.name === "agent_role")) this.db.exec("ALTER TABLE token_reservations ADD COLUMN agent_role TEXT CHECK(agent_role IS NULL OR agent_role IN ('director', 'worker', 'judge', 'researcher', 'critic'))");
+          if (!columns.some(row => row.name === "model_id")) this.db.exec("ALTER TABLE token_reservations ADD COLUMN model_id TEXT");
+          if (!this.db.prepare("PRAGMA table_info(factory_runs)").all().some(row => row.name === "last_outcome")) this.db.exec("ALTER TABLE factory_runs ADD COLUMN last_outcome TEXT");
+          this.db.exec("PRAGMA user_version = 7");
         }
       });
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");

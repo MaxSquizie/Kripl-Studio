@@ -75,6 +75,35 @@ class ScriptedAgentHost {
   }
 }
 
+class SteppingAgentHost {
+  constructor(taskId, responses) {
+    this.taskId = taskId;
+    this.scripted = new ScriptedAgentHost(responses);
+    this.workerCalls = [];
+    this.judgeCalls = [];
+  }
+
+  async runTurn(request) {
+    if (request.role === "worker") {
+      this.workerCalls.push(request);
+      const attemptDirectory = join(request.worktreePath, "src", this.taskId);
+      await mkdir(attemptDirectory, { recursive: true });
+      await writeFile(
+        join(attemptDirectory, `artifact-${this.workerCalls.length}.txt`),
+        `worker turn ${this.workerCalls.length}\n`
+      );
+    } else {
+      this.judgeCalls.push(request);
+    }
+    const turn = await this.scripted.runTurn(request);
+    return { ...turn, usage: { inputTokens: 120, outputTokens: 80 } };
+  }
+
+  async dispose() {
+    await this.scripted.dispose();
+  }
+}
+
 async function git(cwd, args) {
   const { stdout } = await execFileAsync("git", args, { cwd, windowsHide: true });
   return stdout;
@@ -497,6 +526,116 @@ test("acceptOwnerPlanRevision", async () => {
       (error) =>
         error instanceof FactoryCoordinatorError &&
         /expectedSequence must be a non-negative integer/.test(error.message)
+    );
+  } finally {
+    await disposeFixture(fixture);
+  }
+});
+
+test("runStep", async () => {
+  const fixture = await createFixture("step");
+  try {
+    const { store, workspace, gate } = fixture;
+    const runId = "fabric-step";
+    seedRunDraft(store, fixture, runId);
+    gate.registerCommand({
+      id: UNIT_TESTS.id,
+      description: UNIT_TESTS.description,
+      argv: UNIT_TESTS.argv,
+      timeoutMs: UNIT_TESTS.timeoutMs
+    });
+    const finding = "the module does not handle empty input";
+    const agentHost = new SteppingAgentHost("t1", [
+      "worker attempt 1 response",
+      JSON.stringify({ role: "judge", verdict: "reject", findings: [finding] }),
+      "worker attempt 2 response",
+      JSON.stringify({ role: "judge", verdict: "accept", findings: [] })
+    ]);
+    const coordinator = new FactoryCoordinator(store, workspace, gate, agentHost);
+
+    coordinator.startExecution("exec-step");
+    const initiation = coordinator.initiatePlanning("exec-step", runId, "strict-plan", 0);
+    const submission = coordinator.submitOwnerPlan(
+      "exec-step",
+      runId,
+      directorPlan([taskNode("t1")]),
+      initiation.sequence
+    );
+    assert.deepEqual(submission.taskIds, ["t1"]);
+    assert.equal(store.state(runId).tasks.t1.status, "queued");
+
+    const first = await coordinator.runStep("exec-step", runId, "t1", store.sequence(runId));
+    assert.equal(first.runId, runId);
+    assert.equal(first.taskId, "t1");
+    assert.equal(first.attemptId, "t1#1");
+    assert.equal(first.attemptNo, 1);
+    assert.equal(first.phase, "judge_reviewed");
+    assert.equal(first.taskStatus, "queued");
+
+    const afterFirst = store.state(runId);
+    const firstCandidate = afterFirst.candidates["t1#1"];
+    assert.ok(firstCandidate !== undefined);
+    assert.deepEqual(firstCandidate.files, ["src/t1/artifact-1.txt"]);
+    const sealedRevision = (await git(workspace.repositoryPath, [
+      "rev-parse",
+      "--verify",
+      `${firstCandidate.revision}^{commit}`
+    ])).trim();
+    assert.ok(sealedRevision.length > 0);
+    assert.deepEqual(
+      afterFirst.evidence.filter((record) => record.attemptId === "t1#1"),
+      [
+        {
+          taskId: "t1",
+          attemptId: "t1#1",
+          checkId: "unit-tests",
+          revision: firstCandidate.revision,
+          outcome: "passed"
+        }
+      ]
+    );
+    assert.equal(afterFirst.reviews["t1#1"].verdict, "reject");
+    assert.deepEqual(afterFirst.reviews["t1#1"].findings, [finding]);
+    assert.equal(afterFirst.tasks.t1.status, "queued");
+    assert.equal(afterFirst.tasks.t1.currentAttemptId, null);
+
+    const second = await coordinator.runStep("exec-step", runId, "t1", store.sequence(runId));
+    assert.equal(second.attemptId, "t1#2");
+    assert.equal(second.attemptNo, 2);
+    assert.equal(second.phase, "integration_ready");
+    assert.equal(second.taskStatus, "in_progress");
+
+    assert.equal(agentHost.workerCalls.length, 2);
+    assert.equal(agentHost.judgeCalls.length, 2);
+    const retryPrompt = agentHost.workerCalls[1].prompt;
+    assert.match(retryPrompt, /Rejection feedback from earlier attempts/);
+    assert.ok(retryPrompt.includes('attempt "t1#1"'));
+    assert.ok(retryPrompt.includes(finding));
+    assert.ok(agentHost.judgeCalls[1].prompt.includes("Sealed candidate files"));
+
+    const afterSecond = store.state(runId);
+    const secondCandidate = afterSecond.candidates["t1#2"];
+    assert.ok(secondCandidate !== undefined);
+    assert.notEqual(secondCandidate.revision, firstCandidate.revision);
+    assert.ok(
+      afterSecond.evidence.some(
+        (record) =>
+          record.attemptId === "t1#2" &&
+          record.checkId === "unit-tests" &&
+          record.revision === secondCandidate.revision &&
+          record.outcome === "passed"
+      )
+    );
+    assert.equal(afterSecond.reviews["t1#2"].verdict, "accept");
+    assert.equal(afterSecond.tasks.t1.status, "in_progress");
+    assert.equal(afterSecond.tasks.t1.currentAttemptId, "t1#2");
+
+    assert.deepEqual(
+      store.listReservations(runId).map((record) => [record.attemptId, record.status]),
+      [
+        ["t1#1", "settled"],
+        ["t1#2", "settled"]
+      ]
     );
   } finally {
     await disposeFixture(fixture);

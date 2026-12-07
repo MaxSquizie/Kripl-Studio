@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { NetworkMode, PermissionPolicy } from "@kripl/core";
 import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
+import { resolvePermissionEffect } from "@kripl/permissions";
 import {
   FactoryCoordinator,
   FactorySqliteStore,
   GateRunner,
   GitWorkspaceHost,
-  StaleSequenceError
+  StaleSequenceError,
+  validateCheckDefinition
 } from "@kripl/factory-runtime";
+import type { CheckDefinition } from "@kripl/factory-runtime";
 import type {
   AgentTurnHost,
   AgentTurnRequest,
@@ -28,6 +31,20 @@ import type {
 import { PiFactoryAgentHost } from "@kripl/pi-adapter";
 import type { FactoryAgentRole } from "@kripl/pi-adapter";
 import { runAdmitted } from "../admission.js";
+import { appendApprovedCheck, readApprovedChecks } from "./check-approvals.js";
+import type { ApprovedCheckRecord } from "./check-approvals.js";
+import {
+  assertGitWorktree,
+  copyFilesIntoCheckout,
+  dirtyCheckoutFiles
+} from "./checkout-handoff.js";
+import { electronNativeDialogs } from "./native-dialogs.js";
+import type { FactoryNativeDialogs } from "./native-dialogs.js";
+
+const MAX_CHECK_ID_LENGTH = 256;
+const MAX_CHECK_DESCRIPTION_LENGTH = 65_536;
+const MAX_CHECK_ARG_LENGTH = 32_768;
+const MAX_CHECK_ARG_COUNT = 256;
 
 export class FactoryHostError extends Error {
   constructor(message: string) {
@@ -45,6 +62,7 @@ export interface FactoryHostServiceOptions {
   permissionPolicy?: PermissionPolicy;
   roleInstructions?: Partial<Record<FactoryAgentRole, string>>;
   defaultTurnTimeoutMs?: number;
+  nativeDialogs?: FactoryNativeDialogs;
 }
 
 export interface FactoryExecutionRef {
@@ -84,6 +102,45 @@ export interface FactoryControlRequest extends FactoryOperationRef {
 
 export interface FactoryAcceptanceRequest extends FactoryOperationRef {
   taskId: string;
+}
+
+export interface FactoryCheckRegistrationRequest extends FactoryOperationRef {
+  checkId: string;
+  argv: string[];
+  description: string;
+  timeoutMs: number;
+}
+
+export interface FactoryCheckRegistrationResult {
+  runId: string;
+  check: CheckDefinition;
+  approvedAt: number;
+}
+
+export interface FactoryHandoffRequest extends FactoryOperationRef {
+  taskId: string;
+  checkoutPath: string;
+}
+
+export interface FactoryHandoffResult {
+  runId: string;
+  taskId: string;
+  revision: string;
+  copied: string[];
+  skipped: string[];
+}
+
+function sameExecutablePath(left: string, right: string): boolean {
+  const normalizedLeft = resolve(left).replaceAll("\\", "/");
+  const normalizedRight = resolve(right).replaceAll("\\", "/");
+  if (process.platform === "win32") {
+    return normalizedLeft.toLowerCase() === normalizedRight.toLowerCase();
+  }
+  return normalizedLeft === normalizedRight;
+}
+
+function quoteArg(arg: string): string {
+  return /\s/.test(arg) ? JSON.stringify(arg) : arg;
 }
 
 interface PreparedRun {
@@ -137,6 +194,7 @@ export class FactoryHostService {
   private activeExecution: FactoryExecutionRef | null = null;
   private executionQueue: Promise<void> = Promise.resolve();
   private disposed = false;
+  private readonly nativeDialogs: FactoryNativeDialogs;
 
   constructor(options: FactoryHostServiceOptions) {
     if (!options || typeof options !== "object") {
@@ -153,6 +211,7 @@ export class FactoryHostService {
     }
     this.options = options;
     this.endpoint = normalizeLocalOpenAIBaseUrl(options.endpoint);
+    this.nativeDialogs = options.nativeDialogs ?? electronNativeDialogs;
   }
 
   get activeExecutionId(): string | null {
@@ -216,6 +275,22 @@ export class FactoryHostService {
         throw new FactoryHostError(
           `command check "${check.id}" has no approved argv; the gate registry cannot be prepared`
         );
+      }
+      gate.registerCommand({
+        id: check.id,
+        description: check.description,
+        argv: check.argv,
+        ...(check.timeoutMs !== undefined ? { timeoutMs: check.timeoutMs } : {})
+      });
+    }
+    const registered = new Set(gate.registeredCheckIds());
+    for (const record of await readApprovedChecks(binding.workspaceRoot)) {
+      const check = record.check;
+      if (check.kind !== "command" || registered.has(check.id)) {
+        continue;
+      }
+      if (!Array.isArray(check.argv) || check.argv.length === 0) {
+        continue;
       }
       gate.registerCommand({
         id: check.id,
@@ -412,6 +487,224 @@ export class FactoryHostService {
     return this.withExecutionLock(async () => {
       this.assertSequence(runId, expectedSequence);
       return prepared.coordinator.recordOwnerAcceptance(executionId, runId, taskId, expectedSequence);
+    });
+  }
+
+  async registerApprovedCheck(
+    input: FactoryCheckRegistrationRequest
+  ): Promise<FactoryCheckRegistrationResult> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    const { runId, executionId, expectedSequence, checkId, argv, description, timeoutMs } = input;
+    if (typeof checkId !== "string" || checkId.trim().length === 0 || checkId.length > MAX_CHECK_ID_LENGTH) {
+      throw new FactoryHostError("checkId must be a bounded non-empty string");
+    }
+    if (typeof description !== "string" || description.trim().length === 0 || description.length > MAX_CHECK_DESCRIPTION_LENGTH) {
+      throw new FactoryHostError("check description must be a bounded non-empty string");
+    }
+    if (
+      !Array.isArray(argv) ||
+      argv.length === 0 ||
+      argv.length > MAX_CHECK_ARG_COUNT ||
+      argv.some((arg) => typeof arg !== "string" || arg.length === 0 || arg.length > MAX_CHECK_ARG_LENGTH)
+    ) {
+      throw new FactoryHostError("check argv must be a bounded array of non-empty strings");
+    }
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+      throw new FactoryHostError("check timeoutMs must be a positive integer");
+    }
+    this.requireActiveExecution(runId, executionId);
+    const store = this.database();
+    this.assertSequence(runId, expectedSequence);
+    const state = store.state(runId);
+    if (state.config !== null || Object.keys(state.tasks).length > 0) {
+      throw new FactoryHostError(
+        `the approved check registry of run "${runId}" is immutable after planning`
+      );
+    }
+    const policy = this.options.permissionPolicy;
+    if (policy !== undefined && resolvePermissionEffect(policy, "shell.dangerous") === "deny") {
+      throw new FactoryHostError(
+        "the effective permission policy denies shell command execution; the check cannot be approved"
+      );
+    }
+    const binding = store.getRunBinding(runId);
+    return this.withExecutionLock(async () => {
+      this.assertSequence(runId, expectedSequence);
+      const selected = await this.nativeDialogs.pickExecutable();
+      if (selected === null) {
+        throw new FactoryHostError(
+          "the native executable selection was cancelled; the check approval failed closed"
+        );
+      }
+      const selectedPath = resolve(selected);
+      if (!isAbsolute(selectedPath)) {
+        throw new FactoryHostError("the natively selected executable path is not absolute");
+      }
+      const proposedExecutable = argv[0] as string;
+      if (!sameExecutablePath(proposedExecutable, selectedPath)) {
+        throw new FactoryHostError(
+          "the proposed check executable does not match the natively selected executable"
+        );
+      }
+      const check: CheckDefinition = {
+        id: checkId,
+        description,
+        kind: "command",
+        argv: [selectedPath, ...argv.slice(1)],
+        timeoutMs
+      };
+      try {
+        validateCheckDefinition(check);
+      } catch (error) {
+        throw new FactoryHostError(
+          error instanceof Error ? error.message : String(error)
+        );
+      }
+      if (binding.checks.some((existing) => existing.id === check.id)) {
+        throw new FactoryHostError(`check id "${check.id}" is already defined for this run`);
+      }
+      const existing = await readApprovedChecks(binding.workspaceRoot);
+      if (existing.some((record) => record.check.id === check.id)) {
+        throw new FactoryHostError(`check id "${check.id}" is already approved for this run`);
+      }
+      const detail = [
+        `check id: ${check.id}`,
+        `invocation: ${check.argv.map(quoteArg).join(" ")}`,
+        `description: ${check.description}`,
+        `timeout: ${check.timeoutMs} ms`
+      ].join("\n");
+      const confirmed = await this.nativeDialogs.confirmInvocation(
+        "Approve this factory verification command?",
+        detail
+      );
+      if (!confirmed) {
+        throw new FactoryHostError(
+          "the full-invocation confirmation was denied; the check approval failed closed"
+        );
+      }
+      this.assertSequence(runId, expectedSequence);
+      const latest = store.state(runId);
+      if (latest.config !== null || Object.keys(latest.tasks).length > 0) {
+        throw new FactoryHostError(
+          `the approved check registry of run "${runId}" is immutable after planning`
+        );
+      }
+      const record: ApprovedCheckRecord = { check, approvedAt: Date.now() };
+      await appendApprovedCheck(binding.workspaceRoot, record);
+      const prepared = this.preparedRuns.get(runId);
+      if (prepared !== undefined) {
+        prepared.gate.registerCommand({
+          id: check.id,
+          description: check.description,
+          argv: check.argv,
+          timeoutMs: check.timeoutMs
+        });
+      }
+      return { runId, check, approvedAt: record.approvedAt };
+    });
+  }
+
+  async listApprovedChecks(runId: string): Promise<ApprovedCheckRecord[]> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    const store = this.database();
+    const binding = store.getRunBinding(runId);
+    return readApprovedChecks(binding.workspaceRoot);
+  }
+
+  async handoffIntegratedTask(input: FactoryHandoffRequest): Promise<FactoryHandoffResult> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    const { runId, executionId, taskId, checkoutPath, expectedSequence } = input;
+    if (typeof taskId !== "string" || taskId.trim().length === 0) {
+      throw new FactoryHostError("handoff requires a non-empty taskId");
+    }
+    if (typeof checkoutPath !== "string" || checkoutPath.trim().length === 0) {
+      throw new FactoryHostError("handoff requires a non-empty checkoutPath");
+    }
+    this.requireActiveExecution(runId, executionId);
+    const store = this.database();
+    this.assertSequence(runId, expectedSequence);
+    const entry = store.listRuns().find((candidate) => candidate.id === runId);
+    if (entry === undefined) {
+      throw new FactoryHostError(`unknown run "${runId}"`);
+    }
+    if (entry.interrupted) {
+      throw new FactoryHostError(
+        `run "${runId}" is flagged interrupted and requires explicit host recovery before handoff`
+      );
+    }
+    const prepared = await this.prepare(runId);
+    return this.withExecutionLock(async () => {
+      this.assertSequence(runId, expectedSequence);
+      const state = store.state(runId);
+      const task = state.tasks[taskId];
+      if (task === undefined) {
+        throw new FactoryHostError(`unknown task "${taskId}"`);
+      }
+      if (task.status !== "integrated") {
+        throw new FactoryHostError(
+          `task "${taskId}" is "${task.status}"; only integrated tasks can be handed off`
+        );
+      }
+      const attemptId = task.lastAttemptId;
+      if (attemptId === null) {
+        throw new FactoryHostError(`task "${taskId}" has no completed attempt`);
+      }
+      const candidate = state.candidates[attemptId];
+      if (candidate === undefined) {
+        throw new FactoryHostError(`attempt "${attemptId}" has no sealed candidate`);
+      }
+      const revision = await prepared.workspace.resultRevision();
+      if (revision === null) {
+        throw new FactoryHostError("the run has no integrated result revision to hand off");
+      }
+      const checkout = await assertGitWorktree(checkoutPath);
+      const dirty = await dirtyCheckoutFiles(checkout, candidate.files);
+      if (dirty.length > 0) {
+        throw new FactoryHostError(
+          `handoff refused because the relevant user files are dirty: ${dirty.join(", ")}`
+        );
+      }
+      const detail = [
+        `task: ${taskId}`,
+        `revision: ${revision}`,
+        `checkout: ${checkout}`,
+        `files (${candidate.files.length}):`,
+        ...candidate.files
+      ].join("\n");
+      const confirmed = await this.nativeDialogs.confirmHandoff(
+        "Copy these factory changes into the project checkout?",
+        detail
+      );
+      if (!confirmed) {
+        throw new FactoryHostError(
+          "the handoff confirmation was denied; the checkout was not modified"
+        );
+      }
+      this.assertSequence(runId, expectedSequence);
+      const latest = store.state(runId);
+      const latestTask = latest.tasks[taskId];
+      if (
+        latestTask === undefined ||
+        latestTask.status !== "integrated" ||
+        latestTask.lastAttemptId !== attemptId
+      ) {
+        throw new FactoryHostError(
+          `task "${taskId}" is no longer in the integrated state that was confirmed`
+        );
+      }
+      const { copied, skipped } = await copyFilesIntoCheckout(
+        checkout,
+        prepared.workspace.repositoryPath,
+        revision,
+        candidate.files
+      );
+      return { runId, taskId, revision, copied, skipped };
     });
   }
 

@@ -15,13 +15,31 @@ import { autoUpdater } from "electron-updater";
 import { appendFile, copyFile, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type {
+  ContinuousRunResult,
+  OwnerAcceptanceRecord,
+  OwnerPlanSubmission,
+  PlanRevisionAcceptance,
+  PlanningInitiation,
+  PlanningMode,
+  TaskStepResult
+} from "@kripl/factory-runtime";
 import { reconfigureAdmission, runAdmitted } from "./admission.js";
 import { BrowserRuntime } from "./browser-runtime.js";
 import {
   registerFactoryStartupRecovery,
   startFactoryHostLifecycle
 } from "./factory-host/index.js";
-import type { FactoryHostLifecycle } from "./factory-host/index.js";
+import type {
+  FactoryCheckRegistrationResult,
+  FactoryExecutionRef,
+  FactoryExecutionSnapshot,
+  FactoryHandoffResult,
+  FactoryHostLifecycle,
+  FactoryHostService,
+  FactoryRecoveryScan,
+  FactoryRunRecoveryResult
+} from "./factory-host/index.js";
 import { ToolBridgeServer } from "./tool-bridge.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -106,7 +124,21 @@ const IPC = {
   terminalResize: "kripl:terminal-resize",
   terminalKill: "kripl:terminal-kill",
   terminalPanelVisible: "kripl:terminal-panel-visible",
-  terminalEvent: "kripl:terminal-event"
+  terminalEvent: "kripl:terminal-event",
+  factoryStartExecution: "kripl:factory-start-execution",
+  factoryEndExecution: "kripl:factory-end-execution",
+  factoryPlan: "kripl:factory-plan",
+  factorySubmitOwnerPlan: "kripl:factory-submit-owner-plan",
+  factoryAcceptPlanRevision: "kripl:factory-accept-plan-revision",
+  factoryStep: "kripl:factory-step",
+  factoryRetry: "kripl:factory-retry",
+  factoryRun: "kripl:factory-run",
+  factoryControl: "kripl:factory-control",
+  factoryAcceptTask: "kripl:factory-accept-task",
+  factoryRegisterCheck: "kripl:factory-register-check",
+  factoryRecoveryStatus: "kripl:factory-recovery-status",
+  factoryRecoverRun: "kripl:factory-recover-run",
+  factoryHandoff: "kripl:factory-handoff"
 } as const;
 
 interface AgentStartRequest {
@@ -188,6 +220,51 @@ function actionError(error: unknown): ActionResult {
     ok: false,
     error: error instanceof Error ? error.message : String(error)
   };
+}
+
+function requireFactoryService(): FactoryHostService {
+  const service = factoryLifecycle?.service ?? null;
+  if (service === null) {
+    throw new Error("factory host service is unavailable");
+  }
+  return service;
+}
+
+function factoryText(value: unknown, label: string, maxLength: number): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > maxLength) {
+    throw new Error(`Invalid ${label}.`);
+  }
+  return value;
+}
+
+function factorySequence(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error("Invalid expected journal sequence.");
+  }
+  return value;
+}
+
+function factoryRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid factory request.");
+  }
+  return value as Record<string, unknown>;
+}
+
+function factoryRef(record: Record<string, unknown>): {
+  runId: string;
+  executionId: string;
+  expectedSequence: number;
+} {
+  return {
+    runId: factoryText(record.runId, "factory run id", 256),
+    executionId: factoryText(record.executionId, "factory execution id", 256),
+    expectedSequence: factorySequence(record.expectedSequence)
+  };
+}
+
+function factoryTaskId(value: unknown): string {
+  return factoryText(value, "factory task id", 256);
 }
 
 function recordWorkspaceOpened(workspace: WorkspaceDescriptor): void {
@@ -2058,6 +2135,191 @@ function registerIpc(): void {
       return actionError(error);
     }
   });
+
+  ipcMain.handle(
+    IPC.factoryStartExecution,
+    async (_event, runId: unknown): Promise<FactoryExecutionRef> => {
+      return requireFactoryService().startExecution(factoryText(runId, "factory run id", 256));
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryEndExecution,
+    async (_event, executionId: unknown): Promise<void> => {
+      await requireFactoryService().endExecution(
+        factoryText(executionId, "factory execution id", 256)
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryPlan,
+    async (_event, request: unknown): Promise<PlanningInitiation> => {
+      const record = factoryRecord(request);
+      const mode = record.mode;
+      if (mode !== "autonomous" && mode !== "plan-first" && mode !== "strict-plan") {
+        throw new Error("Invalid planning mode.");
+      }
+      const planningMode: PlanningMode = mode;
+      return requireFactoryService().plan({
+        ...factoryRef(record),
+        mode: planningMode
+      });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factorySubmitOwnerPlan,
+    async (_event, request: unknown): Promise<OwnerPlanSubmission> => {
+      const record = factoryRecord(request);
+      return requireFactoryService().submitOwnerPlan({
+        ...factoryRef(record),
+        plan: record.plan
+      });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryAcceptPlanRevision,
+    async (_event, request: unknown): Promise<PlanRevisionAcceptance> => {
+      return requireFactoryService().acceptPlanRevision(factoryRef(factoryRecord(request)));
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryStep,
+    async (_event, request: unknown): Promise<TaskStepResult> => {
+      const record = factoryRecord(request);
+      const taskId =
+        record.taskId === undefined || record.taskId === null
+          ? null
+          : factoryTaskId(record.taskId);
+      return requireFactoryService().step({ ...factoryRef(record), taskId });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryRetry,
+    async (_event, request: unknown): Promise<TaskStepResult> => {
+      const record = factoryRecord(request);
+      return requireFactoryService().retry({
+        ...factoryRef(record),
+        taskId: factoryTaskId(record.taskId)
+      });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryRun,
+    async (_event, request: unknown): Promise<ContinuousRunResult> => {
+      const record = factoryRecord(request);
+      const ref = factoryRef(record);
+      let stepBound: number | undefined;
+      if (record.stepBound !== undefined && record.stepBound !== null) {
+        if (
+          typeof record.stepBound !== "number" ||
+          !Number.isInteger(record.stepBound) ||
+          record.stepBound <= 0 ||
+          record.stepBound > 1_000
+        ) {
+          throw new Error("Invalid continuous run step bound.");
+        }
+        stepBound = record.stepBound;
+      }
+      return requireFactoryService().run(
+        stepBound === undefined ? ref : { ...ref, stepBound }
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryControl,
+    async (_event, request: unknown): Promise<FactoryExecutionSnapshot> => {
+      const record = factoryRecord(request);
+      const control = record.request;
+      if (control !== "pause" && control !== "resume" && control !== "stop") {
+        throw new Error("Invalid execution control request.");
+      }
+      return requireFactoryService().control({ ...factoryRef(record), request: control });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryAcceptTask,
+    async (_event, request: unknown): Promise<OwnerAcceptanceRecord> => {
+      const record = factoryRecord(request);
+      return requireFactoryService().acceptTask({
+        ...factoryRef(record),
+        taskId: factoryTaskId(record.taskId)
+      });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryRegisterCheck,
+    async (_event, request: unknown): Promise<FactoryCheckRegistrationResult> => {
+      const record = factoryRecord(request);
+      const argv = record.argv;
+      if (
+        !Array.isArray(argv) ||
+        argv.length === 0 ||
+        argv.length > 256 ||
+        argv.some((arg) => typeof arg !== "string" || arg.length === 0 || arg.length > 32_768)
+      ) {
+        throw new Error("Invalid check argv.");
+      }
+      if (
+        typeof record.timeoutMs !== "number" ||
+        !Number.isInteger(record.timeoutMs) ||
+        record.timeoutMs <= 0
+      ) {
+        throw new Error("Invalid check timeout.");
+      }
+      return requireFactoryService().registerApprovedCheck({
+        ...factoryRef(record),
+        checkId: factoryText(record.checkId, "check id", 256),
+        argv: argv as string[],
+        description: factoryText(record.description, "check description", 65_536),
+        timeoutMs: record.timeoutMs
+      });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryRecoveryStatus,
+    async (): Promise<FactoryRecoveryScan> => {
+      return requireFactoryService().scanInterruptedRuns();
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryRecoverRun,
+    async (_event, runId: unknown): Promise<FactoryRunRecoveryResult> => {
+      return requireFactoryService().recoverRun(factoryText(runId, "factory run id", 256));
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryHandoff,
+    async (_event, request: unknown): Promise<FactoryHandoffResult> => {
+      const record = factoryRecord(request);
+      const checkoutPath = factoryText(record.checkoutPath, "handoff checkout path", 32_768);
+      const allowed = new Set<string>();
+      const workspace = workspaceRuntime.descriptor();
+      if (workspace) allowed.add(pathKey(workspace.path));
+      for (const project of requireDesktopStateStore().snapshot().recentProjects) {
+        allowed.add(pathKey(project.path));
+      }
+      if (!allowed.has(pathKey(checkoutPath))) {
+        throw new Error("Handoff checkout must be an opened or known project directory.");
+      }
+      return requireFactoryService().handoffIntegratedTask({
+        ...factoryRef(record),
+        taskId: factoryTaskId(record.taskId),
+        checkoutPath
+      });
+    }
+  );
 }
 
 void app.whenReady().then(async () => {

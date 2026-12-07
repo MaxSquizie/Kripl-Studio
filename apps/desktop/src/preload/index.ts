@@ -1,4 +1,21 @@
 import type { AgentEvent, AgentStatus, AttachedFile, AgentInteractionResponse, AgentSessionInfo, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
+import type {
+  ContinuousRunResult,
+  OwnerAcceptanceRecord,
+  OwnerPlanSubmission,
+  PlanRevisionAcceptance,
+  PlanningInitiation,
+  PlanningMode,
+  TaskStepResult
+} from "@kripl/factory-runtime";
+import type {
+  FactoryCheckRegistrationResult,
+  FactoryExecutionRef,
+  FactoryExecutionSnapshot,
+  FactoryHandoffResult,
+  FactoryRecoveryScan,
+  FactoryRunRecoveryResult
+} from "../main/factory-host/index.js";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 const IPC = {
@@ -65,8 +82,68 @@ const IPC = {
   terminalResize: "kripl:terminal-resize",
   terminalKill: "kripl:terminal-kill",
   terminalPanelVisible: "kripl:terminal-panel-visible",
-  terminalEvent: "kripl:terminal-event"
+  terminalEvent: "kripl:terminal-event",
+  factoryStartExecution: "kripl:factory-start-execution",
+  factoryEndExecution: "kripl:factory-end-execution",
+  factoryPlan: "kripl:factory-plan",
+  factorySubmitOwnerPlan: "kripl:factory-submit-owner-plan",
+  factoryAcceptPlanRevision: "kripl:factory-accept-plan-revision",
+  factoryStep: "kripl:factory-step",
+  factoryRetry: "kripl:factory-retry",
+  factoryRun: "kripl:factory-run",
+  factoryControl: "kripl:factory-control",
+  factoryAcceptTask: "kripl:factory-accept-task",
+  factoryRegisterCheck: "kripl:factory-register-check",
+  factoryRecoveryStatus: "kripl:factory-recovery-status",
+  factoryRecoverRun: "kripl:factory-recover-run",
+  factoryHandoff: "kripl:factory-handoff"
 } as const;
+
+interface FactoryExecutionCommand {
+  runId: string;
+  executionId: string;
+  expectedSequence: number;
+}
+
+interface FactoryPlanCommand extends FactoryExecutionCommand {
+  mode: PlanningMode;
+}
+
+interface FactoryOwnerPlanCommand extends FactoryExecutionCommand {
+  plan: unknown;
+}
+
+interface FactoryStepCommand extends FactoryExecutionCommand {
+  taskId?: string | null;
+}
+
+interface FactoryRetryCommand extends FactoryExecutionCommand {
+  taskId: string;
+}
+
+interface FactoryRunCommand extends FactoryExecutionCommand {
+  stepBound?: number;
+}
+
+interface FactoryControlCommand extends FactoryExecutionCommand {
+  request: "pause" | "resume" | "stop";
+}
+
+interface FactoryAcceptanceCommand extends FactoryExecutionCommand {
+  taskId: string;
+}
+
+interface FactoryCheckCommand extends FactoryExecutionCommand {
+  checkId: string;
+  argv: string[];
+  description: string;
+  timeoutMs: number;
+}
+
+interface FactoryHandoffCommand extends FactoryExecutionCommand {
+  taskId: string;
+  checkoutPath: string;
+}
 
 interface ActionResult {
   ok: boolean;
@@ -344,7 +421,49 @@ const api = {
     const handler = (_event: Electron.IpcRendererEvent, payload: AgentEvent) => listener(payload);
     ipcRenderer.on(IPC.agentEvent, handler);
     return () => ipcRenderer.removeListener(IPC.agentEvent, handler);
-  }
+  },
+
+  factoryStartExecution: (runId: string) =>
+    ipcRenderer.invoke(IPC.factoryStartExecution, runId) as Promise<FactoryExecutionRef>,
+
+  factoryEndExecution: (executionId: string) =>
+    ipcRenderer.invoke(IPC.factoryEndExecution, executionId) as Promise<void>,
+
+  factoryPlan: (request: FactoryPlanCommand) =>
+    ipcRenderer.invoke(IPC.factoryPlan, request) as Promise<PlanningInitiation>,
+
+  factorySubmitOwnerPlan: (request: FactoryOwnerPlanCommand) =>
+    ipcRenderer.invoke(IPC.factorySubmitOwnerPlan, request) as Promise<OwnerPlanSubmission>,
+
+  factoryAcceptPlanRevision: (request: FactoryExecutionCommand) =>
+    ipcRenderer.invoke(IPC.factoryAcceptPlanRevision, request) as Promise<PlanRevisionAcceptance>,
+
+  factoryStep: (request: FactoryStepCommand) =>
+    ipcRenderer.invoke(IPC.factoryStep, request) as Promise<TaskStepResult>,
+
+  factoryRetry: (request: FactoryRetryCommand) =>
+    ipcRenderer.invoke(IPC.factoryRetry, request) as Promise<TaskStepResult>,
+
+  factoryRun: (request: FactoryRunCommand) =>
+    ipcRenderer.invoke(IPC.factoryRun, request) as Promise<ContinuousRunResult>,
+
+  factoryControl: (request: FactoryControlCommand) =>
+    ipcRenderer.invoke(IPC.factoryControl, request) as Promise<FactoryExecutionSnapshot>,
+
+  factoryAcceptTask: (request: FactoryAcceptanceCommand) =>
+    ipcRenderer.invoke(IPC.factoryAcceptTask, request) as Promise<OwnerAcceptanceRecord>,
+
+  factoryRegisterCheck: (request: FactoryCheckCommand) =>
+    ipcRenderer.invoke(IPC.factoryRegisterCheck, request) as Promise<FactoryCheckRegistrationResult>,
+
+  factoryRecoveryStatus: () =>
+    ipcRenderer.invoke(IPC.factoryRecoveryStatus) as Promise<FactoryRecoveryScan>,
+
+  factoryRecoverRun: (runId: string) =>
+    ipcRenderer.invoke(IPC.factoryRecoverRun, runId) as Promise<FactoryRunRecoveryResult>,
+
+  factoryHandoff: (request: FactoryHandoffCommand) =>
+    ipcRenderer.invoke(IPC.factoryHandoff, request) as Promise<FactoryHandoffResult>
 };
 
 contextBridge.exposeInMainWorld("kripl", api);

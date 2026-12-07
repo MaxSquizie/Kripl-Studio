@@ -171,6 +171,13 @@ export interface FactoryOwnerPlanSubmission {
   sequence: number;
 }
 
+export interface FactoryOwnerPlanRevisionProposal {
+  runId: string;
+  executionId: string;
+  taskIds: string[];
+  sequence: number;
+}
+
 export interface FactoryPlanRevisionAcceptance {
   runId: string;
   executionId: string;
@@ -207,6 +214,19 @@ export interface FactoryOwnerAcceptanceRecord {
   attemptId: string;
   revision: string;
   sequence: number;
+}
+
+export type FactoryDocumentRole = "requirement" | "reference" | "artifact";
+
+export type FactoryDocumentFormat = "text" | "pdf" | "docx" | "image";
+
+export interface FactoryDocumentListing {
+  id: string;
+  name: string;
+  role: FactoryDocumentRole;
+  format: FactoryDocumentFormat;
+  digest: string;
+  byteLength: number;
 }
 
 export interface FactoryApprovedCheckRecord {
@@ -359,6 +379,9 @@ export interface FactoryKriplSurface {
   factoryEndExecution(executionId: string): Promise<void>;
   factoryPlan(request: FactoryPlanCommand): Promise<FactoryPlanningInitiation>;
   factorySubmitOwnerPlan(request: FactoryOwnerPlanCommand): Promise<FactoryOwnerPlanSubmission>;
+  factoryProposeOwnerPlanRevision(
+    request: FactoryOwnerPlanCommand
+  ): Promise<FactoryOwnerPlanRevisionProposal>;
   factoryAcceptPlanRevision(request: FactoryExecutionCommand): Promise<FactoryPlanRevisionAcceptance>;
   factoryStep(request: FactoryStepCommand): Promise<FactoryTaskStepResult>;
   factoryRetry(request: FactoryRetryCommand): Promise<FactoryTaskStepResult>;
@@ -373,6 +396,7 @@ export interface FactoryKriplSurface {
   factoryHandoff(request: FactoryHandoffCommand): Promise<FactoryHandoffResult>;
   factoryListRuns(): Promise<FactoryRunSnapshot[]>;
   factoryListApprovedChecks(runId: string): Promise<FactoryApprovedCheckRecord[]>;
+  factoryListDocuments(runId: string): Promise<FactoryDocumentListing[]>;
   factoryListCandidates(runId: string): Promise<FactoryCandidateSnapshot[]>;
   factoryCandidateDiff(request: FactoryCandidateDiffRequest): Promise<FactoryCandidateDiff>;
   factoryExecutionActivity(runId: string): Promise<FactoryExecutionActivity>;

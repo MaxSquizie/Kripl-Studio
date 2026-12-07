@@ -23,6 +23,7 @@ import { ToastStack, type ToastItem, type ToastKind } from "./Toasts";
 import { ModeSwitch, type WorkspaceMode } from "./factory/ModeSwitch";
 import { FabricsPanel } from "./factory/FabricsPanel";
 import { FactoryColumn } from "./factory/FactoryColumn";
+import { FactoryCenter } from "./factory/FactoryCenter";
 
 function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`;
@@ -2745,6 +2746,10 @@ export function App() {
             </div>
           )}
 
+          {mode === "factory" ? (
+            <FactoryCenter runId={factorySelectedRunId} />
+          ) : (
+            <>
           <WorkspaceTabs
             tabs={workspaceTabs}
             activeView={workspaceView}
@@ -3027,6 +3032,8 @@ export function App() {
               onUnstage={unstageWorkspaceChangeAction}
               onRevert={revertWorkspaceChangeAction}
             />
+          )}
+            </>
           )}
         </main>
 

@@ -4,6 +4,7 @@ export * from "./journal.js";
 export * from "./allocator.js";
 export * from "./store.js";
 export * from "./git-workspace.js";
+export * from "./gate.js";
 export * from "./document-limits.js";
 export * from "./document-detect.js";
 export * from "./document-zip.js";

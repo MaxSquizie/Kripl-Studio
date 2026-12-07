@@ -3,14 +3,16 @@ import type { NetworkMode, PermissionPolicy } from "@kripl/core";
 import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
 import { resolvePermissionEffect } from "@kripl/permissions";
 import {
+  deriveAcceptancePhase,
   FactoryCoordinator,
   FactorySqliteStore,
   GateRunner,
   GitWorkspaceHost,
+  isNormalizedRelativePath,
   StaleSequenceError,
   validateCheckDefinition
 } from "@kripl/factory-runtime";
-import type { CheckDefinition } from "@kripl/factory-runtime";
+import type { CheckDefinition, TokenReservationRecord } from "@kripl/factory-runtime";
 import type {
   AgentTurnHost,
   AgentTurnRequest,
@@ -135,6 +137,98 @@ export interface FactoryHandoffResult {
   revision: string;
   copied: string[];
   skipped: string[];
+}
+
+export interface FactoryRoleSnapshot {
+  role: string;
+  modelId: string;
+  maxTokensPerTurn: number;
+  maxAttempts: number;
+  timeoutMs: number;
+}
+
+export interface FactoryTaskSnapshot {
+  id: string;
+  title: string;
+  instruction: string;
+  writeScope: string[];
+  dependsOn: string[];
+  checkIds: string[];
+  maxAttempts: number;
+  status: string;
+  attemptCount: number;
+  currentAttemptId: string | null;
+  lastAttemptId: string | null;
+}
+
+export interface FactoryRunSnapshot {
+  id: string;
+  name: string;
+  objective: string;
+  totalTokenBudget: number;
+  maxSteps: number;
+  draft: boolean;
+  interrupted: boolean;
+  sequence: number;
+  planned: boolean;
+  roles: FactoryRoleSnapshot[];
+  tasks: FactoryTaskSnapshot[];
+  tokenUsage: number;
+  tokenOverrun: number;
+  pendingPlanRevision: boolean;
+}
+
+export interface FactoryTurnActivity {
+  role: string;
+  modelId: string;
+  phase: "running" | "completed" | "failed";
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface FactoryExecutionActivity {
+  runId: string;
+  executionId: string | null;
+  control: "running" | "paused" | "stopped" | null;
+  activeAttempts: number | null;
+  quarantined: boolean;
+  activeTurns: FactoryTurnActivity[];
+  lastTurn: FactoryTurnActivity | null;
+  tokenUsage: number;
+  tokenOverrun: number;
+  reservations: TokenReservationRecord[];
+}
+
+export interface FactoryCandidateSnapshot {
+  taskId: string;
+  attemptId: string;
+  revision: string;
+  files: string[];
+}
+
+export interface FactoryCandidateDiff {
+  runId: string;
+  taskId: string;
+  attemptId: string;
+  revision: string;
+  path: string;
+  diff: string;
+}
+
+export interface FactoryAcceptanceHoldSnapshot {
+  taskId: string;
+  attemptId: string;
+  revision: string;
+  manualCheckIds: string[];
+}
+
+export interface FactoryOwnerDecisionSnapshot {
+  runId: string;
+  sequence: number;
+  interrupted: boolean;
+  pendingPlanRevision: { taskIds: string[] } | null;
+  acceptanceHoldTasks: FactoryAcceptanceHoldSnapshot[];
+  uncertainReservations: TokenReservationRecord[];
 }
 
 export interface FactoryStartupRecoveryOutcome {
@@ -285,33 +379,60 @@ interface PreparedRun {
   coordinator: FactoryCoordinator;
 }
 
+type FactoryTurnActivityObserver = (
+  activity: FactoryTurnActivity,
+  event: "started" | "completed" | "failed"
+) => void;
+
 class PiAgentTurnHost implements AgentTurnHost {
   private readonly piHost: PiFactoryAgentHost;
   private readonly resolveModelId: (role: RoleName) => string;
+  private readonly onActivity: FactoryTurnActivityObserver;
 
-  constructor(piHost: PiFactoryAgentHost, resolveModelId: (role: RoleName) => string) {
+  constructor(
+    piHost: PiFactoryAgentHost,
+    resolveModelId: (role: RoleName) => string,
+    onActivity: FactoryTurnActivityObserver
+  ) {
     this.piHost = piHost;
     this.resolveModelId = resolveModelId;
+    this.onActivity = onActivity;
   }
 
   async runTurn(request: AgentTurnRequest): Promise<AgentTurnResult> {
     const piHost = this.piHost;
-    return runAdmitted(this.resolveModelId(request.role), async () => {
-      const result = await piHost.runTurn({
-        role: request.role,
-        workspacePath: request.worktreePath,
-        prompt: request.prompt,
-        ...(request.writeScope !== undefined ? { writeScope: request.writeScope } : {}),
-        ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
-        ...(request.signal !== undefined ? { signal: request.signal } : {})
+    const modelId = this.resolveModelId(request.role);
+    const started: FactoryTurnActivity = {
+      role: request.role,
+      modelId,
+      phase: "running",
+      startedAt: Date.now(),
+      finishedAt: null
+    };
+    this.onActivity(started, "started");
+    try {
+      const result = await runAdmitted(modelId, async () => {
+        const turn = await piHost.runTurn({
+          role: request.role,
+          workspacePath: request.worktreePath,
+          prompt: request.prompt,
+          ...(request.writeScope !== undefined ? { writeScope: request.writeScope } : {}),
+          ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+          ...(request.signal !== undefined ? { signal: request.signal } : {})
+        });
+        return {
+          role: request.role,
+          turnSessionId: turn.sessionId ?? null,
+          response: turn.response,
+          usage: turn.usage
+        };
       });
-      return {
-        role: request.role,
-        turnSessionId: result.sessionId ?? null,
-        response: result.response,
-        usage: result.usage
-      };
-    });
+      this.onActivity(started, "completed");
+      return result;
+    } catch (error) {
+      this.onActivity(started, "failed");
+      throw error;
+    }
   }
 
   async dispose(): Promise<void> {
@@ -333,6 +454,9 @@ export class FactoryHostService {
   private readonly nativeDialogs: FactoryNativeDialogs;
   private readonly turnFencing: FactoryTurnFencing;
   private readonly executionControls = new Map<string, FactoryExecutionController>();
+  private readonly queryWorkspaces = new Map<string, Promise<GitWorkspaceHost>>();
+  private readonly activeTurnActivities = new Map<string, FactoryTurnActivity[]>();
+  private readonly lastTurnActivities = new Map<string, FactoryTurnActivity>();
   private readonly startupRecoveryPromise: Promise<void>;
   private startupRecoverySettled = false;
   private startupRecoveryError: string | undefined;
@@ -403,13 +527,39 @@ export class FactoryHostService {
         ? { defaultTurnTimeoutMs: this.options.defaultTurnTimeoutMs }
         : {})
     });
-    const inner = new PiAgentTurnHost(this.sharedAgentHost, (role) => {
-      const settings = roles.find((candidate) => candidate.role === role);
-      if (settings === undefined) {
-        throw new FactoryHostError(`run "${runId}" has no model configuration for role "${role}"`);
+    const inner = new PiAgentTurnHost(
+      this.sharedAgentHost,
+      (role) => {
+        const settings = roles.find((candidate) => candidate.role === role);
+        if (settings === undefined) {
+          throw new FactoryHostError(`run "${runId}" has no model configuration for role "${role}"`);
+        }
+        return settings.modelId;
+      },
+      (activity, event) => {
+        if (event === "started") {
+          const running = this.activeTurnActivities.get(runId) ?? [];
+          running.push(activity);
+          this.activeTurnActivities.set(runId, running);
+          return;
+        }
+        const running = this.activeTurnActivities.get(runId) ?? [];
+        const index = running.indexOf(activity);
+        if (index >= 0) {
+          running.splice(index, 1);
+        } else {
+          running.push(activity);
+        }
+        if (running.length === 0) {
+          this.activeTurnActivities.delete(runId);
+        }
+        this.lastTurnActivities.set(runId, {
+          ...activity,
+          phase: event,
+          finishedAt: Date.now()
+        });
       }
-      return settings.modelId;
-    });
+    );
     const host = new FencedAgentTurnHost(inner, this.turnFencing, runId);
     this.agentHosts.set(runId, host);
     return host;
@@ -584,6 +734,25 @@ export class FactoryHostService {
       this.agentHostFor(runId, binding.roles)
     );
     return { workspace, gate, coordinator };
+  }
+
+  private async queryWorkspaceFor(runId: string): Promise<GitWorkspaceHost> {
+    const cached = this.queryWorkspaces.get(runId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const binding = this.database().getRunBinding(runId);
+    const opening = GitWorkspaceHost.open({
+      privateRoot: binding.workspaceRoot,
+      resultRef: binding.resultRef
+    });
+    this.queryWorkspaces.set(runId, opening);
+    try {
+      return await opening;
+    } catch (error) {
+      this.queryWorkspaces.delete(runId);
+      throw error;
+    }
   }
 
   private async prepare(runId: string): Promise<PreparedRun> {
@@ -948,6 +1117,194 @@ export class FactoryHostService {
     return readApprovedChecks(binding.workspaceRoot);
   }
 
+  async listRunSnapshots(): Promise<FactoryRunSnapshot[]> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    const store = this.database();
+    return store.listRuns().map((entry) => {
+      const state = store.state(entry.id);
+      return {
+        id: entry.id,
+        name: entry.name,
+        objective: entry.objective,
+        totalTokenBudget: entry.totalTokenBudget,
+        maxSteps: entry.maxSteps,
+        draft: entry.draft,
+        interrupted: entry.interrupted,
+        sequence: store.sequence(entry.id),
+        planned: state.config !== null,
+        roles: state.roles.map((role) => ({
+          role: role.role,
+          modelId: role.modelId,
+          maxTokensPerTurn: role.maxTokensPerTurn,
+          maxAttempts: role.maxAttempts,
+          timeoutMs: role.timeoutMs
+        })),
+        tasks: Object.values(state.tasks).map((task) => ({
+          id: task.node.id,
+          title: task.node.title,
+          instruction: task.node.instruction,
+          writeScope: [...task.node.writeScope],
+          dependsOn: [...task.node.dependsOn],
+          checkIds: [...task.node.checkIds],
+          maxAttempts: task.node.maxAttempts,
+          status: task.status,
+          attemptCount: task.attemptCount,
+          currentAttemptId: task.currentAttemptId,
+          lastAttemptId: task.lastAttemptId
+        })),
+        tokenUsage: state.tokenUsage,
+        tokenOverrun: state.tokenOverrun,
+        pendingPlanRevision: state.replanProposal !== null
+      };
+    });
+  }
+
+  async listCandidateRevisions(runId: string): Promise<FactoryCandidateSnapshot[]> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    const state = this.database().state(runId);
+    return Object.values(state.candidates).map((candidate) => ({
+      taskId: candidate.taskId,
+      attemptId: candidate.attemptId,
+      revision: candidate.revision,
+      files: [...candidate.files]
+    }));
+  }
+
+  async getCandidateFileDiff(runId: string, attemptId: string, filePath: string): Promise<FactoryCandidateDiff> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    if (typeof runId !== "string" || runId.trim().length === 0 || runId.length > 256) {
+      throw new FactoryHostError("a candidate diff requires a bounded run id");
+    }
+    if (typeof attemptId !== "string" || attemptId.trim().length === 0 || attemptId.length > 256) {
+      throw new FactoryHostError("a candidate diff requires a bounded attempt id");
+    }
+    const state = this.database().state(runId);
+    const candidate = state.candidates[attemptId];
+    if (candidate === undefined || candidate.attemptId !== attemptId) {
+      throw new FactoryHostError(
+        `no sealed candidate is journaled for attempt "${attemptId}" of run "${runId}"`
+      );
+    }
+    if (
+      typeof filePath !== "string" ||
+      !isNormalizedRelativePath(filePath) ||
+      filePath.length > 32_768 ||
+      !candidate.files.includes(filePath)
+    ) {
+      throw new FactoryHostError(
+        `"${String(filePath)}" is not a file of the sealed candidate for attempt "${attemptId}"`
+      );
+    }
+    const workspace = await this.queryWorkspaceFor(runId);
+    const diff = await workspace.candidateDiff(candidate.revision, filePath);
+    return {
+      runId,
+      taskId: candidate.taskId,
+      attemptId,
+      revision: candidate.revision,
+      path: filePath,
+      diff
+    };
+  }
+
+  async getExecutionActivity(runId: string): Promise<FactoryExecutionActivity> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    if (typeof runId !== "string" || runId.trim().length === 0 || runId.length > 256) {
+      throw new FactoryHostError("the execution activity requires a bounded run id");
+    }
+    const store = this.database();
+    const entry = store.listRuns().find((candidate) => candidate.id === runId);
+    if (entry === undefined) {
+      throw new FactoryHostError(`unknown run "${runId}"`);
+    }
+    const state = store.state(runId);
+    let executionId: string | null = null;
+    let control: FactoryExecutionActivity["control"] = null;
+    let activeAttempts: number | null = null;
+    let quarantined = false;
+    const active = this.activeExecution;
+    if (active !== null && active.runId === runId) {
+      executionId = active.executionId;
+      const controller = this.executionControls.get(runId);
+      if (controller !== undefined) {
+        const snapshot = controller.snapshot({ runId, executionId: active.executionId });
+        control = snapshot.state;
+        activeAttempts = snapshot.activeAttempts;
+        quarantined = snapshot.quarantined;
+      }
+    }
+    return {
+      runId,
+      executionId,
+      control,
+      activeAttempts,
+      quarantined,
+      activeTurns: [...(this.activeTurnActivities.get(runId) ?? [])],
+      lastTurn: this.lastTurnActivities.get(runId) ?? null,
+      tokenUsage: state.tokenUsage,
+      tokenOverrun: state.tokenOverrun,
+      reservations: store.listReservations(runId)
+    };
+  }
+
+  async getOwnerDecisions(runId: string): Promise<FactoryOwnerDecisionSnapshot> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    if (typeof runId !== "string" || runId.trim().length === 0 || runId.length > 256) {
+      throw new FactoryHostError("the owner decision state requires a bounded run id");
+    }
+    const store = this.database();
+    const entry = store.listRuns().find((candidate) => candidate.id === runId);
+    if (entry === undefined) {
+      throw new FactoryHostError(`unknown run "${runId}"`);
+    }
+    const state = store.state(runId);
+    const acceptanceHoldTasks: FactoryAcceptanceHoldSnapshot[] = [];
+    for (const [taskId, task] of Object.entries(state.tasks)) {
+      const attemptId = task.currentAttemptId;
+      if (attemptId === null) {
+        continue;
+      }
+      const candidate = state.candidates[attemptId];
+      if (candidate === undefined) {
+        continue;
+      }
+      if (deriveAcceptancePhase(state, taskId) !== "acceptance_hold") {
+        continue;
+      }
+      acceptanceHoldTasks.push({
+        taskId,
+        attemptId,
+        revision: candidate.revision,
+        manualCheckIds: task.node.checkIds.filter(
+          (checkId) => state.checks.find((check) => check.id === checkId)?.kind === "manual"
+        )
+      });
+    }
+    return {
+      runId,
+      sequence: store.sequence(runId),
+      interrupted: entry.interrupted,
+      pendingPlanRevision:
+        state.replanProposal === null
+          ? null
+          : { taskIds: state.replanProposal.map((task) => task.id) },
+      acceptanceHoldTasks,
+      uncertainReservations: store.listReservations(runId).filter(
+        (reservation) => reservation.status === "uncertain"
+      )
+    };
+  }
+
   async handoffIntegratedTask(input: FactoryHandoffRequest): Promise<FactoryHandoffResult> {
     if (this.disposed) {
       throw new FactoryHostError("the factory host service is disposed");
@@ -1054,6 +1411,9 @@ export class FactoryHostService {
     this.sharedAgentHost = undefined;
     this.preparedRuns.clear();
     this.preparingRuns.clear();
+    this.queryWorkspaces.clear();
+    this.activeTurnActivities.clear();
+    this.lastTurnActivities.clear();
     this.executionControls.clear();
     this.activeExecution = null;
     const store = this.store;

@@ -9,12 +9,18 @@ import type {
   TaskStepResult
 } from "@kripl/factory-runtime";
 import type {
+  ApprovedCheckRecord,
+  FactoryCandidateDiff,
+  FactoryCandidateSnapshot,
   FactoryCheckRegistrationResult,
+  FactoryExecutionActivity,
   FactoryExecutionRef,
   FactoryExecutionSnapshot,
   FactoryHandoffResult,
+  FactoryOwnerDecisionSnapshot,
   FactoryRecoveryScan,
-  FactoryRunRecoveryResult
+  FactoryRunRecoveryResult,
+  FactoryRunSnapshot
 } from "../main/factory-host/index.js";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 
@@ -96,7 +102,13 @@ const IPC = {
   factoryRegisterCheck: "kripl:factory-register-check",
   factoryRecoveryStatus: "kripl:factory-recovery-status",
   factoryRecoverRun: "kripl:factory-recover-run",
-  factoryHandoff: "kripl:factory-handoff"
+  factoryHandoff: "kripl:factory-handoff",
+  factoryRuns: "kripl:factory-runs",
+  factoryChecks: "kripl:factory-checks",
+  factoryCandidates: "kripl:factory-candidates",
+  factoryCandidateDiff: "kripl:factory-candidate-diff",
+  factoryActivity: "kripl:factory-activity",
+  factoryOwnerDecisions: "kripl:factory-owner-decisions"
 } as const;
 
 interface FactoryExecutionCommand {
@@ -463,7 +475,25 @@ const api = {
     ipcRenderer.invoke(IPC.factoryRecoverRun, runId) as Promise<FactoryRunRecoveryResult>,
 
   factoryHandoff: (request: FactoryHandoffCommand) =>
-    ipcRenderer.invoke(IPC.factoryHandoff, request) as Promise<FactoryHandoffResult>
+    ipcRenderer.invoke(IPC.factoryHandoff, request) as Promise<FactoryHandoffResult>,
+
+  factoryListRuns: () =>
+    ipcRenderer.invoke(IPC.factoryRuns) as Promise<FactoryRunSnapshot[]>,
+
+  factoryListApprovedChecks: (runId: string) =>
+    ipcRenderer.invoke(IPC.factoryChecks, runId) as Promise<ApprovedCheckRecord[]>,
+
+  factoryListCandidates: (runId: string) =>
+    ipcRenderer.invoke(IPC.factoryCandidates, runId) as Promise<FactoryCandidateSnapshot[]>,
+
+  factoryCandidateDiff: (request: { runId: string; attemptId: string; path: string }) =>
+    ipcRenderer.invoke(IPC.factoryCandidateDiff, request) as Promise<FactoryCandidateDiff>,
+
+  factoryExecutionActivity: (runId: string) =>
+    ipcRenderer.invoke(IPC.factoryActivity, runId) as Promise<FactoryExecutionActivity>,
+
+  factoryOwnerDecisions: (runId: string) =>
+    ipcRenderer.invoke(IPC.factoryOwnerDecisions, runId) as Promise<FactoryOwnerDecisionSnapshot>
 };
 
 contextBridge.exposeInMainWorld("kripl", api);

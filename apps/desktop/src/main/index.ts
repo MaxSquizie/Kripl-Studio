@@ -31,14 +31,19 @@ import {
   startFactoryHostLifecycle
 } from "./factory-host/index.js";
 import type {
+  FactoryCandidateDiff,
+  FactoryCandidateSnapshot,
   FactoryCheckRegistrationResult,
+  FactoryExecutionActivity,
   FactoryExecutionRef,
   FactoryExecutionSnapshot,
   FactoryHandoffResult,
   FactoryHostLifecycle,
   FactoryHostService,
+  FactoryOwnerDecisionSnapshot,
   FactoryRecoveryScan,
-  FactoryRunRecoveryResult
+  FactoryRunRecoveryResult,
+  FactoryRunSnapshot
 } from "./factory-host/index.js";
 import { ToolBridgeServer } from "./tool-bridge.js";
 
@@ -138,7 +143,13 @@ const IPC = {
   factoryRegisterCheck: "kripl:factory-register-check",
   factoryRecoveryStatus: "kripl:factory-recovery-status",
   factoryRecoverRun: "kripl:factory-recover-run",
-  factoryHandoff: "kripl:factory-handoff"
+  factoryHandoff: "kripl:factory-handoff",
+  factoryRuns: "kripl:factory-runs",
+  factoryChecks: "kripl:factory-checks",
+  factoryCandidates: "kripl:factory-candidates",
+  factoryCandidateDiff: "kripl:factory-candidate-diff",
+  factoryActivity: "kripl:factory-activity",
+  factoryOwnerDecisions: "kripl:factory-owner-decisions"
 } as const;
 
 interface AgentStartRequest {
@@ -2318,6 +2329,61 @@ function registerIpc(): void {
         taskId: factoryTaskId(record.taskId),
         checkoutPath
       });
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryRuns,
+    async (): Promise<FactoryRunSnapshot[]> => {
+      return requireFactoryService().listRunSnapshots();
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryChecks,
+    async (_event, runId: unknown) => {
+      return requireFactoryService().listApprovedChecks(
+        factoryText(runId, "factory run id", 256)
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryCandidates,
+    async (_event, runId: unknown): Promise<FactoryCandidateSnapshot[]> => {
+      return requireFactoryService().listCandidateRevisions(
+        factoryText(runId, "factory run id", 256)
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryCandidateDiff,
+    async (_event, request: unknown): Promise<FactoryCandidateDiff> => {
+      const record = factoryRecord(request);
+      return requireFactoryService().getCandidateFileDiff(
+        factoryText(record["runId"], "factory run id", 256),
+        factoryText(record["attemptId"], "factory attempt id", 256),
+        factoryText(record["path"], "candidate file path", 32_768)
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryActivity,
+    async (_event, runId: unknown): Promise<FactoryExecutionActivity> => {
+      return requireFactoryService().getExecutionActivity(
+        factoryText(runId, "factory run id", 256)
+      );
+    }
+  );
+
+  ipcMain.handle(
+    IPC.factoryOwnerDecisions,
+    async (_event, runId: unknown): Promise<FactoryOwnerDecisionSnapshot> => {
+      return requireFactoryService().getOwnerDecisions(
+        factoryText(runId, "factory run id", 256)
+      );
     }
   );
 }

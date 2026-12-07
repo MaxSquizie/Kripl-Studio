@@ -10,8 +10,10 @@ import type {
   OwnerAcceptance,
   RoleSettings,
   TaskNode,
-  TaskState
+  TaskState,
+  WorkerProfile
 } from "./types.ts";
+import { DEFAULT_WORKER_ID, DEFAULT_WORKER_NAME, ROLE_NAMES } from "./types.ts";
 import {
   DomainValidationError,
   isNormalizedRelativePath,
@@ -21,6 +23,10 @@ import {
   validateRoleSettings,
   validateTaskNode
 } from "./graph.ts";
+
+const MAX_WORKER_ID_LENGTH = 256;
+const MAX_WORKER_NAME_LENGTH = 512;
+const MAX_WORKER_INSTRUCTIONS_LENGTH = 65_536;
 
 export class FactoryJournalError extends DomainValidationError {
   constructor(message: string) {
@@ -35,6 +41,8 @@ export interface FabricState {
   checks: CheckDefinition[];
   tasks: Record<string, TaskState>;
   candidates: Record<string, CandidateRevision>;
+  workers: Record<string, WorkerProfile>;
+  assignments: Record<string, string>;
   intents: Record<string, IntegrationIntent>;
   evidence: EvidenceRecord[];
   acceptances: Record<string, OwnerAcceptance>;
@@ -52,7 +60,10 @@ export type FactoryEvent =
   | { kind: "replan_accepted" }
   | { kind: "replan_discarded" }
   | { kind: "attempt_started"; taskId: string; attemptId: string; attemptNo: number }
-  | { kind: "candidate_sealed"; taskId: string; attemptId: string; revision: string; files: string[] }
+  | { kind: "candidate_sealed"; taskId: string; attemptId: string; revision: string; files: string[]; workerId?: string }
+  | { kind: "worker_profile_upserted"; profile: WorkerProfile }
+  | { kind: "task_worker_assigned"; taskId: string; workerId: string }
+  | { kind: "task_worker_unassigned"; taskId: string }
   | {
       kind: "evidence_recorded";
       taskId: string;
@@ -83,6 +94,8 @@ export function emptyFabricState(): FabricState {
     checks: [],
     tasks: {},
     candidates: {},
+    workers: {},
+    assignments: {},
     intents: {},
     evidence: [],
     acceptances: {},
@@ -390,6 +403,96 @@ function applyAttemptStarted(state: FabricState, event: Extract<FactoryEvent, { 
   task.status = "in_progress";
 }
 
+function applyWorkerProfileUpserted(state: FabricState, event: Extract<FactoryEvent, { kind: "worker_profile_upserted" }>): void {
+  requireRun(state);
+  const profile = event.profile;
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+    throw new FactoryJournalError("worker profile upsert requires a profile object");
+  }
+  if (typeof profile.id !== "string" || profile.id.trim().length === 0 || profile.id.length > MAX_WORKER_ID_LENGTH) {
+    throw new FactoryJournalError("worker profile id must be a bounded non-empty string");
+  }
+  if (typeof profile.name !== "string" || profile.name.trim().length === 0 || profile.name.length > MAX_WORKER_NAME_LENGTH) {
+    throw new FactoryJournalError(`worker profile "${profile.id}" name must be a bounded non-empty string`);
+  }
+  if (!ROLE_NAMES.includes(profile.role)) {
+    throw new FactoryJournalError(`worker profile "${profile.id}" has unknown role "${String(profile.role)}"`);
+  }
+  if (typeof profile.modelId !== "string" || profile.modelId.trim().length === 0 || profile.modelId.length > MAX_WORKER_ID_LENGTH) {
+    throw new FactoryJournalError(`worker profile "${profile.id}" modelId must be a bounded non-empty string`);
+  }
+  if (profile.instructions !== null && profile.instructions !== undefined) {
+    if (typeof profile.instructions !== "string" || profile.instructions.length > MAX_WORKER_INSTRUCTIONS_LENGTH) {
+      throw new FactoryJournalError(
+        `worker profile "${profile.id}" instructions must be a bounded string or null`
+      );
+    }
+  }
+  state.workers[profile.id] = {
+    id: profile.id,
+    name: profile.name,
+    role: profile.role,
+    modelId: profile.modelId,
+    instructions: profile.instructions ?? null
+  };
+}
+
+function applyTaskWorkerAssigned(state: FabricState, event: Extract<FactoryEvent, { kind: "task_worker_assigned" }>): void {
+  requireRun(state);
+  const task = requireTask(state, event.taskId);
+  const profile = state.workers[event.workerId];
+  if (profile === undefined) {
+    throw new FactoryJournalError(`unknown worker profile "${String(event.workerId)}"`);
+  }
+  if (profile.role !== "worker") {
+    throw new FactoryJournalError(
+      `worker profile "${profile.id}" has role "${profile.role}" and cannot be assigned to tasks`
+    );
+  }
+  if (!state.roles.some((role) => role.role === "worker")) {
+    throw new FactoryJournalError(`run "${state.config!.id}" has no worker role configuration for assignments`);
+  }
+  assertNeverStarted(state, task.node.id);
+  state.assignments[task.node.id] = profile.id;
+}
+
+function applyTaskWorkerUnassigned(state: FabricState, event: Extract<FactoryEvent, { kind: "task_worker_unassigned" }>): void {
+  requireRun(state);
+  const task = requireTask(state, event.taskId);
+  assertNeverStarted(state, task.node.id);
+  if (state.assignments[task.node.id] === undefined) {
+    throw new FactoryJournalError(`task "${task.node.id}" has no worker assignment to remove`);
+  }
+  delete state.assignments[task.node.id];
+}
+
+function resolveWorkerAttribution(state: FabricState, taskId: string, workerId: unknown): { id: string; name: string } {
+  if (workerId !== undefined && workerId !== null) {
+    if (typeof workerId !== "string" || workerId.trim().length === 0) {
+      throw new FactoryJournalError("candidate worker id must be a bounded non-empty string");
+    }
+    const profile = state.workers[workerId];
+    if (profile === undefined) {
+      throw new FactoryJournalError(`unknown worker profile "${workerId}"`);
+    }
+    if (profile.role !== "worker") {
+      throw new FactoryJournalError(
+        `worker profile "${profile.id}" has role "${profile.role}" and cannot own a candidate revision`
+      );
+    }
+    return { id: profile.id, name: profile.name };
+  }
+  const assigned = state.assignments[taskId];
+  if (assigned !== undefined) {
+    const profile = state.workers[assigned];
+    if (profile === undefined) {
+      throw new FactoryJournalError(`assigned worker profile "${assigned}" of task "${taskId}" is unknown`);
+    }
+    return { id: profile.id, name: profile.name };
+  }
+  return { id: DEFAULT_WORKER_ID, name: DEFAULT_WORKER_NAME };
+}
+
 function applyCandidateSealed(state: FabricState, event: Extract<FactoryEvent, { kind: "candidate_sealed" }>): void {
   requireRun(state);
   const task = requireTask(state, event.taskId);
@@ -406,11 +509,14 @@ function applyCandidateSealed(state: FabricState, event: Extract<FactoryEvent, {
   if (event.files.some((file) => !isNormalizedRelativePath(file))) {
     throw new FactoryJournalError("candidate file list must contain normalized relative paths");
   }
+  const attribution = resolveWorkerAttribution(state, task.node.id, event.workerId);
   const candidate: CandidateRevision = {
     taskId: task.node.id,
     attemptId: event.attemptId,
     revision: event.revision,
-    files: [...event.files]
+    files: [...event.files],
+    workerId: attribution.id,
+    workerName: attribution.name
   };
   state.candidates[event.attemptId] = candidate;
 }
@@ -670,6 +776,15 @@ export function applyEvent(state: FabricState, event: FactoryEvent): FabricState
       break;
     case "candidate_sealed":
       applyCandidateSealed(next, event);
+      break;
+    case "worker_profile_upserted":
+      applyWorkerProfileUpserted(next, event);
+      break;
+    case "task_worker_assigned":
+      applyTaskWorkerAssigned(next, event);
+      break;
+    case "task_worker_unassigned":
+      applyTaskWorkerUnassigned(next, event);
       break;
     case "evidence_recorded":
       applyEvidenceRecorded(next, event);

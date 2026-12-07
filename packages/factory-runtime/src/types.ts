@@ -18,6 +18,18 @@ export interface CheckDefinition {
   timeoutMs?: number;
 }
 
+export const DEFAULT_WORKER_ID = "default-worker";
+
+export const DEFAULT_WORKER_NAME = "Default Worker";
+
+export interface WorkerProfile {
+  id: string;
+  name: string;
+  role: RoleName;
+  modelId: string;
+  instructions: string | null;
+}
+
 export interface TaskNode {
   id: string;
   title: string;
@@ -51,6 +63,8 @@ export interface CandidateRevision {
   attemptId: string;
   revision: string;
   files: string[];
+  workerId: string;
+  workerName: string;
 }
 
 export interface IntegrationIntent {

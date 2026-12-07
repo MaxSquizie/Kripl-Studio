@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
 import type { NetworkMode, PermissionPolicy } from "@kripl/core";
 import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
@@ -18,7 +17,6 @@ import type {
   AgentTurnResult,
   ContinuousRunResult,
   ExecutionControlRequest,
-  ExecutionSnapshot,
   OwnerAcceptanceRecord,
   OwnerPlanSubmission,
   PlanRevisionAcceptance,
@@ -38,8 +36,16 @@ import {
   copyFilesIntoCheckout,
   dirtyCheckoutFiles
 } from "./checkout-handoff.js";
+import { FactoryExecutionController } from "./execution-control.js";
+import type {
+  FactoryExecutionControlRef,
+  FactoryExecutionSnapshot,
+  FactoryExecutionTerminationPort
+} from "./execution-control.js";
 import { electronNativeDialogs } from "./native-dialogs.js";
 import type { FactoryNativeDialogs } from "./native-dialogs.js";
+import { FactoryStartupRecovery } from "./startup-recovery.js";
+import type { FactoryRecoveryScan, FactoryRunRecoveryResult } from "./startup-recovery.js";
 
 const MAX_CHECK_ID_LENGTH = 256;
 const MAX_CHECK_DESCRIPTION_LENGTH = 65_536;
@@ -62,6 +68,7 @@ export interface FactoryHostServiceOptions {
   permissionPolicy?: PermissionPolicy;
   roleInstructions?: Partial<Record<FactoryAgentRole, string>>;
   defaultTurnTimeoutMs?: number;
+  terminationTimeoutMs?: number;
   nativeDialogs?: FactoryNativeDialogs;
 }
 
@@ -97,7 +104,7 @@ export interface FactoryRunRequest extends FactoryOperationRef {
 }
 
 export interface FactoryControlRequest extends FactoryOperationRef {
-  request: ExecutionControlRequest;
+  request: ExecutionControlRequest | "cancel";
 }
 
 export interface FactoryAcceptanceRequest extends FactoryOperationRef {
@@ -128,6 +135,135 @@ export interface FactoryHandoffResult {
   revision: string;
   copied: string[];
   skipped: string[];
+}
+
+export interface FactoryStartupRecoveryOutcome {
+  recoveredRuns: string[];
+  blockedRuns: Array<{ runId: string; blockers: string[] }>;
+  error: string | null;
+}
+
+export type FactoryStartupRecoveryObserver = (outcome: FactoryStartupRecoveryOutcome) => void;
+
+let factoryStartupRecoveryObserver: FactoryStartupRecoveryObserver | undefined;
+
+export function registerFactoryStartupRecovery(observer?: FactoryStartupRecoveryObserver): void {
+  factoryStartupRecoveryObserver = observer;
+}
+
+interface LiveFactoryTurn {
+  runId: string;
+  executionId: string;
+  abort: AbortController;
+  settled: Promise<void>;
+}
+
+interface FactoryTurnTarget {
+  controller: FactoryExecutionController;
+  ref: FactoryExecutionControlRef;
+}
+
+class FactoryTurnFencing implements FactoryExecutionTerminationPort {
+  private readonly live = new Set<LiveFactoryTurn>();
+  private readonly resolveTarget: () => FactoryTurnTarget | null;
+
+  constructor(resolveTarget: () => FactoryTurnTarget | null) {
+    this.resolveTarget = resolveTarget;
+  }
+
+  async runTurn<T>(
+    runId: string,
+    outerSignal: AbortSignal | undefined,
+    run: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> {
+    const target = this.resolveTarget();
+    const abort = new AbortController();
+    let markSettled: () => void = () => undefined;
+    const settled = new Promise<void>((resolve) => {
+      markSettled = resolve;
+    });
+    const turn: LiveFactoryTurn = {
+      runId,
+      executionId: target === null ? "" : target.ref.executionId,
+      abort,
+      settled
+    };
+    let fenced = false;
+    this.live.add(turn);
+    try {
+      if (outerSignal !== undefined) {
+        if (outerSignal.aborted) {
+          abort.abort();
+        } else {
+          outerSignal.addEventListener("abort", () => abort.abort(), { once: true });
+        }
+      }
+      if (target !== null) {
+        const snapshot = target.controller.snapshot(target.ref);
+        if (snapshot.state === "running" && !snapshot.quarantined) {
+          target.controller.beginAttempt(target.ref);
+          fenced = true;
+        }
+      }
+      return await run(abort.signal);
+    } finally {
+      this.live.delete(turn);
+      markSettled();
+      if (fenced && target !== null) {
+        await target.controller.endAttempt(target.ref);
+      }
+    }
+  }
+
+  async terminate(target: FactoryExecutionControlRef): Promise<void> {
+    const active = this.resolveTarget();
+    const strict =
+      active !== null &&
+      active.ref.runId === target.runId &&
+      active.ref.executionId === target.executionId;
+    const matches: LiveFactoryTurn[] = [];
+    for (const turn of this.live) {
+      if (turn.runId !== target.runId) {
+        continue;
+      }
+      if (strict && turn.executionId !== target.executionId) {
+        continue;
+      }
+      matches.push(turn);
+    }
+    for (const turn of matches) {
+      turn.abort.abort();
+    }
+    await Promise.all(matches.map((turn) => turn.settled));
+  }
+
+  abortAll(): void {
+    for (const turn of this.live) {
+      turn.abort.abort();
+    }
+  }
+}
+
+class FencedAgentTurnHost implements AgentTurnHost {
+  private readonly inner: AgentTurnHost;
+  private readonly fencing: FactoryTurnFencing;
+  private readonly runId: string;
+
+  constructor(inner: AgentTurnHost, fencing: FactoryTurnFencing, runId: string) {
+    this.inner = inner;
+    this.fencing = fencing;
+    this.runId = runId;
+  }
+
+  async runTurn(request: AgentTurnRequest): Promise<AgentTurnResult> {
+    return this.fencing.runTurn(this.runId, request.signal, (signal) =>
+      this.inner.runTurn({ ...request, signal })
+    );
+  }
+
+  async dispose(): Promise<void> {
+    await this.inner.dispose();
+  }
 }
 
 function sameExecutablePath(left: string, right: string): boolean {
@@ -190,11 +326,16 @@ export class FactoryHostService {
   private readonly preparedRuns = new Map<string, PreparedRun>();
   private readonly preparingRuns = new Map<string, Promise<PreparedRun>>();
   private sharedAgentHost: PiFactoryAgentHost | undefined;
-  private readonly agentHosts = new Map<string, PiAgentTurnHost>();
+  private readonly agentHosts = new Map<string, AgentTurnHost>();
   private activeExecution: FactoryExecutionRef | null = null;
   private executionQueue: Promise<void> = Promise.resolve();
   private disposed = false;
   private readonly nativeDialogs: FactoryNativeDialogs;
+  private readonly turnFencing: FactoryTurnFencing;
+  private readonly executionControls = new Map<string, FactoryExecutionController>();
+  private readonly startupRecoveryPromise: Promise<void>;
+  private startupRecoverySettled = false;
+  private startupRecoveryError: string | undefined;
 
   constructor(options: FactoryHostServiceOptions) {
     if (!options || typeof options !== "object") {
@@ -212,6 +353,9 @@ export class FactoryHostService {
     this.options = options;
     this.endpoint = normalizeLocalOpenAIBaseUrl(options.endpoint);
     this.nativeDialogs = options.nativeDialogs ?? electronNativeDialogs;
+    this.turnFencing = new FactoryTurnFencing(() => this.resolveTurnTarget());
+    this.startupRecoveryPromise = this.runStartupRecovery();
+    void this.startupRecoveryPromise.catch(() => undefined);
   }
 
   get activeExecutionId(): string | null {
@@ -226,7 +370,7 @@ export class FactoryHostService {
     return this.store;
   }
 
-  private agentHostFor(runId: string, roles: readonly RoleSettings[]): PiAgentTurnHost {
+  private agentHostFor(runId: string, roles: readonly RoleSettings[]): AgentTurnHost {
     const existing = this.agentHosts.get(runId);
     if (existing !== undefined) {
       return existing;
@@ -245,15 +389,135 @@ export class FactoryHostService {
         ? { defaultTurnTimeoutMs: this.options.defaultTurnTimeoutMs }
         : {})
     });
-    const host = new PiAgentTurnHost(this.sharedAgentHost, (role) => {
+    const inner = new PiAgentTurnHost(this.sharedAgentHost, (role) => {
       const settings = roles.find((candidate) => candidate.role === role);
       if (settings === undefined) {
         throw new FactoryHostError(`run "${runId}" has no model configuration for role "${role}"`);
       }
       return settings.modelId;
     });
+    const host = new FencedAgentTurnHost(inner, this.turnFencing, runId);
     this.agentHosts.set(runId, host);
     return host;
+  }
+
+  private resolveTurnTarget(): FactoryTurnTarget | null {
+    const active = this.activeExecution;
+    if (active === null) {
+      return null;
+    }
+    const controller = this.executionControls.get(active.runId);
+    if (controller === undefined) {
+      return null;
+    }
+    return { controller, ref: { runId: active.runId, executionId: active.executionId } };
+  }
+
+  private controlFor(runId: string): FactoryExecutionController {
+    const existing = this.executionControls.get(runId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const controller = new FactoryExecutionController({
+      termination: this.turnFencing,
+      ...(this.options.terminationTimeoutMs !== undefined
+        ? { terminationTimeoutMs: this.options.terminationTimeoutMs }
+        : {})
+    });
+    this.executionControls.set(runId, controller);
+    return controller;
+  }
+
+  private startupRecoveryFor(store: FactorySqliteStore): FactoryStartupRecovery {
+    return new FactoryStartupRecovery({
+      store,
+      termination: this.turnFencing,
+      ...(this.options.terminationTimeoutMs !== undefined
+        ? { terminationTimeoutMs: this.options.terminationTimeoutMs }
+        : {})
+    });
+  }
+
+  private async ensureStartupReconciled(): Promise<void> {
+    if (!this.startupRecoverySettled) {
+      await this.startupRecoveryPromise;
+    }
+    if (this.startupRecoveryError !== undefined) {
+      throw new FactoryHostError(`factory startup recovery failed: ${this.startupRecoveryError}`);
+    }
+  }
+
+  private async runStartupRecovery(): Promise<void> {
+    const recoveredRuns: string[] = [];
+    const blockedRuns: Array<{ runId: string; blockers: string[] }> = [];
+    try {
+      const recovery = this.startupRecoveryFor(this.database());
+      const scan = await recovery.scan();
+      for (const run of scan.interruptedRuns) {
+        const result = await recovery.recoverRun(run.runId);
+        if (result.complete) {
+          recoveredRuns.push(run.runId);
+          this.executionControls.delete(run.runId);
+        } else {
+          blockedRuns.push({ runId: run.runId, blockers: result.blockers });
+        }
+      }
+    } catch (caught) {
+      this.startupRecoveryError = caught instanceof Error ? caught.message : String(caught);
+    }
+    this.startupRecoverySettled = true;
+    try {
+      factoryStartupRecoveryObserver?.({
+        recoveredRuns,
+        blockedRuns,
+        error: this.startupRecoveryError ?? null
+      });
+    } catch {
+      factoryStartupRecoveryObserver = undefined;
+    }
+  }
+
+  async scanInterruptedRuns(): Promise<FactoryRecoveryScan> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    await this.ensureStartupReconciled();
+    return this.startupRecoveryFor(this.database()).scan();
+  }
+
+  async recoverRun(runId: string): Promise<FactoryRunRecoveryResult> {
+    if (this.disposed) {
+      throw new FactoryHostError("the factory host service is disposed");
+    }
+    if (typeof runId !== "string" || runId.trim().length === 0) {
+      throw new FactoryHostError("recovery requires a non-empty runId");
+    }
+    await this.ensureStartupReconciled();
+    const store = this.database();
+    const entry = store.listRuns().find((candidate) => candidate.id === runId);
+    if (entry === undefined) {
+      throw new FactoryHostError(`unknown run "${runId}"`);
+    }
+    const controller = this.executionControls.get(runId);
+    const quarantined = controller !== undefined && controller.isQuarantined(runId);
+    if (!entry.interrupted && !quarantined) {
+      throw new FactoryHostError(
+        `run "${runId}" is neither interrupted nor quarantined; explicit recovery is not required`
+      );
+    }
+    const result = await this.startupRecoveryFor(store).recoverRun(runId);
+    if (result.complete) {
+      this.executionControls.delete(runId);
+      const active = this.activeExecution;
+      if (active !== null && active.runId === runId) {
+        const coordinator = this.preparedRuns.get(runId)?.coordinator;
+        if (coordinator !== undefined && coordinator.activeExecutionId === active.executionId) {
+          coordinator.endExecution(active.executionId);
+        }
+        this.activeExecution = null;
+      }
+    }
+    return result;
   }
 
   private async buildPreparedRun(runId: string): Promise<PreparedRun> {
@@ -367,14 +631,22 @@ export class FactoryHostService {
     if (this.disposed) {
       throw new FactoryHostError("the factory host service is disposed");
     }
+    await this.ensureStartupReconciled();
     const prepared = await this.prepare(runId);
     if (this.activeExecution !== null) {
       throw new FactoryHostError(
         `execution "${this.activeExecution.executionId}" is already active; end it before starting a new one`
       );
     }
-    const snapshot = prepared.coordinator.startExecution(randomUUID());
-    this.activeExecution = { runId, executionId: snapshot.executionId };
+    const controller = this.controlFor(runId);
+    const controlRef = controller.startExecution(runId);
+    try {
+      prepared.coordinator.startExecution(controlRef.executionId);
+    } catch (error) {
+      this.executionControls.delete(runId);
+      throw error;
+    }
+    this.activeExecution = { runId, executionId: controlRef.executionId };
     return { ...this.activeExecution };
   }
 
@@ -390,12 +662,20 @@ export class FactoryHostService {
     }
     await this.withExecutionLock(async () => {
       const current = this.activeExecution;
-      if (current === null) {
+      if (current === null || current.executionId !== executionId) {
         return;
+      }
+      const controller = this.executionControls.get(current.runId);
+      if (controller !== undefined) {
+        const snapshot = controller.snapshot({ runId: current.runId, executionId });
+        if (snapshot.state !== "stopped") {
+          await controller.requestControl({ runId: current.runId, executionId }, "cancel");
+        }
       }
       const prepared = await this.prepare(current.runId);
       prepared.coordinator.endExecution(executionId);
       this.activeExecution = null;
+      this.executionControls.delete(current.runId);
     });
   }
 
@@ -466,15 +746,54 @@ export class FactoryHostService {
     });
   }
 
-  async control(input: FactoryControlRequest): Promise<ExecutionSnapshot> {
+  async control(input: FactoryControlRequest): Promise<FactoryExecutionSnapshot> {
     const { runId, executionId, expectedSequence, request } = input;
-    if (request !== "pause" && request !== "resume" && request !== "stop") {
+    if (
+      request !== "pause" &&
+      request !== "resume" &&
+      request !== "stop" &&
+      request !== "cancel"
+    ) {
       throw new FactoryHostError(`unknown execution control request "${String(request)}"`);
     }
     this.requireActiveExecution(runId, executionId);
-    const prepared = await this.prepare(runId);
+    const controller = this.executionControls.get(runId);
+    if (controller === undefined) {
+      throw new FactoryHostError(`no fenced execution control is registered for run "${runId}"`);
+    }
     this.assertSequence(runId, expectedSequence);
-    return prepared.coordinator.requestControl(executionId, request);
+    const prepared = await this.prepare(runId);
+    const coordinator = prepared.coordinator;
+    const ref: FactoryExecutionControlRef = { runId, executionId };
+    if (request === "resume") {
+      const resumed = coordinator.requestControl(executionId, "resume");
+      const snapshot = controller.snapshot(ref);
+      return {
+        runId,
+        executionId,
+        state:
+          resumed.control === "run"
+            ? "running"
+            : resumed.control === "paused"
+              ? "paused"
+              : "stopped",
+        activeAttempts: snapshot.activeAttempts,
+        pendingControl: snapshot.pendingControl,
+        lockRetained: snapshot.lockRetained,
+        quarantined: snapshot.quarantined,
+        terminationFailure: snapshot.terminationFailure
+      };
+    }
+    const snapshot = await controller.requestControl(ref, request);
+    coordinator.requestControl(executionId, request === "pause" ? "pause" : "stop");
+    if (request === "cancel" && snapshot.state === "stopped") {
+      coordinator.endExecution(executionId);
+      if (this.activeExecution !== null && this.activeExecution.executionId === executionId) {
+        this.activeExecution = null;
+      }
+      this.executionControls.delete(runId);
+    }
+    return snapshot;
   }
 
   async acceptTask(input: FactoryAcceptanceRequest): Promise<OwnerAcceptanceRecord> {
@@ -713,6 +1032,7 @@ export class FactoryHostService {
       return;
     }
     this.disposed = true;
+    this.turnFencing.abortAll();
     for (const host of this.agentHosts.values()) {
       await host.dispose();
     }
@@ -720,6 +1040,7 @@ export class FactoryHostService {
     this.sharedAgentHost = undefined;
     this.preparedRuns.clear();
     this.preparingRuns.clear();
+    this.executionControls.clear();
     this.activeExecution = null;
     const store = this.store;
     this.store = undefined;

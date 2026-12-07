@@ -17,6 +17,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath } from "node:url";
 import { reconfigureAdmission, runAdmitted } from "./admission.js";
 import { BrowserRuntime } from "./browser-runtime.js";
+import { registerFactoryStartupRecovery } from "./factory-host/index.js";
 import { ToolBridgeServer } from "./tool-bridge.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -2062,6 +2063,15 @@ void app.whenReady().then(async () => {
   await restoreLastWorkspace();
 
   registerIpc();
+  registerFactoryStartupRecovery((outcome) => {
+    if (outcome.error !== null) {
+      diagMain(`factory startup recovery failed: ${outcome.error}`);
+      return;
+    }
+    diagMain(
+      `factory startup recovery settled recovered=${outcome.recoveredRuns.length} blocked=${outcome.blockedRuns.length}`
+    );
+  });
   createTray();
   initializeAutoUpdates();
   const window = createWindow();

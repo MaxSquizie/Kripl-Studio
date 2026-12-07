@@ -105,16 +105,26 @@ const FACTORY_CHANNELS = [
   "kripl:factory-end-execution",
   "kripl:factory-plan",
   "kripl:factory-submit-owner-plan",
+  "kripl:factory-propose-owner-plan-revision",
   "kripl:factory-accept-plan-revision",
   "kripl:factory-step",
   "kripl:factory-retry",
   "kripl:factory-run",
   "kripl:factory-control",
   "kripl:factory-accept-task",
+  "kripl:factory-upsert-worker",
+  "kripl:factory-assign-worker",
   "kripl:factory-register-check",
   "kripl:factory-recovery-status",
   "kripl:factory-recover-run",
-  "kripl:factory-handoff"
+  "kripl:factory-handoff",
+  "kripl:factory-runs",
+  "kripl:factory-checks",
+  "kripl:factory-documents",
+  "kripl:factory-candidates",
+  "kripl:factory-candidate-diff",
+  "kripl:factory-activity",
+  "kripl:factory-owner-decisions"
 ];
 
 function countOccurrences(source, needle) {
@@ -293,16 +303,26 @@ test(
       "factoryEndExecution:",
       "factoryPlan:",
       "factorySubmitOwnerPlan:",
+      "factoryProposeOwnerPlanRevision:",
       "factoryAcceptPlanRevision:",
       "factoryStep:",
       "factoryRetry:",
       "factoryRun:",
       "factoryControl:",
       "factoryAcceptTask:",
+      "factoryUpsertWorker:",
+      "factoryAssignWorker:",
       "factoryRegisterCheck:",
       "factoryRecoveryStatus:",
       "factoryRecoverRun:",
-      "factoryHandoff:"
+      "factoryHandoff:",
+      "factoryListRuns:",
+      "factoryListApprovedChecks:",
+      "factoryListDocuments:",
+      "factoryListCandidates:",
+      "factoryCandidateDiff:",
+      "factoryExecutionActivity:",
+      "factoryOwnerDecisions:"
     ]) {
       assert.ok(preloadSource.includes(api), `preload does not expose ${api}`);
     }

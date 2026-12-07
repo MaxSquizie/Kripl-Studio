@@ -67,6 +67,22 @@ function buildJournal(events) {
   return new FactoryJournal(events);
 }
 
+function integrationIntent(taskId, attemptId, candidateRevision, previousRevision = "rev-0") {
+  return {
+    kind: "integration_intent_recorded",
+    intent: { taskId, attemptId, candidateRevision, previousRevision }
+  };
+}
+
+const ATTEMPT_STARTED_T2 = { kind: "attempt_started", taskId: "t2", attemptId: "t2#1", attemptNo: 1 };
+const CANDIDATE_SEALED_T2 = {
+  kind: "candidate_sealed",
+  taskId: "t2",
+  attemptId: "t2#1",
+  revision: "rev-m",
+  files: ["src/multi/main.ts"]
+};
+
 test("owner acceptance is rejected when the revision is not the sealed candidate", () => {
   const wrongRevision = [RUN_CREATED, TASKS_ADDED, ATTEMPT_STARTED, CANDIDATE_SEALED, acceptance("rev-b")];
   assert.throws(() => buildJournal(wrongRevision), /owner acceptance revision does not match/i);
@@ -201,4 +217,119 @@ test("owner acceptance is recorded when all command checks passed on the current
     attemptId: "t2#1",
     revision: "rev-m"
   });
+});
+
+test("integration intent for a manual-criteria task is rejected without a journaled owner acceptance", () => {
+  const prepared = [RUN_CREATED, TASKS_ADDED, ATTEMPT_STARTED, CANDIDATE_SEALED, evidence("unit-tests", "rev-a", "passed")];
+  const intentEvent = integrationIntent("t1", "t1#1", "rev-a");
+
+  assert.throws(
+    () => buildJournal([...prepared, intentEvent]),
+    /missing owner acceptance for manual check "owner-visual"/i
+  );
+
+  const withoutCommandEvidence = [...prepared.slice(0, 4), intentEvent];
+  assert.throws(() => buildJournal(withoutCommandEvidence), /missing passed evidence for check "unit-tests"/i);
+
+  const wrongRevisionAcceptance = [...prepared, acceptance("rev-b")];
+  assert.throws(() => buildJournal(wrongRevisionAcceptance), /owner acceptance revision does not match/i);
+});
+
+test("integration intent for a manual-criteria task is allowed with a journaled owner acceptance", () => {
+  const accepted = [
+    RUN_CREATED,
+    TASKS_ADDED,
+    ATTEMPT_STARTED,
+    CANDIDATE_SEALED,
+    evidence("unit-tests", "rev-a", "passed"),
+    acceptance("rev-a")
+  ];
+  const journal = buildJournal([...accepted, integrationIntent("t1", "t1#1", "rev-a")]);
+  assert.deepEqual(journal.state.intents.t1, {
+    taskId: "t1",
+    attemptId: "t1#1",
+    candidateRevision: "rev-a",
+    previousRevision: "rev-0"
+  });
+  assert.equal(journal.state.tasks.t1.status, "integrating");
+
+  const replayed = replayJournal([
+    ...accepted,
+    integrationIntent("t1", "t1#1", "rev-a")
+  ]);
+  assert.deepEqual(replayed, journal.state);
+
+  journal.append({ kind: "integration_completed", taskId: "t1", attemptId: "t1#1", revision: "rev-a" });
+  assert.equal(journal.state.tasks.t1.status, "integrated");
+  assert.equal(journal.state.intents.t1, undefined);
+});
+
+test("integration intent rejects failed or unavailable evidence on a manual-criteria task", () => {
+  const runWithSmoke = {
+    ...RUN_CREATED,
+    checks: [
+      ...RUN_CREATED.checks,
+      { id: "smoke", description: "Smoke check", kind: "command", argv: ["node", "smoke.js"], timeoutMs: 60000 }
+    ]
+  };
+  const intentEvent = integrationIntent("t1", "t1#1", "rev-a");
+  const accepted = [
+    runWithSmoke,
+    TASKS_ADDED,
+    ATTEMPT_STARTED,
+    CANDIDATE_SEALED,
+    evidence("unit-tests", "rev-a", "passed"),
+    acceptance("rev-a")
+  ];
+
+  const failedAfterAcceptance = buildJournal([...accepted, evidence("smoke", "rev-a", "failed")]);
+  assert.equal(failedAfterAcceptance.state.acceptances["t1#1"].revision, "rev-a");
+  assert.throws(
+    () => failedAfterAcceptance.append(intentEvent),
+    /evidence for check "smoke" on attempt "t1#1" is "failed" and blocks integration/i
+  );
+  assert.equal(failedAfterAcceptance.state.tasks.t1.status, "in_progress");
+
+  const unavailableBeforeAcceptance = [
+    runWithSmoke,
+    TASKS_ADDED,
+    ATTEMPT_STARTED,
+    CANDIDATE_SEALED,
+    evidence("unit-tests", "rev-a", "passed"),
+    evidence("smoke", "rev-a", "unavailable"),
+    acceptance("rev-a"),
+    intentEvent
+  ];
+  assert.throws(() => buildJournal(unavailableBeforeAcceptance), /"unavailable" and blocks acceptance/i);
+});
+
+test("integration intent for a command-only task is unchanged and needs no owner acceptance", () => {
+  const prepared = [
+    RUN_CREATED,
+    TASKS_ADDED,
+    ATTEMPT_STARTED_T2,
+    CANDIDATE_SEALED_T2,
+    { kind: "evidence_recorded", taskId: "t2", attemptId: "t2#1", checkId: "unit-tests", revision: "rev-m", outcome: "passed" }
+  ];
+  const intentEvent = integrationIntent("t2", "t2#1", "rev-m");
+
+  assert.throws(() => buildJournal([...prepared, intentEvent]), /missing passed evidence for check "lint"/i);
+
+  const journal = buildJournal([
+    ...prepared,
+    { kind: "evidence_recorded", taskId: "t2", attemptId: "t2#1", checkId: "lint", revision: "rev-m", outcome: "passed" },
+    intentEvent
+  ]);
+  assert.equal(journal.state.acceptances["t2#1"], undefined);
+  assert.deepEqual(journal.state.intents.t2, {
+    taskId: "t2",
+    attemptId: "t2#1",
+    candidateRevision: "rev-m",
+    previousRevision: "rev-0"
+  });
+  assert.equal(journal.state.tasks.t2.status, "integrating");
+
+  journal.append({ kind: "integration_completed", taskId: "t2", attemptId: "t2#1", revision: "rev-m" });
+  assert.equal(journal.state.tasks.t2.status, "integrated");
+  assert.equal(journal.state.intents.t2, undefined);
 });

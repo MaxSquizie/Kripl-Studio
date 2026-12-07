@@ -391,7 +391,27 @@ function applyIntegrationIntentRecorded(
   if (typeof intent.previousRevision !== "string" || intent.previousRevision.trim().length === 0) {
     throw new FactoryJournalError("integration intent requires a non-empty previousRevision");
   }
+  for (const record of state.evidence) {
+    if (record.attemptId === intent.attemptId && record.outcome !== "passed") {
+      throw new FactoryJournalError(
+        `evidence for check "${record.checkId}" on attempt "${intent.attemptId}" is "${record.outcome}" and blocks integration`
+      );
+    }
+  }
   for (const checkId of task.node.checkIds) {
+    const check = state.checks.find((definition) => definition.id === checkId);
+    if (!check) {
+      continue;
+    }
+    if (check.kind === "manual") {
+      const recorded = state.acceptances[intent.attemptId];
+      if (!recorded || recorded.taskId !== task.node.id || recorded.revision !== candidate.revision) {
+        throw new FactoryJournalError(
+          `missing owner acceptance for manual check "${checkId}" on task "${task.node.id}"`
+        );
+      }
+      continue;
+    }
     const passed = state.evidence.some(
       (record) => record.attemptId === intent.attemptId && record.checkId === checkId && record.outcome === "passed"
     );

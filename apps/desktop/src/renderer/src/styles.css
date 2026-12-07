@@ -3173,3 +3173,174 @@ button {
   font-size: 11px;
   overflow-wrap: anywhere;
 }
+
+.factory-session-card .factory-session-body {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+}
+
+.factory-session-list,
+.factory-session-reservation-list {
+  display: grid;
+  gap: 4px;
+}
+
+.factory-session-row {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-surface);
+}
+
+.factory-session-row.expanded {
+  border-color: var(--border-strong);
+}
+
+.factory-session-open {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 5px 9px;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.factory-session-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.factory-session-role {
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.factory-session-model {
+  overflow: hidden;
+  min-width: 0;
+  color: var(--text-secondary);
+  font: 10px/1.3 "Cascadia Code", Consolas, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.factory-session-phase {
+  flex: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 1px 6px;
+  color: var(--text-secondary);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.factory-session-phase.running {
+  border-color: var(--info-dim);
+  color: var(--info);
+}
+
+.factory-session-phase.completed {
+  border-color: var(--success-dim);
+  color: var(--success);
+}
+
+.factory-session-phase.failed {
+  border-color: var(--error-border);
+  color: var(--error-bright);
+}
+
+.factory-session-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.factory-session-meta > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.factory-session-fill {
+  display: block;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--bg-tinted);
+  overflow: hidden;
+}
+
+.factory-session-fill-bar {
+  display: block;
+  height: 100%;
+  background: var(--kripl-accent);
+}
+
+.factory-session-fill-bar.warn {
+  background: var(--warning);
+}
+
+.factory-session-detail {
+  display: grid;
+  gap: 2px;
+  border-top: 1px solid var(--border-subtle);
+  padding: 5px 9px;
+  color: var(--text-muted);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.factory-session-reservations {
+  display: grid;
+  gap: 4px;
+}
+
+.factory-session-reservation {
+  display: grid;
+  gap: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  padding: 4px 9px;
+}
+
+.factory-session-reservation.uncertain {
+  border-color: var(--error-border);
+  background: color-mix(in srgb, var(--error) 8%, var(--bg-surface));
+}
+
+.factory-session-reservation-task {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 10px;
+}
+
+.factory-session-reservation-attempt {
+  overflow: hidden;
+  color: var(--text-faint);
+  font: 9px/1.3 "Cascadia Code", Consolas, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.factory-session-reservation-meta {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.factory-session-totals {
+  color: var(--text-muted);
+  font-size: 10px;
+}

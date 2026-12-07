@@ -24,6 +24,7 @@ import { ModeSwitch, type WorkspaceMode } from "./factory/ModeSwitch";
 import { FabricsPanel } from "./factory/FabricsPanel";
 import { FactoryColumn } from "./factory/FactoryColumn";
 import { FactoryCenter } from "./factory/FactoryCenter";
+import { FactorySessionView } from "./factory/FactorySessionView";
 
 function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`;
@@ -2611,10 +2612,13 @@ export function App() {
             )}
           </CollapsibleDetails>
           ) : (
-            <FabricsPanel
-              selectedRunId={factorySelectedRunId}
-              onSelectRun={setFactorySelectedRunId}
-            />
+            <>
+              <FabricsPanel
+                selectedRunId={factorySelectedRunId}
+                onSelectRun={setFactorySelectedRunId}
+              />
+              <FactorySessionView runId={factorySelectedRunId} />
+            </>
           )}
 
           <RecentProjectsCard

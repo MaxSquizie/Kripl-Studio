@@ -92,6 +92,9 @@ export interface FactoryTurnActivity {
   phase: "running" | "completed" | "failed";
   startedAt: number;
   finishedAt: number | null;
+  contextWindow?: number | null;
+  contextTokens?: number | null;
+  usedTokens?: number | null;
 }
 
 export interface FactoryExecutionActivity {

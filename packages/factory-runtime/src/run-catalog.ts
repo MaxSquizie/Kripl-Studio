@@ -2,7 +2,7 @@ import type { FactoryAutonomy, FactoryCreateRequest, FactoryDocument, FactoryMod
 import { factoryAllowsUnlimitedBudget, FACTORY_MAX_TOKEN_LIMIT } from "@kripl/core";
 import { randomUUID } from "node:crypto";
 import { normalizeLocalOpenAIBaseUrl } from "@kripl/local-openai-provider";
-import { isAbsolute, relative, sep } from "node:path";
+import { dirname, basename, isAbsolute, relative, sep } from "node:path";
 import { realpath, rm } from "node:fs/promises";
 import { FactoryDocumentStore } from "./document-store.js";
 import { FactoryGitWorkspace } from "./git-workspace.js";
@@ -177,6 +177,35 @@ export class FactoryRunCatalog {
     ensure(await workspace.resultRevision() === this.store.expectedResultRevision(id), "Factory Git head requires reconciliation");
     this.recovered.add(id);
     return workspace;
+  }
+
+  async recover(id: string, expectedSequence: number): Promise<FactoryRunView> {
+    const view = this.get(id);
+    ensure(view.run.snapshot.sequence === expectedSequence, "Stale factory sequence");
+    const workspace = await this.openReadWorkspace(id);
+    const head = await workspace.resultRevision();
+    const intent = this.store.pendingIntegration(id);
+    if (intent) {
+      ensure(head === intent.previousRevision || head === intent.event.revision, "Unexpected Git head; manual reconciliation required");
+      this.store.reconcileIntegration(id, head);
+    }
+    ensure(head === this.store.expectedResultRevision(id), "Factory Git head requires reconciliation");
+    const current = this.store.get(id);
+    this.store.recoverInterrupted(id, current.snapshot.sequence, Date.now(), true);
+    this.recovered.add(id);
+    return this.get(id);
+  }
+
+  async exportResult(id: string, expectedSequence: number, destination: string): Promise<string> {
+    const view = this.get(id);
+    ensure(view.run.snapshot.sequence === expectedSequence, "Stale factory sequence");
+    ensure(!this.store.pendingIntegration(id), "Pending integration requires reconciliation");
+    const workspace = await this.openReadWorkspace(id);
+    const source = await realpath(view.run.snapshot.definition.repositoryPath).catch(() => view.run.snapshot.definition.repositoryPath);
+    const parent = await realpath(dirname(destination));
+    const rel = relative(source, join(parent, basename(destination)));
+    ensure(rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel), "Export destination must be outside the source checkout");
+    return workspace.exportResultBundle(destination, this.store.expectedResultRevision(id));
   }
 
   async delete(id: string, expectedSequence: number): Promise<string | undefined> {

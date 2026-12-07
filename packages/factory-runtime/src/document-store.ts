@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, lstat } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
+import { MAX_DOCX_FILE_BYTES } from "./document-limits.js";
+import { extractDocxDocumentText } from "./document-zip.js";
 
 export const FACTORY_DOCUMENT_LIMIT = 128 * 1024;
 export const FACTORY_DOCUMENT_CONTEXT_LIMIT = 256 * 1024;
@@ -29,8 +31,11 @@ export class FactoryDocumentStore {
   async importText(path: string, purpose: FactoryDocument["purpose"]): Promise<FactoryDocument> {
     ensure(PURPOSES.has(purpose), "Invalid document purpose");
     const name = basename(path);
-    ensure(TEXT_EXTENSIONS.has(extname(name).toLowerCase()), "Only UTF-8 text documents are supported in this phase");
-    const bytes = await this.readBounded(path);
+    const extension = extname(name).toLowerCase();
+    ensure(TEXT_EXTENSIONS.has(extension) || extension === ".docx", "Only UTF-8 text and supported DOCX documents are accepted");
+    const source = await this.readBounded(path, extension === ".docx" ? MAX_DOCX_FILE_BYTES : FACTORY_DOCUMENT_LIMIT);
+    const bytes = extension === ".docx" ? Buffer.from(await extractDocxDocumentText(source), "utf8") : source;
+    ensure(bytes.length <= FACTORY_DOCUMENT_LIMIT, "Extracted document exceeds size limit");
     decode(bytes);
     const hash = digest(bytes);
     await mkdir(this.root, { recursive: true, mode: 0o700 });
@@ -71,21 +76,21 @@ export class FactoryDocumentStore {
     return result;
   }
 
-  private async readBounded(path: string): Promise<Buffer> {
+  private async readBounded(path: string, limit = FACTORY_DOCUMENT_LIMIT): Promise<Buffer> {
     const info = await lstat(path);
-    ensure(info.isFile() && !info.isSymbolicLink() && info.size <= FACTORY_DOCUMENT_LIMIT, "Document must be a regular file within size limit");
+    ensure(info.isFile() && !info.isSymbolicLink() && info.size <= limit, "Document must be a regular file within size limit");
     const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const stat = await file.stat();
-      ensure(stat.isFile() && stat.size <= FACTORY_DOCUMENT_LIMIT, "Document must be a regular file within size limit");
-      const data = Buffer.alloc(FACTORY_DOCUMENT_LIMIT + 1);
+      ensure(stat.isFile() && stat.size <= limit, "Document must be a regular file within size limit");
+      const data = Buffer.alloc(limit + 1);
       let offset = 0;
       while (offset < data.length) {
         const { bytesRead } = await file.read(data, offset, data.length - offset, offset);
         if (!bytesRead) break;
         offset += bytesRead;
       }
-      ensure(offset <= FACTORY_DOCUMENT_LIMIT, "Document exceeds size limit");
+      ensure(offset <= limit, "Document exceeds size limit");
       return data.subarray(0, offset);
     } finally {
       await file.close();

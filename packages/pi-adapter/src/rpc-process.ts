@@ -1,5 +1,6 @@
 import type { LocalModelServer, NetworkMode, ToolBridgeConnection } from "@kripl/core";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
@@ -116,17 +117,18 @@ export function piRpcArguments(options: PiRpcStartOptions): string[] {
 
 export class PiRpcProcess {
   private child: ChildProcessWithoutNullStreams | undefined;
+  private disposal: Promise<void> | undefined;
   private stdoutBuffer = "";
   private stderrBuffer = "";
   private readonly pending = new Map<string, PendingRequest>();
   private readonly listeners = new Set<(event: JsonRecord) => void>();
 
   get running(): boolean {
-    return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null && !this.child.killed);
+    return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null);
   }
 
   start(cwd: string, options: PiRpcStartOptions): void {
-    if (this.running) {
+    if (this.child || this.disposal) {
       throw new Error("Pi RPC process is already running.");
     }
 
@@ -136,7 +138,9 @@ export class PiRpcProcess {
     this.child = spawn(process.execPath, piRpcArguments(options), {
       cwd,
       env: createPiEnvironment(options),
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true
     });
 
     this.child.stdout.setEncoding("utf8");
@@ -194,38 +198,60 @@ export class PiRpcProcess {
     });
   }
 
-  async dispose(): Promise<void> {
-    const child = this.child;
-    this.child = undefined;
+  dispose(): Promise<void> {
+    if (this.disposal) return this.disposal;
+    const pending = this.terminate();
+    this.disposal = pending;
+    const clear = () => { if (this.disposal === pending) this.disposal = undefined; };
+    void pending.then(clear, clear);
+    return pending;
+  }
 
+  private async terminate(): Promise<void> {
+    const child = this.child;
     for (const [id, request] of this.pending) {
       this.pending.delete(id);
       request.reject(new Error("Pi RPC process was disposed."));
     }
-
-    if (!child || child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
-
-    let finished!: () => void;
-    const exited = new Promise<void>(resolve => { finished = resolve; });
-    child.once("exit", finished);
-    child.once("close", finished);
-    let deadline: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_, reject) => {
-      deadline = setTimeout(() => reject(new Error("Pi RPC process termination was not confirmed.")), 8_000);
-    });
-    let force: ReturnType<typeof setTimeout> | undefined;
-    try {
-      child.kill("SIGTERM");
-      force = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      }, 3_000);
-      await Promise.race([exited, timedOut]);
-    } finally {
-      if (force !== undefined) clearTimeout(force);
-      if (deadline !== undefined) clearTimeout(deadline);
-      child.removeListener("exit", finished);
-      child.removeListener("close", finished);
+    if (!child) return;
+    if (child.pid === undefined) { this.child = undefined; return; }
+    const pid = child.pid;
+    const alive = () => child.exitCode === null && child.signalCode === null;
+    const groupExists = () => {
+      try { process.kill(-pid, 0); return true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
+    };
+    const wait = async (predicate: () => boolean, timeout: number) => {
+      const deadline = Date.now() + timeout;
+      while (predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+      return !predicate();
+    };
+    if (process.platform === "win32") {
+      if (alive()) {
+        const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT ?? process.env.WINDIR;
+        if (!systemRoot) throw new Error("Cannot locate Windows taskkill; process termination unconfirmed");
+        try {
+          await promisify(execFile)(resolve(systemRoot, "System32", "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
+        } catch {
+          throw new Error("Pi RPC process tree termination was not confirmed.");
+        }
+        if (!await wait(alive, 5000)) throw new Error("Pi RPC process termination was not confirmed.");
+      }
+    } else {
+      const active = () => alive() || groupExists();
+      const signal = (value: NodeJS.Signals) => {
+        try { process.kill(-pid, value); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      };
+      if (active()) {
+        signal("SIGTERM");
+        if (!await wait(active, 3000)) {
+          signal("SIGKILL");
+          if (!await wait(active, 5000)) throw new Error("Pi RPC process group termination was not confirmed.");
+        }
+      }
     }
+    if (this.child === child) this.child = undefined;
   }
 
   private handleStdout(chunk: string): void {

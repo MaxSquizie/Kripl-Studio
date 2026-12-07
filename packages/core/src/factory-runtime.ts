@@ -223,7 +223,7 @@ export type FactoryEvent =
   | { type: "run.resumed" }
   | { type: "run.stopped" }
   | { type: "run.completed" }
-  | { type: "run.recovered" }
+  | { type: "run.recovered"; preserveCandidates?: true }
   | { type: "run.critic-enabled" }
   | { type: "budget.changed"; previous: FactoryBudgetSettings; next: FactoryBudgetSettings }
   | { type: "critic.started"; stage: FactoryCriticStage }
@@ -466,7 +466,7 @@ export interface FactoryDesktopApi {
 }
 
 export type FactoryDesktopCommand =
-  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning" | "delete" | "enable-critic"; expectedSequence: number }
+  | { kind: "plan" | "approve" | "step" | "run" | "pause" | "resume" | "stop" | "apply-revision" | "discard-revision" | "reset-planning" | "delete" | "enable-critic" | "export-result" | "recover"; expectedSequence: number }
   | { kind: "owner-plan" | "replan" | "owner-revision"; expectedSequence: number; text: string }
   | { kind: "retry"; expectedSequence: number; taskId: string }
   | { kind: "update-budget"; expectedSequence: number; budget: FactoryBudgetSettings }

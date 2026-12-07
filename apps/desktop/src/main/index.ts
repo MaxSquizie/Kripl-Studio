@@ -224,6 +224,14 @@ function requireFactoryService(): Promise<FactoryDesktopService> {
       const result = await dialog.showOpenDialog({ title: "Select a verification executable", properties: ["openFile"], ...(process.platform === "win32" ? { filters: [{ name: "Executables", extensions: ["exe"] }] } : {}) });
       return result.canceled ? null : result.filePaths[0] ?? null;
     },
+    pickResultBundle: async name => {
+      const result = await dialog.showSaveDialog({ title: "Export integrated factory result (Git bundle)", defaultPath: name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80) + ".bundle", filters: [{ name: "Git bundle", extensions: ["bundle"] }] });
+      return result.canceled ? null : result.filePath ?? null;
+    },
+    approveRecovery: async (name, previousPid) => {
+      const result = await dialog.showMessageBox({ type: "warning", title: "Recover interrupted fabric", message: "Recover " + name + "?", detail: (previousPid === null ? "" : "The previous host PID " + previousPid + " is no longer running.\n") + "Before confirming, ensure that all previous Factory/Pi processes and verification commands have stopped. Recovery verifies the recorded Git head, preserves committed results and candidates, and charges unresolved token reservations as estimates. It cannot prove that orphan processes have stopped.", buttons: ["Cancel", "Confirm stopped and recover"], defaultId: 0, cancelId: 0, noLink: true });
+      return result.response === 1;
+    },
     approveDelete: async name => {
       const result = await dialog.showMessageBox({ type: "warning", title: "Delete fabric", message: "Delete " + name + "?", detail: "This permanently removes the fabric journal, candidates and private result repository. The original project is not changed. Export any needed results first.", buttons: ["Cancel", "Delete"], defaultId: 0, cancelId: 0, noLink: true });
       return result.response === 1;
@@ -255,7 +263,7 @@ function requireFactoryService(): Promise<FactoryDesktopService> {
       onUnconfirmedTermination: () => { factoryInferenceQuarantined = true; }
     },
     pickDocuments: async () => {
-      const result = await dialog.showOpenDialog({ title: "Attach factory documents", properties: ["openFile", "multiSelections"], filters: [{ name: "Text documents", extensions: ["txt", "md", "json", "jsonl", "yaml", "yml", "toml", "csv", "tsv", "xml", "ini", "log", "py", "ts", "tsx", "js", "jsx", "c", "h", "cpp", "rs", "go", "java", "sql"] }] });
+      const result = await dialog.showOpenDialog({ title: "Attach factory documents", properties: ["openFile", "multiSelections"], filters: [{ name: "Documents", extensions: ["docx", "txt", "md", "json", "jsonl", "yaml", "yml", "toml", "csv", "tsv", "xml", "ini", "log", "py", "ts", "tsx", "js", "jsx", "c", "h", "cpp", "rs", "go", "java", "sql"] }] });
       return result.canceled ? [] : result.filePaths;
     }
   }).catch(error => { factoryService = undefined; throw error; });

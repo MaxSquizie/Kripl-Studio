@@ -257,9 +257,10 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       return;
     case "run.recovered":
       ensure(state.phase === "running" || state.phase === "paused", "Factory is not recoverable");
+      ensure(event.preserveCandidates === undefined || event.preserveCandidates === true, "Invalid recovery mode");
       state.phase = "paused";
       for (const task of state.tasks) {
-        if (task.status === "verified") {
+        if (task.status === "verified" || (event.preserveCandidates && task.candidateRevision && ["submitted", "review"].includes(task.status))) {
           task.status = "held";
           task.reason = "Verified candidate requires worktree reconciliation";
         } else if (["running", "submitted", "review"].includes(task.status)) {

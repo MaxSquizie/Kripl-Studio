@@ -1,7 +1,8 @@
 import type { FactoryCreateRequest, FactoryDocument, FactoryRunView, FactoryDesktopCommand, FactoryDesktopCommandResult, FactoryAgentHost, FactoryModelProfile, FactoryWorkerInput, FactoryExecutionState, AgentInteractionRequest, FactoryCheckInput, FactoryConfiguredCheck, FactoryBudgetSettings } from "@kripl/core";
 import { FactoryDocumentStore, FactoryGitWorkspace, FactoryRunCatalog, FactorySqliteStore, parseFactoryCreateRequest, FactoryCoordinator, FactoryGateRunner, FactoryModelPool, FactoryAgentTurnExecutor } from "@kripl/factory-runtime";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, unlink } from "node:fs/promises";
+import { mkdir, open, unlink, lstat } from "node:fs/promises";
+import { constants } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { AgentOperationQueue } from "./agent-operation-queue.js";
 
@@ -9,6 +10,8 @@ export interface FactoryDesktopServiceOptions {
   storageRoot: string;
   isKnownProject(path: string): boolean;
   pickDocuments(): Promise<string[]>;
+  pickResultBundle?(name: string): Promise<string | null>;
+  approveRecovery?(name: string, previousPid: number | null): Promise<boolean>;
   pickCheckExecutable?(): Promise<string | null>;
   approveDelete?(name: string): Promise<boolean>;
   approveCheck?(check: FactoryCheckInput, repositoryPath: string): Promise<boolean>;
@@ -65,7 +68,7 @@ function parseCommand(value: unknown): FactoryDesktopCommand {
   ensure(typeof item.expectedSequence === "number" && Number.isSafeInteger(item.expectedSequence) && item.expectedSequence >= 0, "Invalid factory sequence");
   const expectedSequence = item.expectedSequence;
   switch (item.kind) {
-    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning": case "delete": case "enable-critic":
+    case "plan": case "approve": case "step": case "run": case "pause": case "resume": case "stop": case "apply-revision": case "discard-revision": case "reset-planning": case "delete": case "enable-critic": case "export-result": case "recover":
       return { kind: item.kind, expectedSequence };
     case "replan":
       ensure(typeof item.text === "string" && item.text.trim().length > 0 && item.text.length <= 32768, "Invalid Director request");
@@ -237,12 +240,73 @@ export class FactoryDesktopService {
     return this.get(id);
   }
 
+  private async recover(id: string, expectedSequence: number): Promise<FactoryDesktopCommandResult> {
+    const current = this.catalog.get(id);
+    ensure(current.run.snapshot.sequence === expectedSequence, "Stale factory sequence");
+    ensure(!this.executions.size && this.options.approveRecovery, "Recovery is not available during execution");
+    const lockPath = join(this.options.storageRoot, "execution.lock");
+    const recoveryPath = join(this.options.storageRoot, "recovery.lock");
+    const recoveryLock = await open(recoveryPath, "wx", 0o600).catch(() => { throw new Error("Another recovery is active or recovery.lock requires manual inspection"); });
+    let lock: Awaited<ReturnType<typeof open>> | undefined;
+    let stale: { pid: number; contents: string } | undefined;
+    try {
+      const readLock = async (): Promise<{ pid: number; contents: string } | undefined> => {
+        let handle: Awaited<ReturnType<typeof open>>;
+        try {
+          const info = await lstat(lockPath);
+          ensure(info.isFile() && !info.isSymbolicLink() && info.size <= 4096, "Invalid execution lock");
+          handle = await open(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+          throw error;
+        }
+        try {
+          const info = await handle.stat();
+          ensure(info.isFile() && info.size <= 4096, "Invalid execution lock");
+          const contents = await handle.readFile("utf8");
+          const value = JSON.parse(contents) as { runId?: unknown; pid?: unknown };
+          ensure(value.runId === id && typeof value.pid === "number" && Number.isSafeInteger(value.pid) && value.pid > 0 && value.pid <= 2147483647, "Execution lock belongs to another fabric or is invalid");
+          let dead = false;
+          try { process.kill(value.pid, 0); }
+          catch (error) { dead = (error as NodeJS.ErrnoException).code === "ESRCH"; }
+          ensure(dead, "Previous host is still running or its termination cannot be verified; close it first");
+          return { pid: value.pid, contents };
+        } finally { await handle.close(); }
+      };
+      stale = await readLock();
+      if (!stale) {
+        lock = await open(lockPath, "wx", 0o600);
+        await lock.writeFile(JSON.stringify({ runId: id, pid: process.pid }));
+        await lock.sync();
+      }
+      if (!await this.options.approveRecovery(current.run.snapshot.definition.name, stale?.pid ?? null)) return { view: current, reason: "Recovery cancelled" };
+      if (stale) {
+        const observed = await readLock();
+        ensure(observed?.contents === stale.contents, "Execution lock changed during recovery");
+        await unlink(lockPath);
+        lock = await open(lockPath, "wx", 0o600);
+        await lock.writeFile(JSON.stringify({ runId: id, pid: process.pid }));
+        await lock.sync();
+      }
+      const view = await this.catalog.recover(id, expectedSequence);
+      return { view, reason: "Recovered committed results and retained candidates. Interrupted usage is estimated; resume the fabric to continue." };
+    } finally {
+      try {
+        if (lock) { await lock.close(); await unlink(lockPath); }
+      } finally {
+        await recoveryLock.close();
+        await unlink(recoveryPath);
+      }
+    }
+  }
+
   command(runId: unknown, value: unknown): Promise<FactoryDesktopCommandResult> {
     const id = identifier(runId);
     const command = parseCommand(value);
     return this.operations.run(async () => {
+      if (command.kind === "recover") return this.recover(id, command.expectedSequence);
       const current = this.catalog.get(id);
-      ensure(command.kind === "delete" || !current.recoveryRequired, "Factory requires explicit host recovery");
+      ensure(command.kind === "delete" || command.kind === "export-result" || !current.recoveryRequired, "Factory requires explicit host recovery");
       ensure(current.run.snapshot.sequence === command.expectedSequence, "Stale factory sequence");
       const configuration = this.store.configuration(id);
       ensure(configuration, "Factory configuration missing");
@@ -255,6 +319,14 @@ export class FactoryDesktopService {
         await lock.writeFile(JSON.stringify({ runId: id, pid: process.pid }));
         await lock.sync();
         ensure(this.store.get(id).snapshot.sequence === command.expectedSequence, "Stale factory sequence");
+        if (command.kind === "export-result") {
+          ensure(this.options.pickResultBundle, "Result export is unavailable");
+          ensure(!current.run.snapshot.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Finish or recover the active attempt before export");
+          const destination = await this.options.pickResultBundle(current.run.snapshot.definition.name);
+          if (!destination) return { view: current, reason: "Export cancelled" };
+          const revision = await this.catalog.exportResult(id, command.expectedSequence, destination);
+          return { view: this.catalog.get(id), reason: "Exported Git bundle " + revision.slice(0, 12) + " to " + destination };
+        }
         if (command.kind === "delete") {
           ensure(this.options.approveDelete, "Factory deletion confirmation unavailable");
           ensure(!this.executions.has(id), "Factory execution is active");

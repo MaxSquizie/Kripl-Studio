@@ -162,3 +162,23 @@ test("reopen preserves committed result and refuses unrelated or invalid storage
   git(join(f.workspace.root, "repository"), "remote", "add", "unexpected", f.source);
   await assert.rejects(FactoryGitWorkspace.reopen(f.workspace.root, f.storage, f.base), /unexpected remotes/);
 });
+
+
+test("result bundle preserves the integrated history and excludes unintegrated attempts without touching the source", async t => {
+  const f = await fixture(t);
+  const c = await candidate(f.workspace, "a", "a.txt", "integrated\n");
+  const revision = await integrate(f.workspace, c);
+  await candidate(f.workspace, "b", "b.txt", "unintegrated\n");
+  const destination = join(f.root, "result.bundle");
+  assert.equal(await f.workspace.exportResultBundle(destination, revision), revision);
+  assert.match(git(f.source, "bundle", "list-heads", destination), new RegExp("^" + revision + " refs/heads/kripl-factory-result$"));
+  const cloned = join(f.root, "exported");
+  git(f.root, "clone", "-b", "kripl-factory-result", destination, cloned);
+  assert.equal(git(cloned, "rev-parse", "HEAD"), revision);
+  assert.equal(await readFile(join(cloned, "src", "a.txt"), "utf8"), "integrated\n");
+  assert.equal(await readFile(join(cloned, "src", "b.txt"), "utf8"), "b\n");
+  await assert.rejects(f.workspace.exportResultBundle(destination, revision), /EEXIST/);
+  await assert.rejects(f.workspace.exportResultBundle(join(f.root, "stale.bundle"), f.base), /changed/);
+  assert.equal(git(f.source, "status", "--porcelain"), f.before);
+  assert.equal(git(f.source, "show-ref"), f.refs);
+});

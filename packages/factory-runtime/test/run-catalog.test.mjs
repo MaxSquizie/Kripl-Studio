@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
+import { deflateRawSync } from "node:zlib";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,3 +99,60 @@ test("delete removes only selected fabric and its private workspace, leaving oth
 async function FactoryGitWorkspaceForTest(source) {
   return execFileSync("git", ["rev-parse", "HEAD"], { cwd: source, encoding: "utf8" }).trim();
 }
+
+
+function docx(text, corrupt = false) {
+  const name = Buffer.from("word/document.xml");
+  const xml = Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' + text + '</w:t></w:r></w:p></w:body></w:document>');
+  let crc = 0xffffffff;
+  for (const byte of xml) {
+    crc ^= byte;
+    for (let k = 0; k < 8; k++) crc = (crc & 1) ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+  }
+  crc = (crc ^ 0xffffffff) >>> 0;
+  if (corrupt) crc = (crc ^ 1) >>> 0;
+  const compressed = deflateRawSync(xml);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(crc, 14); local.writeUInt32LE(compressed.length, 18); local.writeUInt32LE(xml.length, 22); local.writeUInt16LE(name.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(crc, 16); central.writeUInt32LE(compressed.length, 20); central.writeUInt32LE(xml.length, 24); central.writeUInt16LE(name.length, 28);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(central.length + name.length, 12); end.writeUInt32LE(local.length + name.length + compressed.length, 16);
+  return Buffer.concat([local, name, compressed, central, name, end]);
+}
+
+test("compressed DOCX requirements reach the same immutable document context, corrupt and oversized input is rejected", { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const path = join(f.root, "requirements.docx");
+  await writeFile(path, docx("Требование &amp; проверка"));
+  const document = await f.docs.importText(path, "requirement");
+  const view = await f.catalog.create({ ...f.request, documents: [document] });
+  assert.equal((await f.catalog.readDocument(view.run.snapshot.definition.id, document.id)).text, "Требование & проверка");
+  await writeFile(path, docx("bad", true));
+  await assert.rejects(f.docs.importText(path, "reference"), /CRC mismatch/);
+  await writeFile(path, docx("x".repeat(2 * 1024 * 1024)));
+  await assert.rejects(f.docs.importText(path, "reference"), /size limit/);
+});
+
+
+test("owner recovery resumes an interrupted fabric and estimates open usage without replacing its plan", async t => {
+  const f = await fixture(t);
+  const created = await f.catalog.create(f.request);
+  const id = created.run.snapshot.definition.id;
+  f.store.append(id, created.run.snapshot.sequence, { type: "run.started" });
+  f.store.reserve(id, { id: "interrupted-director", tokens: 50 });
+  const before = f.store.get(id);
+  const reopened = new FactoryRunCatalog(f.store, f.storage, f.docs);
+  assert.equal(reopened.get(id).recoveryRequired, true);
+  await assert.rejects(reopened.recover(id, before.snapshot.sequence - 1), /Stale factory sequence/);
+  const after = await reopened.recover(id, before.snapshot.sequence);
+  assert.equal(after.recoveryRequired, false);
+  assert.equal(after.run.snapshot.phase, "paused");
+  assert.deepEqual(after.run.snapshot.tasks, before.snapshot.tasks);
+  assert.equal(after.run.budget.reserved, 0);
+  assert.equal(after.run.budget.estimated, 50);
+  assert.equal(after.run.budget.spent, 50);
+  assert.equal(await (await reopened.openWorkspace(id)).resultRevision(), f.request.baseRevision);
+});

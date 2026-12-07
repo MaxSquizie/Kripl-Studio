@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, lstat } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, lstat, copyFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
 
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -235,6 +236,29 @@ export class FactoryGitWorkspace {
 
   resultRevision(): Promise<string> {
     return this.serial(() => this.head());
+  }
+
+  exportResultBundle(destination: string, expectedRevision: string): Promise<string> {
+    return this.serial(async () => {
+      oid(expectedRevision);
+      ensure(isAbsolute(destination) && destination.toLowerCase().endsWith(".bundle"), "Select an absolute .bundle destination");
+      const parent = await realpath(dirname(destination));
+      const target = join(parent, safePath(relative(dirname(destination), destination)));
+      ensure(!within(this.root, target), "Export destination must be outside factory storage");
+      ensure(await this.head() === expectedRevision, "Factory result changed before export");
+      const temporary = await mkdtemp(join(this.root, "export-"));
+      const bundle = join(temporary, "result.bundle");
+      try {
+        await this.run(["bundle", "create", bundle, RESULT_REF]);
+        await this.run(["bundle", "verify", bundle]);
+        const heads = await this.text(["bundle", "list-heads", bundle]);
+        ensure(heads === expectedRevision + " " + RESULT_REF && await this.head() === expectedRevision, "Bundle does not match the recorded result");
+        await copyFile(bundle, target, constants.COPYFILE_EXCL);
+        return expectedRevision;
+      } finally {
+        await rm(temporary, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
+      }
+    });
   }
 
   createAttempt(taskId: string, attemptId: string, allowedPaths: readonly string[]): Promise<FactoryWorktree> {

@@ -290,15 +290,19 @@ export class FactorySqliteStore {
     });
   }
 
-  recoverInterrupted(runId: string, expectedSequence: number, timestamp = Date.now()): FactoryStoredRun {
+  recoverInterrupted(runId: string, expectedSequence: number, timestamp = Date.now(), ownerConfirmed = false): FactoryStoredRun {
     return this.transaction(() => {
       const journal = this.checkedJournal(runId, expectedSequence);
       this.ensureNoIntegration(runId);
       const phase = journal.snapshot().phase;
       if (phase === "running" || phase === "paused") {
-        this.appendRecord(runId, journal, { type: "run.recovered" }, timestamp);
+        this.appendRecord(runId, journal, { type: "run.recovered", ...(ownerConfirmed ? { preserveCandidates: true as const } : {}) }, timestamp);
       }
       this.db.prepare("UPDATE token_reservations SET state = 'uncertain' WHERE run_id = ? AND state = 'open'").run(runId);
+      if (ownerConfirmed) {
+        ensure(!journal.snapshot().tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status)), "Active attempts remain after recovery");
+        this.db.prepare("UPDATE token_reservations SET state = 'settled', actual = reserved, estimated = 1 WHERE run_id = ? AND state = 'uncertain'").run(runId);
+      }
       return this.readRun(runId);
     });
   }

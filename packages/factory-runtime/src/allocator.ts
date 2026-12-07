@@ -1,6 +1,6 @@
 import type { ModelDescriptor } from "@kripl/core";
-import type { RoleName } from "./types.js";
-import { ROLE_NAMES } from "./types.js";
+import type { RoleName } from "./types.ts";
+import { ROLE_NAMES } from "./types.ts";
 
 export class CapacityAllocatorError extends Error {
   constructor(message: string) {

@@ -4,7 +4,7 @@ import { mkdir, rm, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 
-import type { EvidenceRecord } from "./types.js";
+import type { EvidenceRecord } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 

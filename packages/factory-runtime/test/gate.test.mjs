@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-import { GateError, GateRunner } from "../dist/index.js";
+import { GateError, GateRunner } from "../src/gate.ts";
 
 const execFileAsync = promisify(execFile);
 

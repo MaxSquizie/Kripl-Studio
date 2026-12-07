@@ -113,6 +113,7 @@ creation, in the `app.whenReady()` bootstrap in `apps/desktop/src/main/index.ts`
   registerFactoryStartupRecovery((outcome) => {
     if (outcome.error !== null) {
       diagMain(`factory startup recovery failed: ${outcome.error}`);
+      return;
     }
     diagMain(
       `factory startup recovery settled recovered=${outcome.recoveredRuns.length} blocked=${outcome.blockedRuns.length}`
@@ -185,3 +186,46 @@ ACCEPT. Both prior findings are resolved:
 
 Limitations acknowledged: this is source-level evidence, not a manual runtime proof;
 the manual acceptance criterion of task-7r3-evidence-v1 remains manual.
+
+## Completion adjudication (task-7r3-final-v1)
+
+Independent re-verification against the committed tree at revision 8c3b8f00 confirmed every
+citation above except one: the `registerFactoryStartupRecovery` observer citation above had
+omitted the committed `return;` after the error `diagMain` line; it is corrected here. All
+other cited fragments in `lifecycle.ts`, `factory-host-service.ts`, `execution-control.ts`
+and `index.ts` match the committed sources verbatim.
+
+Verification results:
+
+- (a) Startup recovery runs at application startup: `app.whenReady()` in `index.ts`
+  registers the recovery observer and calls `startFactoryHostLifecycle`, which constructs
+  `FactoryHostService`; the constructor starts `runStartupRecovery()` automatically, and
+  every public service operation awaits `ensureStartupReconciled()` before proceeding.
+- (b) The interrupted-run precondition of `runStartupRecovery` is reachable end-to-end:
+  `app.on("before-quit")` invokes `markNonFinishedRunsInterrupted`, which persists
+  `interrupted = 1` for non-draft, non-interrupted, non-finished runs; the next startup scan
+  reports them and `recoverRun` confirms termination, inspects attempt worktrees against
+  `git worktree list --porcelain`, reconciles pending integration intents against the
+  observed result ref, and clears the flag only when there are no blockers. Uncertain
+  reservations and unreconciled integration intents additionally refuse new work in
+  `FactorySqliteStore.reserveTokens`.
+- (c) Pause/stop/cancel remain execution-ID fenced: `FactoryHostService.control` requires
+  the active execution ref to match; `FactoryExecutionController.requireRecord` rejects any
+  ref whose `executionId` differs from the active execution; with live attempts the request
+  becomes `pendingControl` and is applied in `endAttempt` only after attempts reach zero and
+  termination is confirmed; an unconfirmed or timed-out termination quarantines the run and
+  retains the execution lock. Termination goes through `FactoryTurnFencing.terminate`, which
+  aborts live fenced turns and awaits their settlement.
+
+Decision: ACCEPT (source-level adjudication). The manual proof criterion
+`task-7r-recovery-c1` remains manual and is not claimed by this record.
+
+Limitations acknowledged:
+
+- Descendant-process containment behind a confirmed termination is delegated to the Pi
+  agent host; process-tree isolation for descendants is documented as pending in
+  FACTORY_ARCHITECTURE.md and is not re-verified here.
+- The committed tree at this revision exposes no factory execution IPC channels in
+  `index.ts`/`preload`; `FactoryHostService` commands (including fenced pause/stop) are
+  reachable only through the main-process service API, not from the renderer. This is
+  outside the scope of this adjudication and is flagged for the host integrator.

@@ -4,6 +4,7 @@ export type AfactoryRequest = AfactoryTarget & {
   action: AfactoryAction;
   goal?: string;
   acceptance?: string[];
+  structuredAcceptance?: boolean;
   planId?: string;
   previousTaskId?: string;
   branch?: string;

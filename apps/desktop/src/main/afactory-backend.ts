@@ -38,7 +38,10 @@ export function parseAfactoryRequest(value: unknown): AfactoryRequest {
   if (action === "plan") {
     const goal = text(input.goal, 65536);
     ensure(Array.isArray(input.acceptance) && input.acceptance.length > 0 && input.acceptance.length <= 32, "Supply one to 32 acceptance criteria");
-    return { ...target, action, goal, acceptance: input.acceptance.map(item => text(item, 4096)) };
+    ensure(input.structuredAcceptance === undefined || typeof input.structuredAcceptance === "boolean", "Invalid structured acceptance option");
+    const acceptance = input.acceptance.map(item => text(item, 4096));
+    ensure(input.structuredAcceptance || goal.length + acceptance.join("\n").length + acceptance.length * 16 + 32 <= 65536, "Objective and criteria exceed the native goal limit");
+    return { ...target, action, goal, acceptance, structuredAcceptance: input.structuredAcceptance === true };
   }
   if (action === "run") return { ...target, action, planId: text(input.planId, 256) };
   if (action === "continue") {
@@ -126,7 +129,9 @@ export class AfactoryBackend {
         const folder = await mkdtemp(join(this.root, "request-"));
         try {
           const taskFile = join(folder, "task.json");
-          await writeFile(taskFile, JSON.stringify({ schema: "af.task-file/1", task_id: request.taskId, kind: "implement", goal: request.goal, acceptance: request.acceptance!.map((item, index) => ({ id: "criterion-" + (index + 1), text: item })) }), { flag: "wx", mode: 0o600 });
+          const acceptance = request.acceptance!.map((item, index) => ({ id: "criterion-" + (index + 1), text: item }));
+          const goal = request.structuredAcceptance ? request.goal : request.goal + "\n\nAcceptance criteria:\n" + acceptance.map(item => item.id + ": " + item.text).join("\n");
+          await writeFile(taskFile, JSON.stringify({ schema: "af.task-file/1", task_id: request.taskId, kind: "implement", goal, ...(request.structuredAcceptance ? { acceptance } : {}) }), { flag: "wx", mode: 0o600 });
           const converted = await this.invoke(request.distribution, "/usr/bin/wslpath", ["-a", "-u", taskFile]);
           ensure(converted.code === 0, "Could not map the task file into WSL: " + converted.stderr);
           const linuxFile = path(converted.stdout.trim());

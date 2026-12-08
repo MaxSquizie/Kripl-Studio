@@ -12,6 +12,7 @@ export function AfactoryWorkspace({ active, onBack }: { active: boolean; onBack(
   const [target, setTarget] = useState(initial);
   const [goal, setGoal] = useState("");
   const [acceptance, setAcceptance] = useState("");
+  const [structuredAcceptance, setStructuredAcceptance] = useState(false);
   const [branch, setBranch] = useState("");
   const [worktree, setWorktree] = useState("");
   const [previousTaskId, setPreviousTaskId] = useState("");
@@ -47,7 +48,7 @@ export function AfactoryWorkspace({ active, onBack }: { active: boolean; onBack(
     setBusy(action); setError("");
     if (action === "plan" || action === "inspect" || action === "continue") setPlanId("");
     try {
-      const value = await window.kripl.afactory({ ...target, action, ...(action === "plan" ? { goal, acceptance: acceptance.split("\n").map(item => item.trim()).filter(Boolean) } : {}), ...(action === "run" ? { planId } : {}), ...(action === "deliver" ? { branch, worktree } : {}), ...(action === "continue" ? { previousTaskId } : {}) });
+      const value = await window.kripl.afactory({ ...target, action, ...(action === "plan" ? { goal, acceptance: acceptance.split("\n").map(item => item.trim()).filter(Boolean), structuredAcceptance } : {}), ...(action === "run" ? { planId } : {}), ...(action === "deliver" ? { branch, worktree } : {}), ...(action === "continue" ? { previousTaskId } : {}) });
       setResponse(value);
       if (["plan", "inspect", "continue"].includes(action) && value.exitCode === 0 && value.document?.schema === "af/task-inspection@25" && typeof value.document.plan_id === "string") setPlanId(value.document.plan_id);
       if (action === "status") setStatus(value);
@@ -66,6 +67,7 @@ export function AfactoryWorkspace({ active, onBack }: { active: boolean; onBack(
       <label>Task ID<input value={target.taskId} disabled={!!busy} onChange={event => update("taskId", event.target.value)}/></label>
       <label>Objective<textarea rows={5} value={goal} disabled={!!busy} onChange={event => { setGoal(event.target.value); setPlanId(""); }}/></label>
       <label>Acceptance criteria (one per line)<textarea rows={4} value={acceptance} disabled={!!busy} onChange={event => { setAcceptance(event.target.value); setPlanId(""); }}/></label>
+      <label className="factory-worker-checkbox"><input type="checkbox" checked={structuredAcceptance} disabled={!!busy} onChange={event => { setStructuredAcceptance(event.target.checked); setPlanId(""); }}/>Structured native acceptance (only for pipelines with acceptance input)</label>
     </div>
     <div className="factory-actions">
       <button disabled={!enabled || !!busy} onClick={() => void act("doctor")}>Doctor</button>

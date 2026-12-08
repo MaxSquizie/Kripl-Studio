@@ -33,7 +33,7 @@ test("native adapter captures an exact task and only executes the confirmed plan
   await assert.rejects(backend.execute({ ...target, action: "run", planId: "unseen" }), /Capture/);
   const plan = await backend.execute({ ...target, action: "plan", goal: "implement; echo not a shell", acceptance: ["pass tests"] });
   assert.equal(plan.document.plan_id, "plan-123");
-  assert.deepEqual(captured, { schema: "af.task-file/1", task_id: "test-task", kind: "implement", goal: "implement; echo not a shell", acceptance: [{ id: "criterion-1", text: "pass tests" }] });
+  assert.deepEqual(captured, { schema: "af.task-file/1", task_id: "test-task", kind: "implement", goal: "implement; echo not a shell\n\nAcceptance criteria:\ncriterion-1: pass tests" });
   await assert.rejects(backend.execute({ ...target, action: "run", planId: "wrong" }), /Capture/);
   const run = await backend.execute({ ...target, action: "run", planId: "plan-123" });
   assert.equal(run.exitCode, 5);

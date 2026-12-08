@@ -1,0 +1,69 @@
+name: Afactory native smoke
+
+on:
+  pull_request:
+    paths:
+      - 'apps/desktop/src/main/afactory-backend.ts'
+      - 'apps/desktop/src/shared/afactory.ts'
+      - 'scripts/install-afactory-wsl.sh'
+      - '.github/workflows/afactory-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Fetch pinned upstream
+        uses: actions/checkout@v4
+        with:
+          repository: PakhomovAlexander/afactory
+          ref: 59d0705017e02ab21e3af065abc0d199acd47f4e
+          persist-credentials: false
+      - name: Build native CLI
+        run: cargo install --path crates/af --locked --root "$RUNNER_TEMP/af-install"
+      - name: Native plan, execution, report and delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          af="$RUNNER_TEMP/af-install/bin/af"
+          cd "$RUNNER_TEMP"
+          "$af" catalog init --profile software --destination af-demo
+          mkdir af-requests
+          mv af-demo/implementation-*.json af-demo/review-*.json af-requests/
+          if test -f af-demo/planning.json; then mv af-demo/planning.json af-requests/; fi
+          git -C af-demo init
+          git -C af-demo config user.name "Kripl CI"
+          git -C af-demo config user.email "ci@example.invalid"
+          git -C af-demo add .
+          git -C af-demo commit -m "Trusted starter"
+          task="$RUNNER_TEMP/af-requests/implementation-small.json"
+          id="$(jq -er .task_id "$task")"
+          repo="$RUNNER_TEMP/af-demo"
+          "$af" task plan --file "$task" --repo "$repo" --json > plan.json
+          plan="$(jq -er 'select(.schema == "af/task-inspection@25") | .plan_id' plan.json)"
+          "$af" task show "$id" --repo "$repo" --json > inspect.json
+          test "$(jq -er .plan_id inspect.json)" = "$plan"
+          "$af" task run "$id" --confirm-plan "$plan" --repo "$repo" --json > run.json
+          jq -e '.state.outcome == "verified"' run.json
+          "$af" task status "$id" --repo "$repo" --json > status.json
+          "$af" task report "$id" --repo "$repo" --json > report.json
+          "$af" task deliver "$id" --branch "af/$id" --worktree "$RUNNER_TEMP/af-delivered" --confirm "$id" --repo "$repo" --json > delivery.json
+          test -d "$RUNNER_TEMP/af-delivered"
+          test -z "$(git -C "$repo" status --porcelain)"
+      - name: Upload native evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: afactory-native-evidence
+          path: |
+            ${{ runner.temp }}/plan.json
+            ${{ runner.temp }}/inspect.json
+            ${{ runner.temp }}/run.json
+            ${{ runner.temp }}/status.json
+            ${{ runner.temp }}/report.json
+            ${{ runner.temp }}/delivery.json
+          if-no-files-found: warn

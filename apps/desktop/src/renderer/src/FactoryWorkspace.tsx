@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExplorerHeader } from "./ExplorerHeader";
 import { DiffContent } from "./WorkspaceContent";
 import { FactoryTaskEditor } from "./FactoryTaskEditor";
+import { AfactoryWorkspace } from "./AfactoryWorkspace";
 
 interface FactoryWorkspaceProps {
   active: boolean;
@@ -42,7 +43,15 @@ function Status({ value }: { value: string }) {
   return <span className={"factory-status status-" + value} title={value} aria-label={value}>{statusSymbols[value] ?? "○"}</span>;
 }
 
-export function FactoryWorkspace({ active, workspace, model, projects, onOpenSettings, onOpenWorkspace, onShowShortcuts }: FactoryWorkspaceProps) {
+export function FactoryWorkspace(props: FactoryWorkspaceProps) {
+  const [engine, setEngine] = useState<"native" | "afactory">("native");
+  return <>
+    <NativeFactoryWorkspace {...props} active={props.active && engine === "native"} onSwitchBackend={() => setEngine("afactory")}/>
+    <AfactoryWorkspace active={props.active && engine === "afactory"} onBack={() => setEngine("native")}/>
+  </>;
+}
+
+function NativeFactoryWorkspace({ active, workspace, model, projects, onOpenSettings, onOpenWorkspace, onShowShortcuts, onSwitchBackend }: FactoryWorkspaceProps & { onSwitchBackend(): void }) {
   const [runs, setRuns] = useState<FactoryRunSummary[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [view, setView] = useState<FactoryRunView | null>(null);
@@ -327,6 +336,7 @@ export function FactoryWorkspace({ active, workspace, model, projects, onOpenSet
     <div className="workspace factory-workspace" hidden={!active}>
       <aside className="sidebar factory-left">
         <ExplorerHeader workspace={workspace} onRefresh={() => void execute("Refreshing", async () => { await refreshList(); if (selectedRef.current) await loadRun(selectedRef.current); })} onOpenWorkspace={onOpenWorkspace} onOpenSettings={onOpenSettings} onShowShortcuts={onShowShortcuts} />
+        <button type="button" className="factory-row" onClick={onSwitchBackend}>Backend: Kripl · switch to Afactory</button>
         <section className="factory-section">
           <div className="factory-heading"><span>Agents</span><button className="icon-button" title="Add agent" disabled={!editableWorkers} onClick={() => workerEditor ? setWorkerEditor(null) : editWorker()}>+</button></div>
           <div className="factory-scroll">

@@ -16,6 +16,7 @@ interface ActionResult {
 declare global {
   interface Window {
     kripl: FactoryDesktopApi & {
+      afactory(request: import("../../shared/afactory").AfactoryRequest): Promise<import("../../shared/afactory").AfactoryResult>;
       getAppInfo(): Promise<{
         name: string;
         version: string;

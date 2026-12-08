@@ -210,6 +210,7 @@ export interface FactorySnapshot {
   criticRepairs?: number;
   criticFinalAttempts?: number;
   criticPlan?: FactoryCriticAudit;
+  criticPlanRelease?: { revision: string; planKey: string; reason: string };
   criticProduct?: FactoryCriticAudit;
   criticProductStale?: true;
   criticRequiredProbes?: FactoryCriticProbeRequest[];
@@ -230,6 +231,7 @@ export type FactoryEvent =
   | { type: "budget.changed"; previous: FactoryBudgetSettings; next: FactoryBudgetSettings }
   | { type: "critic.started"; stage: FactoryCriticStage }
   | { type: "critic.audited"; audit: FactoryCriticAudit }
+  | { type: "critic.plan-released"; revision: string; planKey: string; reason: string }
   | { type: "critic.probe-recorded"; revision: string; planKey: string; probe: FactoryCriticProbeEvidence }
   | { type: "critic.repair-started" }
   | { type: "critic.final-started" }

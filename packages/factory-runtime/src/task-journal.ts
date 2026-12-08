@@ -214,6 +214,11 @@ export function criticPlanKey(tasks: readonly FactoryTaskState[]): string {
   return createHash("sha256").update(JSON.stringify(tasks.map(task => task.definition))).digest("hex");
 }
 
+export function criticPlanAllowsDispatch(state: FactorySnapshot): boolean {
+  return Boolean(state.criticPlanRelease && state.autoConfirmRequests && state.autonomousAcceptance && state.definition.autonomy !== "strict-plan") ||
+    Boolean(state.criticPlan && state.criticPlan.planKey === criticPlanKey(state.tasks) && !factoryCriticBlocks(state.criticPlan));
+}
+
 function criticIdle(state: FactorySnapshot): boolean {
   return state.criticEnabled === true && ["draft", "running", "paused"].includes(state.phase) && !state.pendingPlanRevision && !state.tasks.some(task => ["running", "submitted", "review", "verified"].includes(task.status));
 }
@@ -351,6 +356,10 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
         delete state.criticFinalJudge;
       }
       delete state.criticDiagnostic;
+      return;
+    case "critic.plan-released":
+      ensure(criticIdle(state) && state.phase === "running" && state.autoConfirmRequests === true && state.autonomousAcceptance === true && state.definition.autonomy !== "strict-plan" && !state.criticPlanRelease && (state.criticAttempts?.plan ?? 0) > 0 && state.tasks.some(task => task.status !== "integrated") && revision(event.revision) && event.planKey === criticPlanKey(state.tasks) && nonempty(event.reason) && event.reason.length <= 2048, "Invalid advisory plan release");
+      state.criticPlanRelease = { revision: event.revision, planKey: event.planKey, reason: event.reason };
       return;
     case "critic.repair-started":
       ensure(criticIdle(state) && criticWindowAttempts(state, "repair") < CRITIC_REPAIR_LIMIT, "Critic repair limit reached");
@@ -490,7 +499,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
   }
   if (event.type === "task.started") {
     ensure(!state.pendingPlanRevision && state.phase === "running" && ready(task, state.tasks), "Task cannot be dispatched");
-    if (state.criticEnabled) ensure(state.criticPlan && state.criticPlan.planKey === criticPlanKey(state.tasks) && !factoryCriticBlocks(state.criticPlan), "Task plan requires Critic audit");
+    if (state.criticEnabled) ensure(criticPlanAllowsDispatch(state), "Task plan requires Critic audit");
     ensure(nonempty(event.attemptId) && nonempty(event.workerId) && !used.has(event.attemptId), "Invalid or reused attempt");
     ensure(!task.assignedWorkerId || task.assignedWorkerId === event.workerId, "Task assigned to another worker");
     task.attempts++;
@@ -639,7 +648,7 @@ export class FactoryTaskJournal {
 
   dispatchable(): FactoryTaskDefinition[] {
     if (this.state.phase !== "running" || this.state.pendingPlanRevision) return [];
-    if (this.state.criticEnabled && (!this.state.criticPlan || this.state.criticPlan.planKey !== criticPlanKey(this.state.tasks) || factoryCriticBlocks(this.state.criticPlan))) return [];
+    if (this.state.criticEnabled && !criticPlanAllowsDispatch(this.state)) return [];
     return structuredClone(this.state.tasks.filter(task => ready(task, this.state.tasks)).map(task => task.definition));
   }
 

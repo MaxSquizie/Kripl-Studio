@@ -151,8 +151,10 @@ async function fixture(t, options = {}) {
           } finally { activeWorkers--; }
           response = "Implemented " + id;
         } else if (launch.role === "critic") {
-          assert.equal(launch.access, "read-only");
-          if (message.includes("Critic experiment design")) response = JSON.stringify({ probes: (await readFile(join(path, "c.txt"), "utf8").catch(() => null)) ? [] : [{ checkId: "hostile-input", scenario: "Unexpected input must be handled", expectedExitCode: 0, input: "bad-input" }] });
+          assert.equal(launch.access, message.includes("Critic audit format repair") || (options.staged && message.includes("Critic plan audit")) ? "no-tools" : "read-only");
+          if (options.planFormatFailure && (message.includes("Critic plan audit") || message.includes("Critic audit format repair"))) response = "invalid JSON";
+          else if (options.planBlocking && message.includes("Critic plan audit")) response = JSON.stringify({ findings: [{ severity: "blocking", evidenceKind: "inspection", title: "Missing integration", evidence: "Plan omits boundary handling", reproduction: "Compare plan with workflow", impact: "Boundary input may fail" }], limitations: [] });
+          else if (message.includes("Critic experiment design")) response = JSON.stringify({ probes: (await readFile(join(path, "c.txt"), "utf8").catch(() => null)) ? [] : [{ checkId: "hostile-input", scenario: "Unexpected input must be handled", expectedExitCode: 0, input: "bad-input" }] });
           else response = JSON.stringify({ findings: [], limitations: [] });
         } else {
           assert.equal(activeWorkers, 0);
@@ -562,12 +564,12 @@ test("Critic prevents completion after a real failing input experiment, adds cor
   assert.equal(snapshot.criticProduct.probes[0].exitCode, 0);
   assert.equal(snapshot.criticProduct.probes[0].retest, true);
   assert.equal(snapshot.criticProduct.probes[0].input, "bad-input");
-  assert.equal(result.snapshot.budget.criticSpent, 60);
+  assert.equal(result.snapshot.budget.criticSpent, 50);
   assert.equal(snapshot.criticAttempts.product, 2);
   assert.equal(snapshot.criticRepairs, 1);
   assert.equal(snapshot.criticFinalJudge.verdict, "accept");
   assert.equal(snapshot.criticFinalJudge.revision, await f.workspace.resultRevision());
-  assert.equal(f.launches.filter(item => item.role === "critic").length, 6);
+  assert.equal(f.launches.filter(item => item.role === "critic").length, 5);
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
 });
 
@@ -682,4 +684,53 @@ test("repeated identical invalid recovery proposals stop spending without losing
   assert.match(result.reason, /Recovery stagnation/);
   assert.deepEqual(result.snapshot.snapshot.tasks[0], integrated);
   assert.equal(result.snapshot.snapshot.tasks.find(task => task.definition.id === "b").graphRecoveryFailures, 4);
+});
+
+
+test("autonomous plan review releases validated work after one remediation without looping or bypassing product verification", async t => {
+  const f = await fixture(t, { recover: true, critic: true, planBlocking: true, autonomy: "autonomous", totalTokens: 2000 });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed", result.reason);
+  const snapshot = result.snapshot.snapshot;
+  assert.equal(snapshot.criticAttempts.plan, 1);
+  assert.equal(snapshot.criticRepairs, 1);
+  assert.ok(snapshot.criticPlanRelease);
+  assert.equal(snapshot.criticPlan.findings[0].severity, "blocking");
+  assert.ok(snapshot.tasks.every(task => task.status === "integrated"));
+  assert.equal(snapshot.criticFinalJudge.verdict, "accept");
+  assert.equal(snapshot.criticProduct.probes[0]?.status ?? "none", "none");
+});
+
+test("malformed advisory plan audit gets a format-only repair then dispatches workers, without inventing a passing audit", async t => {
+  const f = await fixture(t, { recover: true, critic: true, planFormatFailure: true, autonomy: "autonomous", totalTokens: 2000 });
+  await f.coordinator.proposePlan();
+  const result = await f.coordinator.runUntilBlocked();
+  assert.equal(result.kind, "completed", result.reason);
+  assert.equal(result.snapshot.snapshot.criticAttempts.plan, 1);
+  assert.equal(result.snapshot.snapshot.criticPlan, undefined);
+  assert.match(result.snapshot.snapshot.criticPlanRelease.reason, /format correction failed/);
+  assert.ok(f.launches.some(item => item.role === "critic" && item.access === "no-tools"));
+  assert.equal(result.snapshot.snapshot.criticFinalJudge.verdict, "accept");
+});
+
+
+test("a previously exhausted Critic plan-repair window is resumable without replaying the expensive audit", async t => {
+  const f = await fixture(t, { recover: true, critic: true, autonomy: "autonomous", totalTokens: 2000 });
+  await f.coordinator.proposePlan();
+  const append = event => f.store.append("run", f.store.get("run").snapshot.sequence, event);
+  const { criticPlanKey } = await import("../dist/task-journal.js");
+  const key = criticPlanKey(f.store.get("run").snapshot.tasks);
+  append({ type: "critic.started", stage: "plan" });
+  append({ type: "critic.audited", audit: { stage: "plan", revision: await f.workspace.resultRevision(), planKey: key, findings: [{ severity: "blocking", evidenceKind: "inspection", title: "Outstanding plan risk", evidence: "Existing plan audit", reproduction: "Inspect boundary", impact: "Possible defect" }], limitations: [], probes: [] } });
+  for (let n = 0; n < 4; n++) append({ type: "critic.repair-started" });
+  append({ type: "critic.diagnostic", reason: "Invalid JSON object: Bad control character" });
+  const result = await f.coordinator.step();
+  assert.equal(result.kind, "progress", result.reason);
+  assert.match(result.snapshot.snapshot.criticPlanRelease.reason, /Invalid JSON object/);
+  assert.equal(result.snapshot.snapshot.criticAttempts.plan, 1);
+  assert.equal(result.snapshot.snapshot.criticRepairs, 4);
+  assert.equal(f.launches.filter(item => item.role === "critic").length, 0);
+  assert.equal((await f.coordinator.step()).kind, "progress");
+  assert.ok(f.store.get("run").snapshot.tasks.some(task => task.status === "integrated"));
 });

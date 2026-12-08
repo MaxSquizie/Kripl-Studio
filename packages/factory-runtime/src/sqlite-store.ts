@@ -204,6 +204,8 @@ export class FactorySqliteStore {
         ...(snapshot.criticProduct?.findings ?? []).map(item => item.severity + ": " + item.title + " — " + item.evidence),
         ...(snapshot.criticFinalJudge?.findings ?? []).map(item => "Judge: " + item),
         ...(snapshot.criticDiagnostic ? ["Critic diagnostic: " + snapshot.criticDiagnostic] : []),
+        ...(snapshot.criticPlanRelease ? ["Plan review release: " + snapshot.criticPlanRelease.reason] : []),
+        ...(snapshot.criticPlan?.findings ?? []).map(item => "Plan finding (" + item.severity + ", not a verified product defect): " + item.title + " — " + item.evidence),
         "",
         "## Tasks",
         ...tasks.flatMap(task => [
@@ -368,8 +370,8 @@ export class FactorySqliteStore {
         const budget = this.readBudget(runId);
         ensure(budget.reserved === 0 && budget.uncertain === 0, "Unsettled token reservations");
       }
-      if (event.type === "critic.audited" || event.type === "critic.final-judged" || event.type === "critic.probe-recorded") {
-        const revision = event.type === "critic.audited" ? event.audit.revision : event.type === "critic.probe-recorded" ? event.revision : event.evidence.revision;
+      if (event.type === "critic.audited" || event.type === "critic.final-judged" || event.type === "critic.probe-recorded" || event.type === "critic.plan-released") {
+        const revision = event.type === "critic.audited" ? event.audit.revision : event.type === "critic.probe-recorded" || event.type === "critic.plan-released" ? event.revision : event.evidence.revision;
         ensure(revision === this.resultHead(journal), "Critic or Judge evidence is stale");
         ensure(this.readBudget(runId).reserved === 0, "Unsettled token reservations");
       }

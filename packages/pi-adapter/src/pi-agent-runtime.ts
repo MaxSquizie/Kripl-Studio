@@ -237,7 +237,7 @@ export class PiAgentRuntime implements AgentRuntime {
 
     return {
       ...info,
-      messages: normalizePiSessionMessages(messagesData.messages)
+      messages: normalizePiSessionMessages(messagesData.messages, Boolean(this.options.factoryAccess))
     };
   }
 

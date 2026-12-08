@@ -4,17 +4,19 @@ type JsonRecord = Record<string, unknown>;
 
 const MAX_MESSAGE_TEXT = 20_000;
 const MAX_MESSAGES = 500;
+const MAX_FACTORY_RESPONSE = 512 * 1024;
 
 function isRecord(value: unknown): value is JsonRecord {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function truncateText(value: string): string {
+function truncateText(value: string, factoryResponse = false): string {
+  if (factoryResponse) return value.length <= MAX_FACTORY_RESPONSE ? value : value.slice(0, MAX_FACTORY_RESPONSE + 1);
   return value.length <= MAX_MESSAGE_TEXT ? value : value.slice(0, MAX_MESSAGE_TEXT) + "\n…";
 }
 
-function textFromContent(content: unknown): string {
-  if (typeof content === "string") return truncateText(content);
+function textFromContent(content: unknown, factoryResponse = false): string {
+  if (typeof content === "string") return truncateText(content, factoryResponse);
   if (!Array.isArray(content)) return "";
 
   const parts: string[] = [];
@@ -24,19 +26,20 @@ function textFromContent(content: unknown): string {
       parts.push(block.text);
     }
   }
-  return truncateText(parts.join("\n"));
+  return truncateText(parts.join("\n"), factoryResponse);
 }
 
 function finiteTimestamp(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-export function normalizePiSessionMessages(messages: unknown): AgentSessionMessage[] {
+export function normalizePiSessionMessages(messages: unknown, preserveFactoryResponse = false): AgentSessionMessage[] {
   if (!Array.isArray(messages)) return [];
 
   const normalized: AgentSessionMessage[] = [];
 
-  for (const value of messages) {
+  const lastAssistant = preserveFactoryResponse ? messages.findLastIndex(value => isRecord(value) && value.role === "assistant") : -1;
+  for (const [index, value] of messages.entries()) {
     if (!isRecord(value) || typeof value.role !== "string") continue;
     const timestamp = finiteTimestamp(value.timestamp);
 
@@ -53,7 +56,7 @@ export function normalizePiSessionMessages(messages: unknown): AgentSessionMessa
     }
 
     if (value.role === "assistant") {
-      const text = textFromContent(value.content);
+      const text = textFromContent(value.content, index === lastAssistant);
       if (text) {
         normalized.push({
           role: "assistant",

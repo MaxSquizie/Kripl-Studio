@@ -199,3 +199,17 @@ test("resumed transcript is bounded and truncates oversized text", () => {
   assert.ok(messages.at(-1).text.length < 21_000);
   assert.match(messages.at(-1).text, /…$/);
 });
+
+
+test("factory preserves complete final structured response while ordinary transcript previews remain bounded", () => {
+  const response = JSON.stringify({ tasks: [{ instruction: "x".repeat(24000) }] });
+  const raw = [{ role: "user", content: "q".repeat(30000) }, { role: "assistant", content: "old".repeat(10000) }, { role: "assistant", content: [{ type: "text", text: response }] }];
+  assert.ok(normalizePiSessionMessages(raw).at(-1).text.endsWith("…"));
+  const messages = normalizePiSessionMessages(raw, true);
+  assert.equal(messages.at(-1).text, response);
+  assert.deepEqual(JSON.parse(messages.at(-1).text), JSON.parse(response));
+  assert.ok(messages[0].text.endsWith("…"));
+  assert.ok(messages[1].text.endsWith("…"));
+  const oversized = normalizePiSessionMessages([{ role: "assistant", content: "x".repeat(600000) }], true).at(-1).text;
+  assert.equal(oversized.length, 512 * 1024 + 1);
+});

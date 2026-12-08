@@ -13,6 +13,7 @@ import type {
   Unsubscribe
 } from "@kripl/core";
 import { DEFAULT_PERMISSION_POLICY } from "@kripl/permissions";
+import { writePiFactoryGate, type PiFactoryAccess } from "./pi-factory-gate.js";
 import { normalizePiEvent } from "./pi-event-normalizer.js";
 import {
   KRIPL_PI_PROVIDER,
@@ -39,6 +40,7 @@ export interface PiAgentRuntimeOptions {
   networkMode?: NetworkMode;
   permissionPolicy?: PermissionPolicy;
   toolBridge?: ToolBridgeConnection;
+  factoryAccess?: PiFactoryAccess;
 }
 
 function responseError(response: JsonRecord): string | undefined {
@@ -71,32 +73,45 @@ export class PiAgentRuntime implements AgentRuntime {
   private readonly rpc = new PiRpcProcess();
   private readonly listeners = new Set<AgentEventListener>();
   private unsubscribeRpc: Unsubscribe | undefined;
+  private factoryDisposed = false;
 
   constructor(private readonly options: PiAgentRuntimeOptions) {}
 
   async start(options: AgentStartOptions): Promise<void> {
+    if (this.factoryDisposed || (this.options.factoryAccess && options.sessionPath)) throw new Error("Factory requires a fresh runtime.");
     this.emit({ type: "agent.status", status: "starting" });
 
     try {
-      const networkMode = this.options.networkMode ?? "online";
+      const factoryAccess = this.options.factoryAccess;
+      const networkMode = factoryAccess ? "offline" : this.options.networkMode ?? "online";
+      const policy = this.options.permissionPolicy ?? DEFAULT_PERMISSION_POLICY;
       await Promise.all([
         writePiLocalModelConfig(this.options.agentDir, this.options.localModel),
         writePiLocalCompatibility(this.options.agentDir),
-        writePiPermissionGate(
-          this.options.agentDir,
-          this.options.permissionPolicy ?? DEFAULT_PERMISSION_POLICY
-        ),
         writePiModelTuning(
           this.options.agentDir,
           this.options.modelSystemPrompt ? { systemPrompt: this.options.modelSystemPrompt } : {}
         ),
-        writePiWebTools(this.options.agentDir, networkMode),
-        writePiBrowserTools(this.options.agentDir),
-        writePiTextToolBridge(this.options.agentDir)
+        ...(factoryAccess
+          ? [writePiFactoryGate(this.options.agentDir, factoryAccess, policy)]
+          : [writePiPermissionGate(this.options.agentDir, policy),
+             writePiWebTools(this.options.agentDir, networkMode),
+             writePiBrowserTools(this.options.agentDir),
+             writePiTextToolBridge(this.options.agentDir)])
       ]);
+      if (this.factoryDisposed) throw new Error("Factory runtime was disposed during startup.");
 
       this.unsubscribeRpc = this.rpc.subscribe((event) => {
         this.emit({ type: "agent.raw", source: "pi", payload: event });
+        if (factoryAccess && event.type === "message_end" && event.message && typeof event.message === "object") {
+          const message = event.message as JsonRecord;
+          if (message.role === "assistant") {
+            if (!message.usage) this.emit({ type: "agent.usage" });
+            if (message.stopReason === "error" || message.stopReason === "aborted") {
+              this.emit({ type: "agent.status", status: "error", message: "Factory model turn did not complete." });
+            }
+          }
+        }
         for (const normalized of normalizePiEvent(event)) {
           this.emit(normalized);
         }
@@ -107,8 +122,8 @@ export class PiAgentRuntime implements AgentRuntime {
         localModelServer: this.options.localModel.server ?? "lm-studio",
         ...(this.options.localModel.apiKey ? { localModelApiKey: this.options.localModel.apiKey } : {}),
         ...(this.options.sessionDir ? { sessionDir: this.options.sessionDir } : {}),
-        ...(this.options.networkMode ? { networkMode: this.options.networkMode } : {}),
-        ...(this.options.toolBridge ? { toolBridge: this.options.toolBridge } : {})
+        ...(factoryAccess ? { factoryAccess: factoryAccess.access, networkMode: "offline" as const } : this.options.networkMode ? { networkMode: this.options.networkMode } : {}),
+        ...(!factoryAccess && this.options.toolBridge ? { toolBridge: this.options.toolBridge } : {})
       };
 
       this.rpc.start(options.workspacePath, rpcOptions);
@@ -222,7 +237,7 @@ export class PiAgentRuntime implements AgentRuntime {
 
     return {
       ...info,
-      messages: normalizePiSessionMessages(messagesData.messages)
+      messages: normalizePiSessionMessages(messagesData.messages, Boolean(this.options.factoryAccess))
     };
   }
 
@@ -232,6 +247,7 @@ export class PiAgentRuntime implements AgentRuntime {
   }
 
   async dispose(): Promise<void> {
+    if (this.options.factoryAccess) this.factoryDisposed = true;
     this.unsubscribeRpc?.();
     this.unsubscribeRpc = undefined;
     await this.rpc.dispose();

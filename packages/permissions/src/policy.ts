@@ -107,3 +107,13 @@ export function parsePermissionPolicy(value: unknown): PermissionPolicy {
 
   return { version: 1, rules };
 }
+
+export function factoryPermissionPolicy(policy: PermissionPolicy, autoConfirm: boolean): PermissionPolicy {
+  const effective = effectivePermissionPolicy(policy, "offline");
+  if (autoConfirm === true) {
+    for (const scope of ["filesystem.read.workspace", "filesystem.write.workspace"] as const) {
+      if (resolvePermissionEffect(effective, scope) === "ask") effective.rules[scope] = "allow";
+    }
+  }
+  return effective;
+}

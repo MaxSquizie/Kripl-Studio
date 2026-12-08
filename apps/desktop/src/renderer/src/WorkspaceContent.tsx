@@ -83,7 +83,7 @@ function selectedLineRange(text: string, start: number, end: number): { start: n
   return { start: lineStart, end: lineEnd };
 }
 
-function DiffContent({ patch }: { patch: string }) {
+export function DiffContent({ patch }: { patch: string }) {
   return (
     <pre className="code-view diff-view">
       {patch.split("\n").map((line, index) => {
@@ -473,12 +473,11 @@ export const WorkspaceContent = memo(function WorkspaceContent({
 
   return (
     <>
-      <div className="agent-header workspace-view-header">
+      <div className="workspace-view-header">
         <div className="workspace-view-title">
           <span className="eyebrow">{view.type === "file" ? "Editor" : "Git diff"}</span>
-          <h1>{path}</h1>
+          <h1 title={path}>{path}</h1>
         </div>
-        <span className="engine-label">{view.type === "file" ? "workspace file" : "review"}</span>
       </div>
 
       <div className="workspace-content">

@@ -5,6 +5,7 @@ import {
   DEFAULT_PERMISSION_POLICY,
   decidePermission,
   effectivePermissionPolicy,
+  factoryPermissionPolicy,
   parsePermissionPolicy,
   resolvePermissionEffect
 } from "../dist/index.js";
@@ -104,4 +105,22 @@ test("policy parser rejects unknown scopes", () => {
     () => parsePermissionPolicy({ version: 1, rules: { "network.telepathy": "allow" } }),
     /Unknown permission scope/
   );
+});
+
+test("factory auto-confirm only changes workspace asks and never overrides explicit denials", () => {
+  const base = { version: 1, rules: {
+    "filesystem.read.workspace": "ask", "filesystem.write.workspace": "deny",
+    "filesystem.write.outside": "ask", "filesystem.write.sensitive": "ask",
+    "shell.safe": "ask", "network.read": "allow", "tool.unknown": "ask"
+  } };
+  const manual = factoryPermissionPolicy(base, false);
+  const automatic = factoryPermissionPolicy(base, true);
+  assert.equal(manual.rules["filesystem.read.workspace"], "ask");
+  assert.equal(automatic.rules["filesystem.read.workspace"], "allow");
+  assert.equal(automatic.rules["filesystem.write.workspace"], "deny");
+  for (const scope of ["filesystem.write.outside", "filesystem.write.sensitive", "shell.safe", "tool.unknown"]) assert.equal(automatic.rules[scope], "ask");
+  assert.equal(automatic.rules["network.read"], "deny");
+  assert.equal(base.rules["filesystem.read.workspace"], "ask");
+  assert.equal(base.rules["network.read"], "allow");
+  assert.equal(factoryPermissionPolicy({ version: 1, rules: {} }, true).rules["filesystem.write.workspace"], "allow");
 });

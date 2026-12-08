@@ -10,3 +10,5 @@ export * from "./pi-permission-gate.js";
 export * from "./pi-web-tools.js";
 export * from "./pi-text-tools.js";
 export * from "./rpc-process.js";
+export * from "./pi-factory-host.js";
+export * from "./pi-factory-gate.js";

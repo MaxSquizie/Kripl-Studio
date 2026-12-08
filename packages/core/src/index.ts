@@ -11,3 +11,4 @@ export * from "./model-provider.js";
 export * from "./network-policy.js";
 export * from "./permissions.js";
 export * from "./workspace-runtime.js";
+export * from "./factory-runtime.js";

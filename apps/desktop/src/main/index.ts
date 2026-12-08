@@ -22,6 +22,7 @@ import { LocalModelCredentialStore, localModelConnectionKey, parseLocalModelConn
 import { generateLocalSessionTitle as generateSessionTitle, resolveLocalModel, type ConnectedLocalModel } from "./local-model-requests.js";
 import { AgentOperationQueue } from "./agent-operation-queue.js";
 import { FactoryDesktopService } from "./factory-ipc.js";
+import { AfactoryBackend, wslCommand } from "./afactory-backend.js";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 
@@ -1131,6 +1132,18 @@ function registerWindowControls(window: BrowserWindow): void {
 }
 
 function registerIpc(): void {
+  const afactory = new AfactoryBackend(join(app.getPath("userData"), "afactory-requests"), wslCommand, async (title, detail) => {
+    const result = await dialog.showMessageBox({ type: "warning", title, message: title, detail, buttons: ["Cancel", "Confirm"], defaultId: 0, cancelId: 0, noLink: true });
+    return result.response === 1;
+  }, operation => withFactoryInference(async () => {
+    try { return await operation(); }
+    catch (error) { factoryInferenceQuarantined = true; throw error; }
+  }, true));
+  ipcMain.handle("kripl:afactory", async (_event, request: unknown) => {
+    const action = request && typeof request === "object" ? (request as { action?: unknown }).action : undefined;
+    if (requireDesktopStateStore().snapshot().runtime.networkMode !== "online" && action !== "cancel" && action !== "status" && action !== "report") throw new Error("Afactory is an external backend and cannot enforce restricted/offline network mode. Use the native engine in these modes.");
+    return afactory.execute(request);
+  });
   ipcMain.handle(IPC.factoryList, async () => (await requireFactoryService()).list());
   ipcMain.handle(IPC.factoryGet, async (_event, id: unknown) => (await requireFactoryService()).get(id));
   ipcMain.handle(IPC.factoryBase, async (_event, path: unknown) => (await requireFactoryService()).baseRevision(path));

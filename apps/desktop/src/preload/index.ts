@@ -105,6 +105,7 @@ const factoryApi: FactoryDesktopApi = {
 
 const api = {
   ...factoryApi,
+  afactory: (request: import("../shared/afactory.js").AfactoryRequest): Promise<import("../shared/afactory.js").AfactoryResult> => ipcRenderer.invoke("kripl:afactory", request),
   getAppInfo: () =>
     ipcRenderer.invoke(IPC.appInfo) as Promise<{
       name: string;

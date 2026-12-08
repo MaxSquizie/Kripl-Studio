@@ -215,7 +215,7 @@ export function criticPlanKey(tasks: readonly FactoryTaskState[]): string {
 }
 
 export function criticPlanAllowsDispatch(state: FactorySnapshot): boolean {
-  return Boolean(state.criticPlanRelease && state.autoConfirmRequests && state.autonomousAcceptance && state.definition.autonomy !== "strict-plan") ||
+  return Boolean(state.criticPlanRelease) ||
     Boolean(state.criticPlan && state.criticPlan.planKey === criticPlanKey(state.tasks) && !factoryCriticBlocks(state.criticPlan));
 }
 
@@ -358,7 +358,7 @@ function reduce(state: FactorySnapshot, event: FactoryEvent, used: ReadonlySet<s
       delete state.criticDiagnostic;
       return;
     case "critic.plan-released":
-      ensure(criticIdle(state) && state.phase === "running" && state.autoConfirmRequests === true && state.autonomousAcceptance === true && state.definition.autonomy !== "strict-plan" && !state.criticPlanRelease && (state.criticAttempts?.plan ?? 0) > 0 && state.tasks.some(task => task.status !== "integrated") && revision(event.revision) && event.planKey === criticPlanKey(state.tasks) && nonempty(event.reason) && event.reason.length <= 2048, "Invalid advisory plan release");
+      ensure(criticIdle(state) && state.phase === "running" && !state.criticPlanRelease && ((state.criticAttempts?.plan ?? 0) > 0 || nonempty(state.criticDiagnostic ?? "")) && state.tasks.some(task => task.status !== "integrated") && revision(event.revision) && event.planKey === criticPlanKey(state.tasks) && nonempty(event.reason) && event.reason.length <= 2048, "Invalid advisory plan release");
       state.criticPlanRelease = { revision: event.revision, planKey: event.planKey, reason: event.reason };
       return;
     case "critic.repair-started":

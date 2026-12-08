@@ -189,6 +189,13 @@ export function parseFactoryPlan(text: string, definition: FactoryDefinition, ap
   return tasks;
 }
 
+export function parsePlanCriticDisposition(text: string): string | undefined {
+  const root = parse(text);
+  if (!Object.hasOwn(root, "disposition")) return undefined;
+  fields(root, ["disposition"]);
+  return string(root.disposition, 1800);
+}
+
 export function parseFactoryRevision(text: string, current: FactorySnapshot, approvedCheckIds: readonly string[]): Omit<FactoryPlanRevision, "request"> {
   const root = parse(text);
   fields(root, Object.hasOwn(root, "replacement") ? ["tasks", "replacement"] : ["tasks"]);

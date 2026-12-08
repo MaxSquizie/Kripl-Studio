@@ -88,7 +88,9 @@ async function fixture(t, options = {}) {
         if (launch.role === "director") {
           directorCalls++;
           directorPrompts.push(message);
-          if (options.critic && message.includes("Resolve material Critic findings")) {
+          if (options.planDisposition && message.includes("Resolve material Critic findings") && message.includes('"stage":"plan"')) {
+            response = JSON.stringify({ disposition: "The planned workflow covers the risk; final experiments will verify the remaining uncertainty." });
+          } else if (options.critic && message.includes("Resolve material Critic findings")) {
             response = JSON.stringify({ tasks: [{ id: "c", title: "Handle boundary input", instruction: "Create c.txt for boundary handling", dependencies: ["a", "b"], allowedPaths: ["c.txt"], criteria: [{ id: "c", description: "Boundary handling", proof: { kind: "check", checkId: "c" } }], maxAttempts: 2 }] });
           } else if (options.decompose && message.includes("Recover this exhausted task")) {
             if (invalidRecoveries < (options.invalidRecoveries ?? 0)) {
@@ -731,6 +733,34 @@ test("a previously exhausted Critic plan-repair window is resumable without repl
   assert.equal(result.snapshot.snapshot.criticAttempts.plan, 1);
   assert.equal(result.snapshot.snapshot.criticRepairs, 4);
   assert.equal(f.launches.filter(item => item.role === "critic").length, 0);
+  assert.equal((await f.coordinator.step()).kind, "progress");
+  assert.ok(f.store.get("run").snapshot.tasks.some(task => task.status === "integrated"));
+});
+
+
+test("Critic sends blocking plan feedback to Director even without automatic acceptance switches, and a justified disposition releases work", async t => {
+  const f = await fixture(t, { critic: true, planBlocking: true, planDisposition: true, autonomy: "autonomous", totalTokens: 2000 });
+  await f.coordinator.proposePlan();
+  assert.equal((await f.coordinator.step()).kind, "progress");
+  const reviewed = f.store.get("run").snapshot;
+  assert.equal(reviewed.criticPlan.findings[0].severity, "blocking");
+  assert.equal((await f.coordinator.step()).kind, "progress");
+  const released = f.store.get("run").snapshot;
+  assert.match(released.criticPlanRelease.reason, /Director disposition/);
+  assert.equal(released.tasks.length, 2);
+  assert.ok(f.directorPrompts.some(prompt => prompt.includes("Missing integration")));
+  assert.equal((await f.coordinator.step()).kind, "progress");
+  assert.ok(f.store.get("run").snapshot.tasks.some(task => task.status === "integrated"));
+});
+
+test("strict owner plan is not vetoed or automatically revised by Critic findings", async t => {
+  const f = await fixture(t, { critic: true, planBlocking: true, autonomy: "strict-plan", totalTokens: 2000 });
+  await f.coordinator.submitOwnerPlan(JSON.stringify(plan));
+  await f.coordinator.start(true);
+  assert.equal((await f.coordinator.step()).kind, "progress");
+  assert.equal((await f.coordinator.step()).kind, "progress");
+  assert.match(f.store.get("run").snapshot.criticPlanRelease.reason, /strict plan/);
+  assert.equal(f.launches.filter(item => item.role === "director").length, 0);
   assert.equal((await f.coordinator.step()).kind, "progress");
   assert.ok(f.store.get("run").snapshot.tasks.some(task => task.status === "integrated"));
 });

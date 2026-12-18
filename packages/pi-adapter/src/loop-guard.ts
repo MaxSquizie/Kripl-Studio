@@ -9,18 +9,23 @@ import type { AgentEvent } from "@kripl/core";
  * server. Three independent detectors:
  *
  * - textual:   repeating token sequences (periodic repetition / repeated n-grams)
- *              -> forced reasoning termination (abort);
+ *              -> recoverable correction (steer message);
  * - semantic:  nearly identical reasoning phrased in different words
- *              (word-shingle Jaccard similarity) -> forced reasoning termination (abort);
+ *              (word-shingle Jaccard similarity) -> recoverable correction (steer message);
  * - agentic:   repeated tool calls without task-state change (identical arguments
  *              and identical results) -> agent plan correction (steer message).
  *
- * Intervention policy: there is no hard per-turn budget and no wall-clock
- * timing. The guard watches the work done between loop occurrences. Loops
- * firing with little or no work in between mean the correction is not helping,
- * so the guard pauses itself; loops separated by substantial work (distinct
- * tool calls, non-repetitive reasoning) mean the agent is making progress, so
- * interventions keep flowing. See escalationStreak and workProgressThreshold.
+ * Intervention policy: every intervention is a recoverable `steer`, never an
+ * `abort`. In the Pi agent loop an abort surfaces as stopReason "aborted" and
+ * terminates the whole run, which would kill the task; a steer is queued and
+ * injected before the next LLM call, so the agent is redirected out of the loop
+ * and keeps working toward the goal. There is no hard per-turn budget and no
+ * wall-clock timing. The guard watches the work done between loop occurrences.
+ * Loops firing with little or no work in between mean the correction is not
+ * helping, so the guard pauses itself; loops separated by substantial work
+ * (distinct tool calls, non-repetitive reasoning) mean the agent is making
+ * progress, so interventions keep flowing. See escalationStreak and
+ * workProgressThreshold.
  */
 
 export type LoopKind = "textual" | "semantic" | "agentic";
@@ -80,9 +85,40 @@ export interface LoopGuardOptions {
 }
 
 export type LoopGuardAction =
-  | { kind: "abort-reasoning"; loop: LoopKind; detail: string }
-  | { kind: "steer-correction"; loop: "agentic"; detail: string; message: string }
+  | { kind: "steer-correction"; loop: LoopKind; detail: string; message: string }
   | { kind: "limit-reached"; loop: LoopKind; detail: string };
+
+/**
+ * Recoverable correction sent to the agent when a loop is detected.
+ *
+ * Every intervention is a `steer`, never an `abort`: in the Pi agent loop an
+ * abort surfaces as `stopReason: "aborted"` and terminates the whole run, which
+ * would kill the task. A steer is queued and injected before the next LLM call,
+ * so the agent is redirected out of the loop and keeps working toward the goal.
+ */
+function steerMessageFor(loop: LoopKind): string {
+  if (loop === "textual") {
+    return (
+      "Loop guard: your reasoning is repeating the same sequence of words. " +
+      "This is a degenerative loop. Stop reasoning along the same lines and do not " +
+      "re-emit the same content. Make a tool call that makes concrete progress toward " +
+      "the task, or produce your final answer now."
+    );
+  }
+  if (loop === "semantic") {
+    return (
+      "Loop guard: your reasoning is nearly identical to something you already said " +
+      "earlier. This is a degenerative loop. Stop re-reasoning the same content. " +
+      "Make a tool call that makes concrete progress toward the task, or produce your " +
+      "final answer now."
+    );
+  }
+  return (
+    "Loop guard: you are repeating tool calls without changing the task state. " +
+    "Revise your plan: verify the current state, try a materially different approach, " +
+    "or report the blocker instead of retrying."
+  );
+}
 
 interface ResolvedOptions {
   enabled: boolean;
@@ -526,9 +562,15 @@ export class LoopGuard {
     this.workKeys.clear();
     this.workCount = 0;
     this.lastInterventionAt.set(loop, now);
-    if (loop === "agentic") {
-      return { kind: "steer-correction", loop, detail, message: message ?? detail };
-    }
-    return { kind: "abort-reasoning", loop, detail };
+    // Every intervention is a recoverable steer. We never abort: an abort ends
+    // the whole Pi run (stopReason "aborted"), killing the task. A steer is
+    // injected before the next LLM call, so the agent is redirected out of the
+    // loop and continues working toward the goal.
+    return {
+      kind: "steer-correction",
+      loop,
+      detail,
+      message: message ?? steerMessageFor(loop)
+    };
   }
 }

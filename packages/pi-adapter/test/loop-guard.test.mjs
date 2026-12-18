@@ -37,18 +37,19 @@ const addWork = (guard, n) => {
 
 // --- textual ---------------------------------------------------------------
 
-test("textual loop: periodic token repetition forces abort", () => {
+test("textual loop: periodic token repetition steers a correction", () => {
   const guard = new LoopGuard();
   const unit = "alpha beta gamma delta epsilon";
   let action;
   for (let i = 0; i < 6; i += 1) {
     action = guard.feed(delta("thinking", 0, `${unit} `)) ?? action;
   }
-  assert.equal(action?.kind, "abort-reasoning");
+  assert.equal(action?.kind, "steer-correction");
   assert.equal(action.loop, "textual");
+  assert.match(action.message, /Loop guard/);
 });
 
-test("textual loop: repeated non-consecutive n-gram forces abort", () => {
+test("textual loop: repeated non-consecutive n-gram steers a correction", () => {
   const guard = new LoopGuard();
   // 16-token phrase (matches the default textualNgramSize) repeated 6 times
   // (matches the default textualNgramRepeats), separated by distinct fillers so
@@ -67,7 +68,7 @@ test("textual loop: repeated non-consecutive n-gram forces abort", () => {
     if (i < 5) text += `${fillers[i]} `;
   }
   const action = guard.feed(delta("thinking", 0, text));
-  assert.equal(action?.kind, "abort-reasoning");
+  assert.equal(action?.kind, "steer-correction");
   assert.equal(action.loop, "textual");
 });
 
@@ -95,12 +96,13 @@ const SEMANTIC_PARAPHRASE =
 const SEMANTIC_DIFFERENT =
   "The deployment pipeline failed during the packaging stage so I will investigate the build logs and check whether the dependency resolution step produced any warnings about incompatible package versions in the lockfile.";
 
-test("semantic loop: paraphrased near-identical reasoning forces abort", () => {
+test("semantic loop: paraphrased near-identical reasoning steers a correction", () => {
   const guard = new LoopGuard();
   assert.equal(guard.feed(completed("thinking", 0, SEMANTIC_FIRST)), undefined);
   const action = guard.feed(completed("thinking", 1, SEMANTIC_PARAPHRASE));
-  assert.equal(action?.kind, "abort-reasoning");
+  assert.equal(action?.kind, "steer-correction");
   assert.equal(action.loop, "semantic");
+  assert.match(action.message, /Loop guard/);
 });
 
 test("semantic history is per-turn: a regenerated paraphrase is not flagged", () => {
@@ -206,7 +208,7 @@ test("loops without work escalate after the streak and then stay silent", () => 
 
   let first;
   for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
-  assert.equal(first?.kind, "abort-reasoning");
+  assert.equal(first?.kind, "steer-correction");
 
   // No work between the two loops: the streak grows and the guard escalates.
   let second;
@@ -225,18 +227,18 @@ test("loops with tool work in between reset the streak and keep correcting", () 
 
   let first;
   for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
-  assert.equal(first?.kind, "abort-reasoning");
+  assert.equal(first?.kind, "steer-correction");
 
   // The agent does real work between loops, so the streak resets.
   addWork(guard, 2);
   let second;
   for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
-  assert.equal(second?.kind, "abort-reasoning");
+  assert.equal(second?.kind, "steer-correction");
 
   addWork(guard, 2);
   let third;
   for (let i = 0; i < 6; i += 1) third = guard.feed(delta("thinking", 2, `${unit} `)) ?? third;
-  assert.equal(third?.kind, "abort-reasoning");
+  assert.equal(third?.kind, "steer-correction");
 });
 
 test("non-repetitive reasoning blocks count as work", () => {
@@ -245,7 +247,7 @@ test("non-repetitive reasoning blocks count as work", () => {
 
   let first;
   for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
-  assert.equal(first?.kind, "abort-reasoning");
+  assert.equal(first?.kind, "steer-correction");
 
   // Two distinct reasoning blocks complete without tripping a detector: work.
   guard.feed(completed("thinking", 5, "I inspected the database schema and found the users table is missing an index on the email column."));
@@ -253,7 +255,7 @@ test("non-repetitive reasoning blocks count as work", () => {
 
   let second;
   for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
-  assert.equal(second?.kind, "abort-reasoning");
+  assert.equal(second?.kind, "steer-correction");
 });
 
 test("escalation state resets on a new turn", () => {
@@ -262,7 +264,7 @@ test("escalation state resets on a new turn", () => {
 
   let first;
   for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
-  assert.equal(first?.kind, "abort-reasoning");
+  assert.equal(first?.kind, "steer-correction");
   let second;
   for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
   assert.equal(second?.kind, "limit-reached");
@@ -270,7 +272,7 @@ test("escalation state resets on a new turn", () => {
   guard.feed({ type: "agent.turn", phase: "started" });
   let third;
   for (let i = 0; i < 6; i += 1) third = guard.feed(delta("thinking", 0, `${unit} `)) ?? third;
-  assert.equal(third?.kind, "abort-reasoning");
+  assert.equal(third?.kind, "steer-correction");
 });
 
 test("cooldown suppresses rapid repeat interventions of the same kind", () => {
@@ -279,7 +281,7 @@ test("cooldown suppresses rapid repeat interventions of the same kind", () => {
 
   let first;
   for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
-  assert.equal(first?.kind, "abort-reasoning");
+  assert.equal(first?.kind, "steer-correction");
 
   let second;
   for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
@@ -304,7 +306,7 @@ function runtimeOptions(overrides = {}) {
   };
 }
 
-test("runtime aborts reasoning when the textual loop guard fires", async (t) => {
+test("runtime steers a correction (never aborts) when the textual loop guard fires", async (t) => {
   const commands = [];
   t.mock.method(PiRpcProcess.prototype, "send", async (command) => {
     commands.push(command);
@@ -325,7 +327,12 @@ test("runtime aborts reasoning when the textual loop guard fires", async (t) => 
     });
   }
 
-  assert.ok(commands.some((command) => command.type === "abort"));
+  // The intervention must be a recoverable steer, never an abort: an abort ends
+  // the whole Pi run and would kill the task.
+  const steer = commands.find((command) => command.type === "steer");
+  assert.ok(steer, "expected a steer command");
+  assert.match(steer.message, /Loop guard/);
+  assert.ok(!commands.some((command) => command.type === "abort"), "must not abort the run");
   assert.ok(notifications.some((notification) => /loop guard/i.test(notification.message)));
 });
 

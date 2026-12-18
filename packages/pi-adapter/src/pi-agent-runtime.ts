@@ -287,22 +287,14 @@ export class PiAgentRuntime implements AgentRuntime {
     }
     if (!action) return;
 
-    if (action.kind === "abort-reasoning") {
-      this.emit({
-        type: "agent.notification",
-        level: "warning",
-        message: `Loop guard: ${action.detail}. Reasoning was stopped.`
-      });
-      void this.rpc.send({ type: "abort" }).catch(() => {});
-      return;
-    }
-
     if (action.kind === "steer-correction") {
       this.emit({
         type: "agent.notification",
         level: "warning",
-        message: `Loop guard: ${action.detail}. The agent plan was corrected.`
+        message: `Loop guard: ${action.detail}. The agent was redirected and will continue.`
       });
+      // Recoverable intervention: steer the agent out of the loop instead of
+      // aborting the run (an abort would end the whole task).
       void this.rpc.send({ type: "steer", message: action.message }).catch(() => {});
       return;
     }

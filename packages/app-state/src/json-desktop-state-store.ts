@@ -285,6 +285,9 @@ export class JsonDesktopStateStore {
         permissions: clonePermissionPolicy(this.state.runtime.permissions),
         ...(this.state.runtime.modelTuning
           ? { modelTuning: { ...this.state.runtime.modelTuning } }
+          : {}),
+        ...(this.state.runtime.loopGuard
+          ? { loopGuard: { ...this.state.runtime.loopGuard } }
           : {})
       }
     };

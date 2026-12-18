@@ -158,6 +158,43 @@ test("runtime settings persist independently from workspace UI", async () => {
   }
 });
 
+test("loop guard settings persist across reloads", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kripl-state-"));
+  const file = join(directory, "desktop-state.json");
+  const store = new JsonDesktopStateStore(file);
+
+  try {
+    await store.setRuntimeSettings({
+      networkMode: "online",
+      modelRouting: "local-only",
+      permissions: {
+        version: 1,
+        rules: {
+          "network.read": "deny"
+        }
+      },
+      loopGuard: {
+        enabled: true,
+        hardBreak: true,
+        semanticThreshold: 0.9
+      }
+    });
+
+    // snapshot() is what persist() serializes and what the IPC handlers return;
+    // it must include loopGuard or the settings are silently dropped.
+    assert.equal(store.snapshot().runtime.loopGuard?.enabled, true);
+    assert.equal(store.snapshot().runtime.loopGuard?.hardBreak, true);
+    assert.equal(store.snapshot().runtime.loopGuard?.semanticThreshold, 0.9);
+
+    const reloaded = await new JsonDesktopStateStore(file).load();
+    assert.equal(reloaded.runtime.loopGuard?.enabled, true);
+    assert.equal(reloaded.runtime.loopGuard?.hardBreak, true);
+    assert.equal(reloaded.runtime.loopGuard?.semanticThreshold, 0.9);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("malformed runtime settings fall back to safe defaults", () => {
   const state = normalizeDesktopPersistenceState({
     version: 1,

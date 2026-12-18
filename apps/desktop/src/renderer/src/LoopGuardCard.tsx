@@ -14,13 +14,16 @@ const DEFAULTS = {
 
 type NumericKey = keyof typeof DEFAULTS;
 
-const NUMERIC_FIELDS: Array<{ key: NumericKey; label: string; hint: string; min: number; step: number }> = [
-  { key: "semanticMinTokens", label: "Semantic min tokens", hint: "Reasoning shorter than this is never compared.", min: 1, step: 1 },
-  { key: "textualNgramSize", label: "N-gram size", hint: "Length of the repeated token sequence.", min: 2, step: 1 },
-  { key: "textualNgramRepeats", label: "N-gram repeats", hint: "Occurrences before a repeated sequence is a loop.", min: 1, step: 1 },
-  { key: "textualRepeats", label: "Text repeats", hint: "Consecutive identical blocks before a loop.", min: 1, step: 1 },
-  { key: "textualPeriodMax", label: "Period max", hint: "Longest repetition period considered.", min: 1, step: 1 },
-  { key: "agenticRepeatThreshold", label: "Tool repeats", hint: "Identical tool calls before an agentic loop.", min: 1, step: 1 }
+// Advanced knobs are rendered as compact sliders (label + value on one line, the
+// track below) so the whole set fits inside the settings window without clipping.
+// The explanatory hint lives in the tooltip (title) to save vertical space.
+const SLIDER_FIELDS: Array<{ key: NumericKey; label: string; hint: string; min: number; max: number; step: number }> = [
+  { key: "semanticMinTokens", label: "Semantic min tokens", hint: "Reasoning shorter than this is never compared.", min: 1, max: 200, step: 1 },
+  { key: "textualNgramSize", label: "N-gram size", hint: "Length of the repeated token sequence.", min: 2, max: 64, step: 1 },
+  { key: "textualNgramRepeats", label: "N-gram repeats", hint: "Occurrences before a repeated sequence is a loop.", min: 1, max: 20, step: 1 },
+  { key: "textualRepeats", label: "Text repeats", hint: "Consecutive identical blocks before a loop.", min: 1, max: 12, step: 1 },
+  { key: "textualPeriodMax", label: "Period max", hint: "Longest repetition period considered.", min: 1, max: 256, step: 1 },
+  { key: "agenticRepeatThreshold", label: "Tool repeats", hint: "Identical tool calls before an agentic loop.", min: 1, max: 12, step: 1 }
 ];
 
 function cloneLoopGuard(settings: LoopGuardSettings | undefined): LoopGuardSettings {
@@ -113,33 +116,31 @@ export const LoopGuardCard = memo(function LoopGuardCard({
           </p>
         </div>
 
-        <details className="permission-settings">
+        <details className="permission-settings loop-guard-advanced">
           <summary>Advanced thresholds</summary>
           <div className="permission-settings-body loop-guard-grid">
-            {NUMERIC_FIELDS.map((field) => (
-              <label className="model-tuning-field" key={field.key}>
-                <span>{field.label}</span>
-                <input
-                  type="number"
-                  min={field.min}
-                  step={field.step}
-                  inputMode="numeric"
-                  disabled={!enabled || saving}
-                  value={draft[field.key] ?? ""}
-                  placeholder={String(DEFAULTS[field.key])}
-                  title={field.hint}
-                  onChange={(event) => {
-                    const raw = event.target.value;
-                    if (!raw) setNumeric(field.key, undefined);
-                    else {
-                      const value = Number(raw);
-                      if (Number.isSafeInteger(value) && value >= field.min) setNumeric(field.key, value);
-                    }
-                  }}
-                />
-                <small className="settings-hint">{field.hint}</small>
-              </label>
-            ))}
+            {SLIDER_FIELDS.map((field) => {
+              const value = draft[field.key] ?? DEFAULTS[field.key];
+              return (
+                <div className="model-tuning-field loop-guard-adv-field" key={field.key}>
+                  <div className="loop-guard-adv-head">
+                    <span>{field.label}</span>
+                    <span className="temperature-value">{value}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={field.min}
+                    max={field.max}
+                    step={field.step}
+                    disabled={!enabled || saving}
+                    value={value}
+                    title={field.hint}
+                    aria-label={`${field.label} (default ${DEFAULTS[field.key]})`}
+                    onChange={(event) => setNumeric(field.key, Number(event.target.value))}
+                  />
+                </div>
+              );
+            })}
           </div>
         </details>
       </div>

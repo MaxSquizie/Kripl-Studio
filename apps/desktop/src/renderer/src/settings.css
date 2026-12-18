@@ -382,12 +382,39 @@
 .settings-window .loop-guard-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px 16px;
+  gap: 10px 18px;
   padding-top: 8px;
 }
 
-.settings-window .loop-guard-grid .model-tuning-field input[type="number"] {
+/* Compact slider row: label + value on one line, track below. Keeps the whole
+   advanced set inside the settings window without clipping. */
+.settings-window .loop-guard-adv-field {
+  gap: 4px;
+  min-width: 0;
+}
+
+.settings-window .loop-guard-adv-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-window .loop-guard-adv-head > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-window .loop-guard-adv-head .temperature-value {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-window .loop-guard-grid input[type="range"] {
   width: 100%;
+  margin: 0;
 }
 
 .settings-window .loop-guard-enable .temperature-row {

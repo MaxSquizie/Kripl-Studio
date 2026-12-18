@@ -48,10 +48,15 @@ export const LoopGuardCard = memo(function LoopGuardCard({
   }, [settings.loopGuard]);
 
   const enabled = draft.enabled ?? true;
+  const hardBreak = draft.hardBreak ?? false;
   const dirty = JSON.stringify(draft) !== JSON.stringify(cloneLoopGuard(settings.loopGuard));
 
   function setEnabled(next: boolean) {
     setDraft((current) => ({ ...current, enabled: next }));
+  }
+
+  function setHardBreak(next: boolean) {
+    setDraft((current) => ({ ...current, hardBreak: next }));
   }
 
   function setThreshold(value: number) {
@@ -93,6 +98,27 @@ export const LoopGuardCard = memo(function LoopGuardCard({
               {enabled ? "On — stops runaway reasoning" : "Off — never intervenes"}
             </label>
           </div>
+        </div>
+
+        <div className="model-tuning-field loop-guard-enable">
+          <span>Hard break on loop</span>
+          <div className="temperature-row">
+            <input
+              type="checkbox"
+              id={`${thresholdId}-hardbreak`}
+              checked={hardBreak}
+              disabled={!enabled || saving}
+              onChange={(event) => setHardBreak(event.target.checked)}
+            />
+            <label htmlFor={`${thresholdId}-hardbreak`}>
+              {hardBreak
+                ? "On — interrupt the run once, then continue with a correction"
+                : "Off — steer the agent out of the loop (recoverable)"}
+            </label>
+          </div>
+          <p className="settings-hint">
+            Hard break aborts the stuck run a single time per turn, then sends a correction prompt so the agent finishes the task. Off by default; the recoverable steer is gentler.
+          </p>
         </div>
 
         <div className="model-tuning-field">

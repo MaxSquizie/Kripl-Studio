@@ -163,6 +163,7 @@ function normalizeLoopGuard(value: unknown): LoopGuardSettings | undefined {
 
   const record = value as Record<string, unknown>;
   const enabled = typeof record.enabled === "boolean" ? record.enabled : undefined;
+  const hardBreak = typeof record.hardBreak === "boolean" ? record.hardBreak : undefined;
   const textualRepeats = normalizePositiveInt(record.textualRepeats);
   const textualPeriodMax = normalizePositiveInt(record.textualPeriodMax);
   const textualNgramSize = normalizePositiveInt(record.textualNgramSize);
@@ -179,6 +180,7 @@ function normalizeLoopGuard(value: unknown): LoopGuardSettings | undefined {
 
   const settings: LoopGuardSettings = {
     ...(enabled !== undefined ? { enabled } : {}),
+    ...(hardBreak !== undefined ? { hardBreak } : {}),
     ...(textualRepeats !== undefined ? { textualRepeats } : {}),
     ...(textualPeriodMax !== undefined ? { textualPeriodMax } : {}),
     ...(textualNgramSize !== undefined ? { textualNgramSize } : {}),

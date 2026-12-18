@@ -166,6 +166,10 @@ export class PiAgentRuntime implements AgentRuntime {
     const text = input.text.trim();
     if (!text) return;
     this.loopGuard?.resetTurn();
+    // A real user message starts a fresh turn, re-arming the one-shot hard
+    // break. The hard break's own correction prompt does NOT go through here,
+    // so it cannot re-arm the break.
+    this.loopGuard?.resetHardBreak();
 
     try {
       const response = await this.rpc.send({ type: "prompt", message: text });
@@ -296,6 +300,22 @@ export class PiAgentRuntime implements AgentRuntime {
       // Recoverable intervention: steer the agent out of the loop instead of
       // aborting the run (an abort would end the whole task).
       void this.rpc.send({ type: "steer", message: action.message }).catch(() => {});
+      return;
+    }
+
+    if (action.kind === "hard-break") {
+      this.emit({
+        type: "agent.notification",
+        level: "warning",
+        message: `Loop guard: ${action.detail}. The agent was interrupted and will continue with a correction.`
+      });
+      // Hard break: abort the current run, then send the correction as a fresh
+      // user prompt so the agent continues the task. The RPC abort already
+      // waits for the run to go idle, so chaining the prompt is safe.
+      void this.rpc
+        .send({ type: "abort" })
+        .then(() => this.rpc.send({ type: "prompt", message: action.message }))
+        .catch(() => {});
       return;
     }
 

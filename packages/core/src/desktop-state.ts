@@ -52,6 +52,12 @@ export interface LoopGuardSettings {
   semanticMinTokens?: number;
   /** Identical tool calls considered an agentic loop. */
   agenticRepeatThreshold?: number;
+  /**
+   * Opt-in hard-break mode: on loop detection abort the current run and send a
+   * correction prompt to continue the task, instead of a recoverable steer.
+   * At most one hard break per user turn. Default: false.
+   */
+  hardBreak?: boolean;
 }
 
 export interface DesktopRuntimeSettings extends RuntimePolicy {

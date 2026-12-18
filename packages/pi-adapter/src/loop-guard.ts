@@ -15,17 +15,20 @@ import type { AgentEvent } from "@kripl/core";
  * - agentic:   repeated tool calls without task-state change (identical arguments
  *              and identical results) -> agent plan correction (steer message).
  *
- * Intervention policy: every intervention is a recoverable `steer`, never an
- * `abort`. In the Pi agent loop an abort surfaces as stopReason "aborted" and
- * terminates the whole run, which would kill the task; a steer is queued and
- * injected before the next LLM call, so the agent is redirected out of the loop
- * and keeps working toward the goal. There is no hard per-turn budget and no
- * wall-clock timing. The guard watches the work done between loop occurrences.
- * Loops firing with little or no work in between mean the correction is not
- * helping, so the guard pauses itself; loops separated by substantial work
- * (distinct tool calls, non-repetitive reasoning) mean the agent is making
- * progress, so interventions keep flowing. See escalationStreak and
- * workProgressThreshold.
+ * Intervention policy: by default every intervention is a recoverable `steer`,
+ * never an `abort`. In the Pi agent loop an abort surfaces as stopReason
+ * "aborted" and terminates the whole run; a steer is queued and injected before
+ * the next LLM call, so the agent is redirected out of the loop and keeps
+ * working toward the goal. When the opt-in `hardBreak` option is enabled, a
+ * detected loop instead triggers a "hard break": the current run is aborted and
+ * a correction prompt is sent to continue the task. At most one hard break per
+ * user turn; if the loop recurs afterwards the guard pauses. There is no hard
+ * per-turn budget and no wall-clock timing. The guard watches the work done
+ * between loop occurrences. Loops firing with little or no work in between mean
+ * the correction is not helping, so the guard pauses itself; loops separated by
+ * substantial work (distinct tool calls, non-repetitive reasoning) mean the
+ * agent is making progress, so interventions keep flowing. See escalationStreak
+ * and workProgressThreshold.
  */
 
 export type LoopKind = "textual" | "semantic" | "agentic";
@@ -82,19 +85,26 @@ export interface LoopGuardOptions {
   workProgressThreshold?: number;
   /** Minimum delay between two interventions of the same kind, ms. Default: 5000. */
   cooldownMs?: number;
+  /**
+   * Opt-in "hard break" mode. When true, a detected loop aborts the current
+   * run and sends a correction prompt to continue the task, instead of a
+   * recoverable steer. At most one hard break per user turn; if the loop
+   * recurs afterwards the guard pauses. Default: false.
+   */
+  hardBreak?: boolean;
 }
 
 export type LoopGuardAction =
   | { kind: "steer-correction"; loop: LoopKind; detail: string; message: string }
+  | { kind: "hard-break"; loop: LoopKind; detail: string; message: string }
   | { kind: "limit-reached"; loop: LoopKind; detail: string };
 
 /**
- * Recoverable correction sent to the agent when a loop is detected.
+ * Correction text sent to the agent when a loop is detected.
  *
- * Every intervention is a `steer`, never an `abort`: in the Pi agent loop an
- * abort surfaces as `stopReason: "aborted"` and terminates the whole run, which
- * would kill the task. A steer is queued and injected before the next LLM call,
- * so the agent is redirected out of the loop and keeps working toward the goal.
+ * By default it is delivered as a recoverable `steer` (queued and injected
+ * before the next LLM call). In opt-in hard-break mode the same text is sent as
+ * a fresh user `prompt` after aborting the current run.
  */
 function steerMessageFor(loop: LoopKind): string {
   if (loop === "textual") {
@@ -139,6 +149,7 @@ interface ResolvedOptions {
   escalationStreak: number;
   workProgressThreshold: number;
   cooldownMs: number;
+  hardBreak: boolean;
 }
 
 function resolveOptions(options: LoopGuardOptions): ResolvedOptions {
@@ -160,7 +171,8 @@ function resolveOptions(options: LoopGuardOptions): ResolvedOptions {
     agenticWindow: options.agenticWindow ?? 12,
     escalationStreak: options.escalationStreak ?? 3,
     workProgressThreshold: options.workProgressThreshold ?? 3,
-    cooldownMs: options.cooldownMs ?? 5000
+    cooldownMs: options.cooldownMs ?? 5000,
+    hardBreak: options.hardBreak ?? false
   };
 }
 
@@ -277,6 +289,14 @@ export class LoopGuard {
   private rapidStreak = 0;
   /** Set once the guard pauses itself after repeated unhelpful corrections. */
   private escalated = false;
+  /**
+   * Set once a hard break (abort + correction prompt) has been issued for the
+   * current user turn. Deliberately NOT cleared by resetTurn(): the hard
+   * break's own correction prompt emits turn_start, which would otherwise
+   * clear it and allow repeated aborts. Cleared only by resetHardBreak(),
+   * called when a real user message arrives.
+   */
+  private hardBreakUsedThisTurn = false;
 
   constructor(options: LoopGuardOptions = {}) {
     this.rawOptions = { ...options };
@@ -316,6 +336,16 @@ export class LoopGuard {
     this.resetTurn();
     this.semanticSegments.length = 0;
     this.lastInterventionAt.clear();
+    this.hardBreakUsedThisTurn = false;
+  }
+
+  /**
+   * Clear the one-shot hard-break flag. Called when a real user message
+   * arrives (PiAgentRuntime.send), not from resetTurn(), so the hard break's
+   * own correction prompt does not re-arm it.
+   */
+  resetHardBreak(): void {
+    this.hardBreakUsedThisTurn = false;
   }
 
   feed(event: AgentEvent): LoopGuardAction | undefined {
@@ -541,6 +571,32 @@ export class LoopGuard {
     // Once the guard has paused itself for this turn, stay silent.
     if (this.escalated) return undefined;
 
+    // Opt-in hard break: abort the current run and send a correction prompt.
+    // One-shot per user turn — if the loop recurs afterwards the guard pauses
+    // instead of aborting again. The flag is not cleared by resetTurn() (the
+    // correction prompt emits turn_start), only by resetHardBreak() on a real
+    // user message.
+    if (options.hardBreak) {
+      if (this.hardBreakUsedThisTurn) {
+        this.escalated = true;
+        return {
+          kind: "limit-reached",
+          loop,
+          detail: `${detail}; hard break already applied this turn`
+        };
+      }
+      this.hardBreakUsedThisTurn = true;
+      this.workKeys.clear();
+      this.workCount = 0;
+      this.lastInterventionAt.set(loop, now);
+      return {
+        kind: "hard-break",
+        loop,
+        detail,
+        message: message ?? steerMessageFor(loop)
+      };
+    }
+
     // Work-based escalation (replaces both the hard budget and wall-clock
     // timing). Work done between two interventions — distinct tool calls and
     // non-repetitive reasoning blocks — means the correction is working (or
@@ -562,10 +618,10 @@ export class LoopGuard {
     this.workKeys.clear();
     this.workCount = 0;
     this.lastInterventionAt.set(loop, now);
-    // Every intervention is a recoverable steer. We never abort: an abort ends
-    // the whole Pi run (stopReason "aborted"), killing the task. A steer is
-    // injected before the next LLM call, so the agent is redirected out of the
-    // loop and continues working toward the goal.
+    // Default intervention is a recoverable steer. We never abort: an abort
+    // ends the whole Pi run (stopReason "aborted"), killing the task. A steer
+    // is injected before the next LLM call, so the agent is redirected out of
+    // the loop and continues working toward the goal.
     return {
       kind: "steer-correction",
       loop,

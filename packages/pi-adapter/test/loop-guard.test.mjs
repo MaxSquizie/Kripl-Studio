@@ -296,6 +296,60 @@ test("guard can be disabled", () => {
   assert.equal(action, undefined);
 });
 
+// --- hard break -------------------------------------------------------------
+
+test("hard break: first loop returns a hard-break action", () => {
+  const guard = new LoopGuard({ hardBreak: true, cooldownMs: 0 });
+  const unit = "alpha beta gamma delta epsilon";
+  let action;
+  for (let i = 0; i < 6; i += 1) action = guard.feed(delta("thinking", 0, `${unit} `)) ?? action;
+  assert.equal(action?.kind, "hard-break");
+  assert.equal(action.loop, "textual");
+  assert.match(action.message, /Loop guard/);
+});
+
+test("hard break: one-shot per turn, a recurring loop pauses instead", () => {
+  const guard = new LoopGuard({ hardBreak: true, cooldownMs: 0 });
+  const unit = "alpha beta gamma delta epsilon";
+
+  let first;
+  for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
+  assert.equal(first?.kind, "hard-break");
+
+  // The hard break's own correction prompt emits turn_start, which calls
+  // resetTurn() but must NOT re-arm the one-shot flag.
+  guard.feed({ type: "agent.turn", phase: "started" });
+
+  let second;
+  for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
+  assert.equal(second?.kind, "limit-reached");
+  assert.match(second.detail, /hard break already applied this turn/);
+});
+
+test("hard break: resetHardBreak re-arms the one-shot flag", () => {
+  const guard = new LoopGuard({ hardBreak: true, cooldownMs: 0 });
+  const unit = "alpha beta gamma delta epsilon";
+
+  let first;
+  for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
+  assert.equal(first?.kind, "hard-break");
+
+  // A real user message re-arms the hard break.
+  guard.resetHardBreak();
+
+  let second;
+  for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
+  assert.equal(second?.kind, "hard-break");
+});
+
+test("hard break disabled keeps the recoverable steer", () => {
+  const guard = new LoopGuard({ cooldownMs: 0 });
+  const unit = "alpha beta gamma delta epsilon";
+  let action;
+  for (let i = 0; i < 6; i += 1) action = guard.feed(delta("thinking", 0, `${unit} `)) ?? action;
+  assert.equal(action?.kind, "steer-correction");
+});
+
 // --- runtime integration ---------------------------------------------------
 
 function runtimeOptions(overrides = {}) {
@@ -389,4 +443,39 @@ test("runtime does not intervene when the loop guard is disabled", async (t) => 
 
   assert.ok(!commands.some((command) => command.type === "abort"));
   assert.ok(!commands.some((command) => command.type === "steer"));
+});
+
+test("runtime hard break aborts then prompts when the loop guard fires", async (t) => {
+  const commands = [];
+  t.mock.method(PiRpcProcess.prototype, "send", async (command) => {
+    commands.push(command);
+    return { success: true };
+  });
+
+  const agent = new PiAgentRuntime(runtimeOptions({ loopGuard: { hardBreak: true } }));
+  const notifications = [];
+  agent.subscribe((event) => {
+    if (event.type === "agent.notification") notifications.push(event);
+  });
+
+  const unit = "alpha beta gamma delta epsilon";
+  for (let i = 0; i < 6; i += 1) {
+    agent["handlePiEvent"]({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: `${unit} ` }
+    });
+  }
+
+  // The correction prompt is chained after the abort resolves, so flush the
+  // microtask queue before asserting.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const abortIndex = commands.findIndex((command) => command.type === "abort");
+  const promptIndex = commands.findIndex((command) => command.type === "prompt");
+  assert.ok(abortIndex >= 0, "expected an abort command");
+  assert.ok(promptIndex >= 0, "expected a prompt command");
+  assert.ok(abortIndex < promptIndex, "abort must come before the correction prompt");
+  assert.match(commands[promptIndex].message, /Loop guard/);
+  assert.ok(!commands.some((command) => command.type === "steer"), "hard break must not steer");
+  assert.ok(notifications.some((notification) => /loop guard/i.test(notification.message)));
 });

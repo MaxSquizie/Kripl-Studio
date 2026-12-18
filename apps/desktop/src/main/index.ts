@@ -615,6 +615,10 @@ function parseLoopGuardSettings(value: unknown): LoopGuardSettings | undefined {
   if (enabled !== undefined && typeof enabled !== "boolean") {
     throw new Error("Invalid loop guard setting: enabled.");
   }
+  const hardBreak = record.hardBreak;
+  if (hardBreak !== undefined && typeof hardBreak !== "boolean") {
+    throw new Error("Invalid loop guard setting: hardBreak.");
+  }
   const semanticThreshold = record.semanticThreshold;
   if (semanticThreshold !== undefined &&
       (typeof semanticThreshold !== "number" || !Number.isFinite(semanticThreshold) ||
@@ -631,6 +635,7 @@ function parseLoopGuardSettings(value: unknown): LoopGuardSettings | undefined {
 
   const settings: LoopGuardSettings = {
     ...(typeof enabled === "boolean" ? { enabled } : {}),
+    ...(typeof hardBreak === "boolean" ? { hardBreak } : {}),
     ...(textualRepeats !== undefined ? { textualRepeats } : {}),
     ...(textualPeriodMax !== undefined ? { textualPeriodMax } : {}),
     ...(textualNgramSize !== undefined ? { textualNgramSize } : {}),

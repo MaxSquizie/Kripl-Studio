@@ -174,8 +174,8 @@ test("agentic counter resets on turn start", () => {
 
 // --- enforcement policy ----------------------------------------------------
 
-test("intervention limit is reported once per turn", () => {
-  const guard = new LoopGuard({ maxInterventionsPerTurn: 1, cooldownMs: 0 });
+test("back-to-back loops escalate after the streak and then stay silent", () => {
+  const guard = new LoopGuard({ escalationStreak: 2, escalationIntervalMs: 100_000, cooldownMs: 0 });
   const unit = "alpha beta gamma delta epsilon";
 
   let first;
@@ -185,10 +185,49 @@ test("intervention limit is reported once per turn", () => {
   let second;
   for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
   assert.equal(second?.kind, "limit-reached");
+  assert.match(second.detail, /loops keep recurring right after corrections/);
 
   let third;
   for (let i = 0; i < 6; i += 1) third = guard.feed(delta("thinking", 2, `${unit} `)) ?? third;
   assert.equal(third, undefined);
+});
+
+test("spaced-out loops reset the escalation streak and keep correcting", async () => {
+  const guard = new LoopGuard({ escalationStreak: 2, escalationIntervalMs: 5, cooldownMs: 0 });
+  const unit = "alpha beta gamma delta epsilon";
+
+  let first;
+  for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
+  assert.equal(first?.kind, "abort-reasoning");
+
+  // Simulate the agent making progress between loops: the gap exceeds the
+  // escalation interval, so the streak resets and the next loop is corrected.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  let second;
+  for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
+  assert.equal(second?.kind, "abort-reasoning");
+
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  let third;
+  for (let i = 0; i < 6; i += 1) third = guard.feed(delta("thinking", 2, `${unit} `)) ?? third;
+  assert.equal(third?.kind, "abort-reasoning");
+});
+
+test("escalation state resets on a new turn", () => {
+  const guard = new LoopGuard({ escalationStreak: 2, escalationIntervalMs: 100_000, cooldownMs: 0 });
+  const unit = "alpha beta gamma delta epsilon";
+
+  let first;
+  for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
+  assert.equal(first?.kind, "abort-reasoning");
+  let second;
+  for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
+  assert.equal(second?.kind, "limit-reached");
+
+  guard.feed({ type: "agent.turn", phase: "started" });
+  let third;
+  for (let i = 0; i < 6; i += 1) third = guard.feed(delta("thinking", 0, `${unit} `)) ?? third;
+  assert.equal(third?.kind, "abort-reasoning");
 });
 
 test("cooldown suppresses rapid repeat interventions of the same kind", () => {

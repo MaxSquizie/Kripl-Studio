@@ -14,6 +14,13 @@ import type { AgentEvent } from "@kripl/core";
  *              (word-shingle Jaccard similarity) -> forced reasoning termination (abort);
  * - agentic:   repeated tool calls without task-state change (identical arguments
  *              and identical results) -> agent plan correction (steer message).
+ *
+ * Intervention policy: there is no hard per-turn budget. Instead the guard
+ * watches the frequency of loop occurrences. Loops firing back-to-back (right
+ * after a correction) mean the correction is not helping, so the guard pauses
+ * itself; loops spaced out mean the agent made progress between loops, so the
+ * correction is working and interventions keep flowing. See escalationStreak
+ * and escalationIntervalMs.
  */
 
 export type LoopKind = "textual" | "semantic" | "agentic";
@@ -53,8 +60,18 @@ export interface LoopGuardOptions {
   /** Recent tool-call window size. Default: 12. */
   agenticWindow?: number;
 
-  /** Maximum interventions per turn before the guard goes silent. Default: 3. */
-  maxInterventionsPerTurn?: number;
+  /**
+   * Consecutive back-to-back interventions before the guard pauses itself.
+   * Loops firing right after a correction mean the correction is not helping.
+   * Default: 3.
+   */
+  escalationStreak?: number;
+  /**
+   * Maximum gap (ms) between two interventions that still counts as
+   * "back-to-back". A larger gap means the agent made progress between loops,
+   * so the correction is working and the streak resets. Default: 60000.
+   */
+  escalationIntervalMs?: number;
   /** Minimum delay between two interventions of the same kind, ms. Default: 5000. */
   cooldownMs?: number;
 }
@@ -80,7 +97,8 @@ interface ResolvedOptions {
   semanticHistory: number;
   agenticRepeatThreshold: number;
   agenticWindow: number;
-  maxInterventionsPerTurn: number;
+  escalationStreak: number;
+  escalationIntervalMs: number;
   cooldownMs: number;
 }
 
@@ -101,7 +119,8 @@ function resolveOptions(options: LoopGuardOptions): ResolvedOptions {
     semanticHistory: options.semanticHistory ?? 24,
     agenticRepeatThreshold: options.agenticRepeatThreshold ?? 3,
     agenticWindow: options.agenticWindow ?? 12,
-    maxInterventionsPerTurn: options.maxInterventionsPerTurn ?? 3,
+    escalationStreak: options.escalationStreak ?? 3,
+    escalationIntervalMs: options.escalationIntervalMs ?? 60_000,
     cooldownMs: options.cooldownMs ?? 5000
   };
 }
@@ -208,22 +227,27 @@ export class LoopGuard {
   private readonly toolWindow: string[] = [];
   private readonly toolCalls = new Map<string, ToolCallState>();
   private readonly callKeys = new Map<string, string>();
-  private interventions = 0;
   private readonly lastInterventionAt = new Map<LoopKind, number>();
-  private limitNotified = false;
+  /** Timestamp of the most recent intervention of any kind (frequency analysis). */
+  private lastInterventionTime: number | undefined;
+  /** Consecutive back-to-back interventions; resets when a gap shows progress. */
+  private rapidStreak = 0;
+  /** Set once the guard pauses itself after repeated unhelpful corrections. */
+  private escalated = false;
 
   constructor(options: LoopGuardOptions = {}) {
     this.options = resolveOptions(options);
   }
 
-  /** Clear per-turn state (stream buffers, tool tracking, intervention budget). */
+  /** Clear per-turn state (stream buffers, tool tracking, escalation analysis). */
   resetTurn(): void {
     this.blocks.clear();
     this.toolWindow.length = 0;
     this.toolCalls.clear();
     this.callKeys.clear();
-    this.interventions = 0;
-    this.limitNotified = false;
+    this.lastInterventionTime = undefined;
+    this.rapidStreak = 0;
+    this.escalated = false;
   }
 
   /** Clear everything, including the semantic history (new session). */
@@ -435,16 +459,34 @@ export class LoopGuard {
   ): LoopGuardAction | undefined {
     const options = this.options;
     const now = Date.now();
+
+    // Per-kind cooldown: never spam the same detector.
     const last = this.lastInterventionAt.get(loop);
     if (last !== undefined && now - last < options.cooldownMs) return undefined;
 
-    if (this.interventions >= options.maxInterventionsPerTurn) {
-      if (this.limitNotified) return undefined;
-      this.limitNotified = true;
-      return { kind: "limit-reached", loop, detail };
+    // Once the guard has paused itself for this turn, stay silent.
+    if (this.escalated) return undefined;
+
+    // Frequency-based escalation (replaces the hard per-turn budget).
+    // Loops firing back-to-back (gap below the threshold) mean the correction
+    // is not helping; a larger gap means the agent made progress between loops,
+    // so the correction is working and the streak resets.
+    const gap =
+      this.lastInterventionTime === undefined
+        ? Number.POSITIVE_INFINITY
+        : now - this.lastInterventionTime;
+    this.rapidStreak = gap < options.escalationIntervalMs ? this.rapidStreak + 1 : 1;
+    this.lastInterventionTime = now;
+
+    if (this.rapidStreak >= options.escalationStreak) {
+      this.escalated = true;
+      return {
+        kind: "limit-reached",
+        loop,
+        detail: `${detail}; loops keep recurring right after corrections`
+      };
     }
 
-    this.interventions += 1;
     this.lastInterventionAt.set(loop, now);
     if (loop === "agentic") {
       return { kind: "steer-correction", loop, detail, message: message ?? detail };

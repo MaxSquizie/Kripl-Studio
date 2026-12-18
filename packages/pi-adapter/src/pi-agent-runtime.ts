@@ -302,7 +302,7 @@ export class PiAgentRuntime implements AgentRuntime {
     this.emit({
       type: "agent.notification",
       level: "error",
-      message: `Loop guard: ${action.detail}. Intervention limit reached for this turn.`
+      message: `Loop guard: ${action.detail}. Automatic interventions are paused for this turn.`
     });
   }
 

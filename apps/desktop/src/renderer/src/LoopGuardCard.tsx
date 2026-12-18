@@ -195,9 +195,13 @@ export const LoopGuardCard = memo(function LoopGuardCard({
         </button>
       </div>
 
-      {dirty && (
+      {dirty ? (
         <p className="settings-hint">
           Applied live to the running agent — your current task is not interrupted.
+        </p>
+      ) : (
+        <p className="settings-hint">
+          Change a setting above to enable Apply. Applied settings are saved and take effect live.
         </p>
       )}
     </div>

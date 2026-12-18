@@ -355,7 +355,9 @@
 }
 
 .settings-window .model-tuning-body,
-.settings-window .permissions-list {
+.settings-window .permissions-list,
+.settings-window .loop-guard-body,
+.settings-window .loop-guard-grid {
   max-height: none;
   overflow: visible;
   padding: 0;
@@ -405,6 +407,9 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
 }
 
 .settings-window .loop-guard-adv-head .temperature-value {
@@ -415,6 +420,11 @@
 .settings-window .loop-guard-grid input[type="range"] {
   width: 100%;
   margin: 0;
+  accent-color: var(--kripl-accent);
+}
+
+.settings-window .loop-guard-grid input[type="range"]:disabled {
+  opacity: 0.35;
 }
 
 .settings-window .loop-guard-enable .temperature-row {

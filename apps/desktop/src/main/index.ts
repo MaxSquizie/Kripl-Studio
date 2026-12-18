@@ -1,4 +1,4 @@
-import type { AgentEvent, AttachedFile, AgentInteractionResponse, AgentSessionInfo, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, AgentStatus, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, LocalModelCredentialStatus, LocalModelSelection, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
+import type { AgentEvent, AttachedFile, AgentInteractionResponse, AgentSessionInfo, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, AgentStatus, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, LocalModelCredentialStatus, LocalModelSelection, LoopGuardSettings, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
 import { JsonDesktopStateStore } from "@kripl/app-state";
 import { InspectableContextRuntime } from "@kripl/context-runtime";
 import { LocalOpenAIProvider } from "@kripl/local-openai-provider";
@@ -67,6 +67,7 @@ const IPC = {
   forgetRecentProject: "kripl:forget-recent-project",
   saveDesktopUi: "kripl:save-desktop-ui",
   saveRuntimeSettings: "kripl:save-runtime-settings",
+  applyLoopGuardSettings: "kripl:apply-loop-guard-settings",
   contextGetSnapshot: "kripl:context-get-snapshot",
   contextRetrieveMemory: "kripl:context-retrieve-memory",
   contextSnapshot: "kripl:context-snapshot",
@@ -594,6 +595,53 @@ function isDesktopUiState(value: unknown): value is DesktopUiState {
   return record.expandedDirectories.every((item) => typeof item === "string");
 }
 
+function parseLoopGuardSettings(value: unknown): LoopGuardSettings | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Loop guard settings must be an object.");
+  }
+  const record = value as Record<string, unknown>;
+
+  const int = (key: string, min: number): number | undefined => {
+    const raw = record[key];
+    if (raw === undefined) return undefined;
+    if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < min) {
+      throw new Error(`Invalid loop guard setting: ${key}.`);
+    }
+    return raw;
+  };
+
+  const enabled = record.enabled;
+  if (enabled !== undefined && typeof enabled !== "boolean") {
+    throw new Error("Invalid loop guard setting: enabled.");
+  }
+  const semanticThreshold = record.semanticThreshold;
+  if (semanticThreshold !== undefined &&
+      (typeof semanticThreshold !== "number" || !Number.isFinite(semanticThreshold) ||
+       semanticThreshold < 0 || semanticThreshold > 1)) {
+    throw new Error("Invalid loop guard setting: semanticThreshold.");
+  }
+
+  const textualRepeats = int("textualRepeats", 1);
+  const textualPeriodMax = int("textualPeriodMax", 1);
+  const textualNgramSize = int("textualNgramSize", 2);
+  const textualNgramRepeats = int("textualNgramRepeats", 1);
+  const semanticMinTokens = int("semanticMinTokens", 1);
+  const agenticRepeatThreshold = int("agenticRepeatThreshold", 1);
+
+  const settings: LoopGuardSettings = {
+    ...(typeof enabled === "boolean" ? { enabled } : {}),
+    ...(textualRepeats !== undefined ? { textualRepeats } : {}),
+    ...(textualPeriodMax !== undefined ? { textualPeriodMax } : {}),
+    ...(textualNgramSize !== undefined ? { textualNgramSize } : {}),
+    ...(textualNgramRepeats !== undefined ? { textualNgramRepeats } : {}),
+    ...(typeof semanticThreshold === "number" ? { semanticThreshold } : {}),
+    ...(semanticMinTokens !== undefined ? { semanticMinTokens } : {}),
+    ...(agenticRepeatThreshold !== undefined ? { agenticRepeatThreshold } : {})
+  };
+  return Object.keys(settings).length > 0 ? settings : undefined;
+}
+
 function parseDesktopRuntimeSettings(value: unknown): DesktopRuntimeSettings {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Runtime settings must be an object.");
@@ -635,13 +683,16 @@ function parseDesktopRuntimeSettings(value: unknown): DesktopRuntimeSettings {
       ? Math.round(tuning.temperature * 100) / 100
       : undefined;
 
+  const loopGuard = parseLoopGuardSettings(record.loopGuard);
+
   return {
     networkMode: record.networkMode,
     modelRouting: "local-only",
     permissions: parsePermissionPolicy(record.permissions),
     ...(systemPrompt !== undefined || temperature !== undefined
       ? { modelTuning: { ...(systemPrompt !== undefined ? { systemPrompt } : {}), ...(temperature !== undefined ? { temperature } : {}) } }
-      : {})
+      : {}),
+    ...(loopGuard !== undefined ? { loopGuard } : {})
   };
 }
 
@@ -1277,6 +1328,29 @@ function registerIpc(): void {
     }
   );
 
+  // Loop-guard tuning is applied live: it updates running agents in place and
+  // never disposes them, so the active task is not interrupted.
+  ipcMain.handle(
+    IPC.applyLoopGuardSettings,
+    async (_event, value: unknown): Promise<DesktopRuntimeSettings> => {
+      const loopGuard = parseLoopGuardSettings(value);
+      const store = requireDesktopStateStore();
+      const current = store.snapshot().runtime;
+      await store.setRuntimeSettings(
+        loopGuard !== undefined ? { ...current, loopGuard } : current
+      );
+
+      if (loopGuard !== undefined) {
+        if (activeAgent) activeAgent.setLoopGuardOptions(loopGuard);
+        for (const slot of backgroundAgents.values()) {
+          slot.agent.setLoopGuardOptions(loopGuard);
+        }
+      }
+
+      return store.snapshot().runtime;
+    }
+  );
+
   ipcMain.handle(IPC.workspaceList, async (_event, path: unknown): Promise<WorkspaceEntry[]> => {
     if (path !== undefined && typeof path !== "string") {
       throw new Error("Workspace directory path must be a string.");
@@ -1650,6 +1724,7 @@ function registerIpc(): void {
         ...(runtimeSettings.modelTuning?.systemPrompt
           ? { modelSystemPrompt: runtimeSettings.modelTuning.systemPrompt }
           : {}),
+        ...(runtimeSettings.loopGuard ? { loopGuard: runtimeSettings.loopGuard } : {}),
         networkMode: runtimeSettings.networkMode,
         permissionPolicy,
         toolBridge

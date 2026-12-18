@@ -1,6 +1,6 @@
 import { FactoryWorkspace } from "./FactoryWorkspace";
 import { ModeSwitch, type StudioMode } from "./ModeSwitch";
-import type { AgentEvent, AttachedFile, AgentInteractionRequest, AgentInteractionResponse, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, AgentStatus, ContextInspectorSnapshot, DesktopRuntimeSettings, DesktopUiState, LocalModelConnection, LocalModelServer, RecentProject, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceEntry, WorkspaceFilePreview, WorkspaceGitStatus } from "@kripl/core";
+import type { AgentEvent, AttachedFile, AgentInteractionRequest, AgentInteractionResponse, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, AgentStatus, ContextInspectorSnapshot, DesktopRuntimeSettings, DesktopUiState, LocalModelConnection, LocalModelServer, LoopGuardSettings, RecentProject, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceEntry, WorkspaceFilePreview, WorkspaceGitStatus } from "@kripl/core";
 import { cleanAssistantToolText } from "@kripl/core";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatTranscript } from "./ChatTranscript";
@@ -2513,6 +2513,10 @@ export function App() {
     const saved = await window.kripl.saveRuntimeSettings(next);
     setRuntimeSettings(saved);
   });
+  const applyLoopGuardSettingsAction = useLatestCallback(async (next: LoopGuardSettings) => {
+    const saved = await window.kripl.applyLoopGuardSettings(next);
+    setRuntimeSettings(saved);
+  });
   const sortedSessions = useMemo(() => [...sessions].sort((a, b) => b.modifiedAt - a.modifiedAt), [sessions]);
   const sessionRail = useMemo(() => (
         <aside className="session-rail">
@@ -3165,6 +3169,7 @@ export function App() {
           appInfo={appInfo}
           runtimeSettings={runtimeSettings}
           onApplyRuntimeSettings={applyRuntimeSettingsAction}
+          onApplyLoopGuardSettings={applyLoopGuardSettingsAction}
           onClose={hideSettingsAction}
         />
       )}

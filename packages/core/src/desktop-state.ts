@@ -29,9 +29,35 @@ export interface ModelTuning {
   temperature?: number;
 }
 
+/**
+ * User-tunable knobs for the model-independent loop guard.
+ *
+ * Every field is optional; absent fields fall back to the guard defaults.
+ * These are applied live to running agents without restarting them.
+ */
+export interface LoopGuardSettings {
+  /** Master switch. When false the guard never intervenes. */
+  enabled?: boolean;
+  /** Consecutive identical reasoning blocks considered a loop. */
+  textualRepeats?: number;
+  /** Maximum period length for consecutive-repetition detection. */
+  textualPeriodMax?: number;
+  /** N-gram size for repeated-n-gram detection. */
+  textualNgramSize?: number;
+  /** N-gram occurrences considered a loop. */
+  textualNgramRepeats?: number;
+  /** Jaccard similarity threshold (0-1) considered a semantic loop. */
+  semanticThreshold?: number;
+  /** Minimum tokens for a reasoning segment to be compared semantically. */
+  semanticMinTokens?: number;
+  /** Identical tool calls considered an agentic loop. */
+  agenticRepeatThreshold?: number;
+}
+
 export interface DesktopRuntimeSettings extends RuntimePolicy {
   permissions: PermissionPolicy;
   modelTuning?: ModelTuning;
+  loopGuard?: LoopGuardSettings;
 }
 
 export interface DesktopPersistenceState {

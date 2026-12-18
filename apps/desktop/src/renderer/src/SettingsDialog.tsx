@@ -5,6 +5,7 @@ import type {
   LocalModelConnection,
   LocalModelCredentialStatus,
   LocalModelServer,
+  LoopGuardSettings,
   ModelDescriptor,
   WorkspaceCommitResult,
   WorkspaceDescriptor,
@@ -15,6 +16,7 @@ import type { KeyboardEvent, PointerEvent } from "react";
 import { AgentPermissionsCard } from "./AgentPermissionsCard";
 import { ContextInspectorCard } from "./ContextInspectorCard";
 import { GitStatusCard } from "./GitStatusCard";
+import { LoopGuardCard } from "./LoopGuardCard";
 import { ModelTuningCard } from "./ModelTuningCard";
 
 export type SettingsModelProbe =
@@ -43,6 +45,7 @@ export interface SettingsDialogProps {
   appInfo: { name: string; version: string; platform: string } | null;
   runtimeSettings: DesktopRuntimeSettings | null;
   onApplyRuntimeSettings(settings: DesktopRuntimeSettings): Promise<void>;
+  onApplyLoopGuardSettings(loopGuard: LoopGuardSettings): Promise<void>;
   onClose(): void;
 }
 
@@ -344,6 +347,16 @@ export const SettingsDialog = memo(function SettingsDialog(props: SettingsDialog
               {props.runtimeSettings
                 ? <ModelTuningCard settings={props.runtimeSettings} onApply={props.onApplyRuntimeSettings} embedded />
                 : <p className="settings-empty">Loading model settings…</p>}
+            </section>
+
+            <section className="settings-section" aria-labelledby={`${id}-loop-guard-heading`}>
+              <h4 id={`${id}-loop-guard-heading`}>Loop guard</h4>
+              <p className="settings-description">
+                Stops the agent when it repeats itself instead of making progress. Tuning applies live.
+              </p>
+              {props.runtimeSettings
+                ? <LoopGuardCard settings={props.runtimeSettings} onApply={props.onApplyLoopGuardSettings} />
+                : <p className="settings-empty">Loading loop guard settings…</p>}
             </section>
           </div>
 

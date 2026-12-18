@@ -50,12 +50,21 @@ test("textual loop: periodic token repetition forces abort", () => {
 
 test("textual loop: repeated non-consecutive n-gram forces abort", () => {
   const guard = new LoopGuard();
-  const phrase = "the quick brown fox jumps over the lazy dog near the river bank today";
-  const fillers = ["zzz one two three", "yyy four five six", "xxx seven eight nine"];
+  // 16-token phrase (matches the default textualNgramSize) repeated 6 times
+  // (matches the default textualNgramRepeats), separated by distinct fillers so
+  // the repeats are non-consecutive.
+  const phrase = "the quick brown fox jumps over the lazy dog near the river bank today and tomorrow";
+  const fillers = [
+    "zzz one two three",
+    "yyy four five six",
+    "xxx seven eight nine",
+    "www ten eleven twelve",
+    "vvv thirteen fourteen fifteen"
+  ];
   let text = "";
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 6; i += 1) {
     text += `${phrase} `;
-    if (i < 3) text += `${fillers[i]} `;
+    if (i < 5) text += `${fillers[i]} `;
   }
   const action = guard.feed(delta("thinking", 0, text));
   assert.equal(action?.kind, "abort-reasoning");
@@ -94,14 +103,16 @@ test("semantic loop: paraphrased near-identical reasoning forces abort", () => {
   assert.equal(action.loop, "semantic");
 });
 
-test("semantic loop is detected across turns", () => {
+test("semantic history is per-turn: a regenerated paraphrase is not flagged", () => {
   const guard = new LoopGuard();
   guard.feed(completed("thinking", 0, SEMANTIC_FIRST));
+  // A new turn clears the semantic history on purpose: a regenerated answer
+  // legitimately re-reasons the same prompt, so it must not be compared
+  // against the previous turn's segments.
   guard.feed({ type: "agent.turn", phase: "started" });
   guard.feed({ type: "agent.turn", phase: "completed" });
   const action = guard.feed(completed("thinking", 0, SEMANTIC_PARAPHRASE));
-  assert.equal(action?.kind, "abort-reasoning");
-  assert.equal(action.loop, "semantic");
+  assert.equal(action, undefined);
 });
 
 test("no semantic loop on genuinely different reasoning", () => {

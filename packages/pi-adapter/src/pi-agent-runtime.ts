@@ -154,6 +154,14 @@ export class PiAgentRuntime implements AgentRuntime {
     }
   }
 
+  /**
+   * Apply new loop-guard options to a running agent without restarting it.
+   * No-op when the agent was constructed with the guard disabled.
+   */
+  setLoopGuardOptions(options: LoopGuardOptions): void {
+    this.loopGuard?.updateOptions(options);
+  }
+
   async send(input: AgentInput): Promise<void> {
     const text = input.text.trim();
     if (!text) return;

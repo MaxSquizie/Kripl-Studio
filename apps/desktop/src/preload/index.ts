@@ -1,5 +1,5 @@
 import type { FactoryDesktopApi, FactoryCreateRequest, FactoryDocument, FactoryDesktopCommand } from "@kripl/core";
-import type { AgentEvent, AgentStatus, AttachedFile, AgentInteractionResponse, AgentSessionInfo, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, LocalModelConnection, LocalModelCredentialStatus, LocalModelSelection, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
+import type { AgentEvent, AgentStatus, AttachedFile, AgentInteractionResponse, AgentSessionInfo, AgentSessionSearchHit, AgentSessionSnapshot, AgentSessionSummary, BrowserHistoryEntry, BrowserState, ContextInspectorSnapshot, DesktopBootstrapState, DesktopRuntimeSettings, DesktopUiState, LocalModelConnection, LocalModelCredentialStatus, LocalModelSelection, LoopGuardSettings, MemoryItem, RecentProject, TerminalEvent, TerminalSessionInfo, WorkspaceChange, WorkspaceCommitResult, WorkspaceDescriptor, WorkspaceDiff, WorkspaceEntry, WorkspaceFilePreview, WorkspaceFileSearchResult, WorkspaceGitStatus, WorkspaceTextSearchResult } from "@kripl/core";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 const IPC = {
@@ -29,6 +29,7 @@ const IPC = {
   forgetRecentProject: "kripl:forget-recent-project",
   saveDesktopUi: "kripl:save-desktop-ui",
   saveRuntimeSettings: "kripl:save-runtime-settings",
+  applyLoopGuardSettings: "kripl:apply-loop-guard-settings",
   contextGetSnapshot: "kripl:context-get-snapshot",
   contextRetrieveMemory: "kripl:context-retrieve-memory",
   contextSnapshot: "kripl:context-snapshot",
@@ -129,6 +130,9 @@ const api = {
 
   saveRuntimeSettings: (runtime: DesktopRuntimeSettings) =>
     ipcRenderer.invoke(IPC.saveRuntimeSettings, runtime) as Promise<DesktopRuntimeSettings>,
+
+  applyLoopGuardSettings: (loopGuard: LoopGuardSettings) =>
+    ipcRenderer.invoke(IPC.applyLoopGuardSettings, loopGuard) as Promise<DesktopRuntimeSettings>,
 
   getContextSnapshot: () =>
     ipcRenderer.invoke(IPC.contextGetSnapshot) as Promise<ContextInspectorSnapshot>,

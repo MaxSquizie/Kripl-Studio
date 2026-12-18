@@ -223,7 +223,9 @@ function countTrailingNgram(tokens: string[], n: number): number {
 }
 
 export class LoopGuard {
-  private readonly options: ResolvedOptions;
+  private options: ResolvedOptions;
+  /** Last user-supplied options, kept so live updates merge instead of reset. */
+  private rawOptions: LoopGuardOptions;
   private readonly blocks = new Map<string, StreamBlock>();
   /** Semantic history for the current turn only (cleared by resetTurn, see below). */
   private readonly semanticSegments: SemanticSegment[] = [];
@@ -241,7 +243,18 @@ export class LoopGuard {
   private escalated = false;
 
   constructor(options: LoopGuardOptions = {}) {
-    this.options = resolveOptions(options);
+    this.rawOptions = { ...options };
+    this.options = resolveOptions(this.rawOptions);
+  }
+
+  /**
+   * Merge new user-supplied options into the guard and re-resolve them.
+   * Applied live to a running guard; unspecified fields keep their current
+   * values, and fields explicitly set to undefined fall back to defaults.
+   */
+  updateOptions(partial: LoopGuardOptions): void {
+    this.rawOptions = { ...this.rawOptions, ...partial };
+    this.options = resolveOptions(this.rawOptions);
   }
 
   /**

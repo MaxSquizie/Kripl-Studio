@@ -2,6 +2,7 @@ import type {
   DesktopPersistenceState,
   DesktopRuntimeSettings,
   DesktopUiState,
+  LoopGuardSettings,
   ModelTuning,
   RecentProject,
   WorkspaceDescriptor
@@ -151,6 +152,45 @@ function normalizeModelTuning(value: unknown): ModelTuning | undefined {
   };
 }
 
+function normalizePositiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1
+    ? value
+    : undefined;
+}
+
+function normalizeLoopGuard(value: unknown): LoopGuardSettings | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+
+  const record = value as Record<string, unknown>;
+  const enabled = typeof record.enabled === "boolean" ? record.enabled : undefined;
+  const textualRepeats = normalizePositiveInt(record.textualRepeats);
+  const textualPeriodMax = normalizePositiveInt(record.textualPeriodMax);
+  const textualNgramSize = normalizePositiveInt(record.textualNgramSize);
+  const textualNgramRepeats = normalizePositiveInt(record.textualNgramRepeats);
+  const semanticMinTokens = normalizePositiveInt(record.semanticMinTokens);
+  const agenticRepeatThreshold = normalizePositiveInt(record.agenticRepeatThreshold);
+  const semanticThreshold =
+    typeof record.semanticThreshold === "number" &&
+    Number.isFinite(record.semanticThreshold) &&
+    record.semanticThreshold >= 0 &&
+    record.semanticThreshold <= 1
+      ? Math.round(record.semanticThreshold * 1000) / 1000
+      : undefined;
+
+  const settings: LoopGuardSettings = {
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(textualRepeats !== undefined ? { textualRepeats } : {}),
+    ...(textualPeriodMax !== undefined ? { textualPeriodMax } : {}),
+    ...(textualNgramSize !== undefined ? { textualNgramSize } : {}),
+    ...(textualNgramRepeats !== undefined ? { textualNgramRepeats } : {}),
+    ...(semanticThreshold !== undefined ? { semanticThreshold } : {}),
+    ...(semanticMinTokens !== undefined ? { semanticMinTokens } : {}),
+    ...(agenticRepeatThreshold !== undefined ? { agenticRepeatThreshold } : {})
+  };
+
+  return Object.keys(settings).length > 0 ? settings : undefined;
+}
+
 function normalizeRuntime(value: unknown): DesktopRuntimeSettings {
   const fallback = defaultState().runtime;
   if (!value || typeof value !== "object" || Array.isArray(value)) return fallback;
@@ -175,12 +215,14 @@ function normalizeRuntime(value: unknown): DesktopRuntimeSettings {
   }
 
   const modelTuning = normalizeModelTuning(record.modelTuning);
+  const loopGuard = normalizeLoopGuard(record.loopGuard);
 
   return {
     networkMode,
     modelRouting,
     permissions,
-    ...(modelTuning ? { modelTuning } : {})
+    ...(modelTuning ? { modelTuning } : {}),
+    ...(loopGuard ? { loopGuard } : {})
   };
 }
 

@@ -39,14 +39,14 @@ export interface LoopGuardOptions {
   textualPeriodMax?: number;
   /** Consecutive pattern repetitions considered a loop. Default: 3. */
   textualRepeats?: number;
-  /** N-gram size for repeated-n-gram detection. Default: 10. */
+  /** N-gram size for repeated-n-gram detection. Default: 16. */
   textualNgramSize?: number;
-  /** N-gram occurrences considered a loop. Default: 4. */
+  /** N-gram occurrences considered a loop. Default: 6. */
   textualNgramRepeats?: number;
 
   /** Word-shingle size for semantic similarity. Default: 3. */
   semanticShingleSize?: number;
-  /** Jaccard similarity threshold considered a semantic loop. Default: 0.6. */
+  /** Jaccard similarity threshold considered a semantic loop. Default: 0.7. */
   semanticThreshold?: number;
   /** Minimum tokens for a reasoning segment to be compared. Default: 40. */
   semanticMinTokens?: number;
@@ -113,10 +113,10 @@ function resolveOptions(options: LoopGuardOptions): ResolvedOptions {
     textualCheckInterval: options.textualCheckInterval ?? 24,
     textualPeriodMax: options.textualPeriodMax ?? 64,
     textualRepeats: options.textualRepeats ?? 3,
-    textualNgramSize: options.textualNgramSize ?? 10,
-    textualNgramRepeats: options.textualNgramRepeats ?? 4,
+    textualNgramSize: options.textualNgramSize ?? 16,
+    textualNgramRepeats: options.textualNgramRepeats ?? 6,
     semanticShingleSize: options.semanticShingleSize ?? 3,
-    semanticThreshold: options.semanticThreshold ?? 0.6,
+    semanticThreshold: options.semanticThreshold ?? 0.7,
     semanticMinTokens: options.semanticMinTokens ?? 40,
     semanticWindowTokens: options.semanticWindowTokens ?? 120,
     semanticHistory: options.semanticHistory ?? 24,
@@ -225,7 +225,7 @@ function countTrailingNgram(tokens: string[], n: number): number {
 export class LoopGuard {
   private readonly options: ResolvedOptions;
   private readonly blocks = new Map<string, StreamBlock>();
-  /** Semantic history spans turns on purpose: re-reasoning the same thing turn after turn is a loop. */
+  /** Semantic history for the current turn only (cleared by resetTurn, see below). */
   private readonly semanticSegments: SemanticSegment[] = [];
   private readonly toolWindow: string[] = [];
   private readonly toolCalls = new Map<string, ToolCallState>();
@@ -244,9 +244,15 @@ export class LoopGuard {
     this.options = resolveOptions(options);
   }
 
-  /** Clear per-turn state (stream buffers, tool tracking, escalation analysis). */
+  /**
+   * Clear per-turn state (stream buffers, tool tracking, escalation analysis)
+   * and the semantic history. The semantic history is per-turn on purpose: a
+   * regenerated answer legitimately re-reasons the same prompt, so comparing it
+   * against the previous turn's reasoning would wrongly abort it.
+   */
   resetTurn(): void {
     this.blocks.clear();
+    this.semanticSegments.length = 0;
     this.toolWindow.length = 0;
     this.toolCalls.clear();
     this.callKeys.clear();

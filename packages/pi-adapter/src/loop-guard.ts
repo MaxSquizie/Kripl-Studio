@@ -15,12 +15,12 @@ import type { AgentEvent } from "@kripl/core";
  * - agentic:   repeated tool calls without task-state change (identical arguments
  *              and identical results) -> agent plan correction (steer message).
  *
- * Intervention policy: there is no hard per-turn budget. Instead the guard
- * watches the frequency of loop occurrences. Loops firing back-to-back (right
- * after a correction) mean the correction is not helping, so the guard pauses
- * itself; loops spaced out mean the agent made progress between loops, so the
- * correction is working and interventions keep flowing. See escalationStreak
- * and escalationIntervalMs.
+ * Intervention policy: there is no hard per-turn budget and no wall-clock
+ * timing. The guard watches the work done between loop occurrences. Loops
+ * firing with little or no work in between mean the correction is not helping,
+ * so the guard pauses itself; loops separated by substantial work (distinct
+ * tool calls, non-repetitive reasoning) mean the agent is making progress, so
+ * interventions keep flowing. See escalationStreak and workProgressThreshold.
  */
 
 export type LoopKind = "textual" | "semantic" | "agentic";
@@ -61,17 +61,20 @@ export interface LoopGuardOptions {
   agenticWindow?: number;
 
   /**
-   * Consecutive back-to-back interventions before the guard pauses itself.
-   * Loops firing right after a correction mean the correction is not helping.
+   * Consecutive interventions without meaningful progress before the guard
+   * pauses itself. "Progress" is measured by work done between interventions,
+   * not by wall-clock time (a fast model can loop several times in seconds
+   * while still producing a lot of work in between).
    * Default: 3.
    */
   escalationStreak?: number;
   /**
-   * Maximum gap (ms) between two interventions that still counts as
-   * "back-to-back". A larger gap means the agent made progress between loops,
-   * so the correction is working and the streak resets. Default: 60000.
+   * Work units (distinct tool calls + non-repetitive reasoning blocks) that
+   * must occur between two interventions for the streak to reset. Reaching
+   * this means the correction is working (or the agent is exploring), so the
+   * guard keeps intervening. Default: 3.
    */
-  escalationIntervalMs?: number;
+  workProgressThreshold?: number;
   /** Minimum delay between two interventions of the same kind, ms. Default: 5000. */
   cooldownMs?: number;
 }
@@ -98,7 +101,7 @@ interface ResolvedOptions {
   agenticRepeatThreshold: number;
   agenticWindow: number;
   escalationStreak: number;
-  escalationIntervalMs: number;
+  workProgressThreshold: number;
   cooldownMs: number;
 }
 
@@ -120,7 +123,7 @@ function resolveOptions(options: LoopGuardOptions): ResolvedOptions {
     agenticRepeatThreshold: options.agenticRepeatThreshold ?? 3,
     agenticWindow: options.agenticWindow ?? 12,
     escalationStreak: options.escalationStreak ?? 3,
-    escalationIntervalMs: options.escalationIntervalMs ?? 60_000,
+    workProgressThreshold: options.workProgressThreshold ?? 3,
     cooldownMs: options.cooldownMs ?? 5000
   };
 }
@@ -228,9 +231,11 @@ export class LoopGuard {
   private readonly toolCalls = new Map<string, ToolCallState>();
   private readonly callKeys = new Map<string, string>();
   private readonly lastInterventionAt = new Map<LoopKind, number>();
-  /** Timestamp of the most recent intervention of any kind (frequency analysis). */
-  private lastInterventionTime: number | undefined;
-  /** Consecutive back-to-back interventions; resets when a gap shows progress. */
+  /** Distinct tool-call keys observed since the last intervention. */
+  private readonly workKeys = new Set<string>();
+  /** Work units (distinct tool calls + non-repetitive reasoning blocks) since the last intervention. */
+  private workCount = 0;
+  /** Consecutive interventions without meaningful progress; resets when work shows progress. */
   private rapidStreak = 0;
   /** Set once the guard pauses itself after repeated unhelpful corrections. */
   private escalated = false;
@@ -245,7 +250,8 @@ export class LoopGuard {
     this.toolWindow.length = 0;
     this.toolCalls.clear();
     this.callKeys.clear();
-    this.lastInterventionTime = undefined;
+    this.workKeys.clear();
+    this.workCount = 0;
     this.rapidStreak = 0;
     this.escalated = false;
   }
@@ -319,7 +325,13 @@ export class LoopGuard {
 
     const textual = this.checkTextual(block.tokens);
     if (textual) return textual;
-    return this.checkSemantic(block.tokens);
+    const semantic = this.checkSemantic(block.tokens);
+    if (semantic) return semantic;
+
+    // The block finished without tripping a loop detector: the agent produced
+    // non-repetitive reasoning, which counts as work toward the next streak.
+    this.workCount += 1;
+    return undefined;
   }
 
   private checkTextual(tokens: string[]): LoopGuardAction | undefined {
@@ -387,6 +399,13 @@ export class LoopGuard {
     if (event.phase === "started") {
       const key = `${event.name}\u0000${digest(event.payload)}`;
       this.callKeys.set(event.callId, key);
+
+      // A tool call with a key not seen since the last intervention is the
+      // agent trying something different: count it as work.
+      if (!this.workKeys.has(key)) {
+        this.workKeys.add(key);
+        this.workCount += 1;
+      }
 
       let state = this.toolCalls.get(key);
       if (!state) {
@@ -467,26 +486,26 @@ export class LoopGuard {
     // Once the guard has paused itself for this turn, stay silent.
     if (this.escalated) return undefined;
 
-    // Frequency-based escalation (replaces the hard per-turn budget).
-    // Loops firing back-to-back (gap below the threshold) mean the correction
-    // is not helping; a larger gap means the agent made progress between loops,
-    // so the correction is working and the streak resets.
-    const gap =
-      this.lastInterventionTime === undefined
-        ? Number.POSITIVE_INFINITY
-        : now - this.lastInterventionTime;
-    this.rapidStreak = gap < options.escalationIntervalMs ? this.rapidStreak + 1 : 1;
-    this.lastInterventionTime = now;
+    // Work-based escalation (replaces both the hard budget and wall-clock
+    // timing). Work done between two interventions — distinct tool calls and
+    // non-repetitive reasoning blocks — means the correction is working (or
+    // the agent is exploring), so the streak resets. Little or no work means
+    // the agent is genuinely stuck, so the streak grows.
+    this.rapidStreak =
+      this.workCount >= options.workProgressThreshold ? 1 : this.rapidStreak + 1;
 
     if (this.rapidStreak >= options.escalationStreak) {
       this.escalated = true;
       return {
         kind: "limit-reached",
         loop,
-        detail: `${detail}; loops keep recurring right after corrections`
+        detail: `${detail}; loops keep recurring without meaningful progress`
       };
     }
 
+    // Start a fresh work window for the next interval.
+    this.workKeys.clear();
+    this.workCount = 0;
     this.lastInterventionAt.set(loop, now);
     if (loop === "agentic") {
       return { kind: "steer-correction", loop, detail, message: message ?? detail };

@@ -20,6 +20,21 @@ const completed = (channel, contentIndex, content) => ({
   content
 });
 
+// Feeds `n` distinct tool calls, each a new work unit for the guard.
+let workSeq = 0;
+const addWork = (guard, n) => {
+  for (let i = 0; i < n; i += 1) {
+    workSeq += 1;
+    guard.feed({
+      type: "agent.tool",
+      phase: "started",
+      callId: `work-${String(workSeq)}`,
+      name: "read",
+      payload: { path: `work-file-${String(workSeq)}.txt` }
+    });
+  }
+};
+
 // --- textual ---------------------------------------------------------------
 
 test("textual loop: periodic token repetition forces abort", () => {
@@ -174,47 +189,64 @@ test("agentic counter resets on turn start", () => {
 
 // --- enforcement policy ----------------------------------------------------
 
-test("back-to-back loops escalate after the streak and then stay silent", () => {
-  const guard = new LoopGuard({ escalationStreak: 2, escalationIntervalMs: 100_000, cooldownMs: 0 });
+test("loops without work escalate after the streak and then stay silent", () => {
+  const guard = new LoopGuard({ escalationStreak: 2, workProgressThreshold: 3, cooldownMs: 0 });
   const unit = "alpha beta gamma delta epsilon";
 
   let first;
   for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
   assert.equal(first?.kind, "abort-reasoning");
 
+  // No work between the two loops: the streak grows and the guard escalates.
   let second;
   for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
   assert.equal(second?.kind, "limit-reached");
-  assert.match(second.detail, /loops keep recurring right after corrections/);
+  assert.match(second.detail, /loops keep recurring without meaningful progress/);
 
   let third;
   for (let i = 0; i < 6; i += 1) third = guard.feed(delta("thinking", 2, `${unit} `)) ?? third;
   assert.equal(third, undefined);
 });
 
-test("spaced-out loops reset the escalation streak and keep correcting", async () => {
-  const guard = new LoopGuard({ escalationStreak: 2, escalationIntervalMs: 5, cooldownMs: 0 });
+test("loops with tool work in between reset the streak and keep correcting", () => {
+  const guard = new LoopGuard({ escalationStreak: 2, workProgressThreshold: 2, cooldownMs: 0 });
   const unit = "alpha beta gamma delta epsilon";
 
   let first;
   for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
   assert.equal(first?.kind, "abort-reasoning");
 
-  // Simulate the agent making progress between loops: the gap exceeds the
-  // escalation interval, so the streak resets and the next loop is corrected.
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  // The agent does real work between loops, so the streak resets.
+  addWork(guard, 2);
   let second;
   for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
   assert.equal(second?.kind, "abort-reasoning");
 
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  addWork(guard, 2);
   let third;
   for (let i = 0; i < 6; i += 1) third = guard.feed(delta("thinking", 2, `${unit} `)) ?? third;
   assert.equal(third?.kind, "abort-reasoning");
 });
 
+test("non-repetitive reasoning blocks count as work", () => {
+  const guard = new LoopGuard({ escalationStreak: 2, workProgressThreshold: 2, cooldownMs: 0 });
+  const unit = "alpha beta gamma delta epsilon";
+
+  let first;
+  for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
+  assert.equal(first?.kind, "abort-reasoning");
+
+  // Two distinct reasoning blocks complete without tripping a detector: work.
+  guard.feed(completed("thinking", 5, "I inspected the database schema and found the users table is missing an index on the email column."));
+  guard.feed(completed("thinking", 6, "Next I will review the authentication middleware to understand how tokens are validated on each request."));
+
+  let second;
+  for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
+  assert.equal(second?.kind, "abort-reasoning");
+});
+
 test("escalation state resets on a new turn", () => {
-  const guard = new LoopGuard({ escalationStreak: 2, escalationIntervalMs: 100_000, cooldownMs: 0 });
+  const guard = new LoopGuard({ escalationStreak: 2, workProgressThreshold: 3, cooldownMs: 0 });
   const unit = "alpha beta gamma delta epsilon";
 
   let first;

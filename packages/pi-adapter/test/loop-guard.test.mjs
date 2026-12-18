@@ -1,0 +1,303 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { LoopGuard } from "../dist/loop-guard.js";
+import { PiAgentRuntime } from "../dist/pi-agent-runtime.js";
+import { PiRpcProcess } from "../dist/rpc-process.js";
+
+const delta = (channel, contentIndex, text) => ({
+  type: "agent.stream",
+  channel,
+  phase: "delta",
+  contentIndex,
+  delta: text
+});
+const completed = (channel, contentIndex, content) => ({
+  type: "agent.stream",
+  channel,
+  phase: "completed",
+  contentIndex,
+  content
+});
+
+// --- textual ---------------------------------------------------------------
+
+test("textual loop: periodic token repetition forces abort", () => {
+  const guard = new LoopGuard();
+  const unit = "alpha beta gamma delta epsilon";
+  let action;
+  for (let i = 0; i < 6; i += 1) {
+    action = guard.feed(delta("thinking", 0, `${unit} `)) ?? action;
+  }
+  assert.equal(action?.kind, "abort-reasoning");
+  assert.equal(action.loop, "textual");
+});
+
+test("textual loop: repeated non-consecutive n-gram forces abort", () => {
+  const guard = new LoopGuard();
+  const phrase = "the quick brown fox jumps over the lazy dog near the river bank today";
+  const fillers = ["zzz one two three", "yyy four five six", "xxx seven eight nine"];
+  let text = "";
+  for (let i = 0; i < 4; i += 1) {
+    text += `${phrase} `;
+    if (i < 3) text += `${fillers[i]} `;
+  }
+  const action = guard.feed(delta("thinking", 0, text));
+  assert.equal(action?.kind, "abort-reasoning");
+  assert.equal(action.loop, "textual");
+});
+
+test("no textual loop on diverse reasoning", () => {
+  const guard = new LoopGuard();
+  const sentences = [
+    "First I will inspect the repository layout to understand the module boundaries.",
+    "Then I should read the configuration schema and compare it with the runtime defaults.",
+    "After that I can plan a minimal patch and identify the tests that cover it.",
+    "Finally I will run the test suite and review the diff before reporting back."
+  ];
+  let action;
+  for (const sentence of sentences) {
+    action = guard.feed(delta("thinking", 0, `${sentence} `)) ?? action;
+  }
+  assert.equal(action, undefined);
+});
+
+// --- semantic --------------------------------------------------------------
+
+const SEMANTIC_FIRST =
+  "I need to carefully examine the configuration file to understand how the settings are loaded at startup and then I should verify the database connection before making any changes to the application code because a broken connection would invalidate every test result.";
+const SEMANTIC_PARAPHRASE =
+  "I need to carefully inspect the configuration file to understand how the settings are loaded at startup and then I will verify the database connection before making any changes to the application code because a broken connection would invalidate every test result.";
+const SEMANTIC_DIFFERENT =
+  "The deployment pipeline failed during the packaging stage so I will investigate the build logs and check whether the dependency resolution step produced any warnings about incompatible package versions in the lockfile.";
+
+test("semantic loop: paraphrased near-identical reasoning forces abort", () => {
+  const guard = new LoopGuard();
+  assert.equal(guard.feed(completed("thinking", 0, SEMANTIC_FIRST)), undefined);
+  const action = guard.feed(completed("thinking", 1, SEMANTIC_PARAPHRASE));
+  assert.equal(action?.kind, "abort-reasoning");
+  assert.equal(action.loop, "semantic");
+});
+
+test("semantic loop is detected across turns", () => {
+  const guard = new LoopGuard();
+  guard.feed(completed("thinking", 0, SEMANTIC_FIRST));
+  guard.feed({ type: "agent.turn", phase: "started" });
+  guard.feed({ type: "agent.turn", phase: "completed" });
+  const action = guard.feed(completed("thinking", 0, SEMANTIC_PARAPHRASE));
+  assert.equal(action?.kind, "abort-reasoning");
+  assert.equal(action.loop, "semantic");
+});
+
+test("no semantic loop on genuinely different reasoning", () => {
+  const guard = new LoopGuard();
+  guard.feed(completed("thinking", 0, SEMANTIC_FIRST));
+  const action = guard.feed(completed("thinking", 1, SEMANTIC_DIFFERENT));
+  assert.equal(action, undefined);
+});
+
+// --- agentic ---------------------------------------------------------------
+
+const toolStarted = (callId, name, payload) => ({
+  type: "agent.tool",
+  phase: "started",
+  callId,
+  name,
+  payload
+});
+const toolCompleted = (callId, name, payload) => ({
+  type: "agent.tool",
+  phase: "completed",
+  callId,
+  name,
+  payload
+});
+
+test("agentic loop: identical tool calls without state change trigger plan correction", () => {
+  const guard = new LoopGuard();
+  let action;
+  for (let i = 0; i < 3; i += 1) {
+    action = guard.feed(toolStarted(`c${i}`, "read", { path: "src/app.ts" })) ?? action;
+    action = guard.feed(toolCompleted(`c${i}`, "read", { content: "same content" })) ?? action;
+  }
+  assert.equal(action?.kind, "steer-correction");
+  assert.equal(action.loop, "agentic");
+  assert.match(action.message, /read/);
+});
+
+test("agentic loop: repeated identical failures trigger plan correction", () => {
+  const guard = new LoopGuard();
+  let action;
+  for (let i = 0; i < 3; i += 1) {
+    action = guard.feed(toolStarted(`c${i}`, "web_open", { url: "https://example.com/doc" })) ?? action;
+    action = guard.feed({
+      type: "agent.tool",
+      phase: "failed",
+      callId: `c${i}`,
+      name: "web_open",
+      payload: { error: "timeout" }
+    }) ?? action;
+  }
+  assert.equal(action?.kind, "steer-correction");
+});
+
+test("agentic: identical calls with changing results are progress, not a loop", () => {
+  const guard = new LoopGuard();
+  let action;
+  for (let i = 0; i < 4; i += 1) {
+    action = guard.feed(toolStarted(`c${i}`, "bash", { command: "npm test" })) ?? action;
+    action = guard.feed(toolCompleted(`c${i}`, "bash", { output: `run ${i}` })) ?? action;
+  }
+  assert.equal(action, undefined);
+});
+
+test("agentic: different arguments are different calls", () => {
+  const guard = new LoopGuard();
+  let action;
+  for (let i = 0; i < 4; i += 1) {
+    action = guard.feed(toolStarted(`c${i}`, "read", { path: `file${i}.txt` })) ?? action;
+    action = guard.feed(toolCompleted(`c${i}`, "read", { content: `content ${i}` })) ?? action;
+  }
+  assert.equal(action, undefined);
+});
+
+test("agentic counter resets on turn start", () => {
+  const guard = new LoopGuard();
+  for (let i = 0; i < 2; i += 1) {
+    guard.feed(toolStarted(`c${i}`, "read", { path: "x.txt" }));
+    guard.feed(toolCompleted(`c${i}`, "read", { content: "same" }));
+  }
+  guard.feed({ type: "agent.turn", phase: "started" });
+  const action = guard.feed(toolStarted("c9", "read", { path: "x.txt" }));
+  assert.equal(action, undefined);
+});
+
+// --- enforcement policy ----------------------------------------------------
+
+test("intervention limit is reported once per turn", () => {
+  const guard = new LoopGuard({ maxInterventionsPerTurn: 1, cooldownMs: 0 });
+  const unit = "alpha beta gamma delta epsilon";
+
+  let first;
+  for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
+  assert.equal(first?.kind, "abort-reasoning");
+
+  let second;
+  for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
+  assert.equal(second?.kind, "limit-reached");
+
+  let third;
+  for (let i = 0; i < 6; i += 1) third = guard.feed(delta("thinking", 2, `${unit} `)) ?? third;
+  assert.equal(third, undefined);
+});
+
+test("cooldown suppresses rapid repeat interventions of the same kind", () => {
+  const guard = new LoopGuard({ cooldownMs: 60_000 });
+  const unit = "alpha beta gamma delta epsilon";
+
+  let first;
+  for (let i = 0; i < 6; i += 1) first = guard.feed(delta("thinking", 0, `${unit} `)) ?? first;
+  assert.equal(first?.kind, "abort-reasoning");
+
+  let second;
+  for (let i = 0; i < 6; i += 1) second = guard.feed(delta("thinking", 1, `${unit} `)) ?? second;
+  assert.equal(second, undefined);
+});
+
+test("guard can be disabled", () => {
+  const guard = new LoopGuard({ enabled: false });
+  const unit = "alpha beta gamma delta epsilon";
+  let action;
+  for (let i = 0; i < 6; i += 1) action = guard.feed(delta("thinking", 0, `${unit} `)) ?? action;
+  assert.equal(action, undefined);
+});
+
+// --- runtime integration ---------------------------------------------------
+
+function runtimeOptions(overrides = {}) {
+  return {
+    agentDir: "C:/Kripl/pi-agent",
+    localModel: { baseUrl: "http://127.0.0.1:1234/v1", modelId: "test-local" },
+    ...overrides
+  };
+}
+
+test("runtime aborts reasoning when the textual loop guard fires", async (t) => {
+  const commands = [];
+  t.mock.method(PiRpcProcess.prototype, "send", async (command) => {
+    commands.push(command);
+    return { success: true };
+  });
+
+  const agent = new PiAgentRuntime(runtimeOptions());
+  const notifications = [];
+  agent.subscribe((event) => {
+    if (event.type === "agent.notification") notifications.push(event);
+  });
+
+  const unit = "alpha beta gamma delta epsilon";
+  for (let i = 0; i < 6; i += 1) {
+    agent["handlePiEvent"]({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: `${unit} ` }
+    });
+  }
+
+  assert.ok(commands.some((command) => command.type === "abort"));
+  assert.ok(notifications.some((notification) => /loop guard/i.test(notification.message)));
+});
+
+test("runtime steers a plan correction when the agentic loop guard fires", async (t) => {
+  const commands = [];
+  t.mock.method(PiRpcProcess.prototype, "send", async (command) => {
+    commands.push(command);
+    return { success: true };
+  });
+
+  const agent = new PiAgentRuntime(runtimeOptions());
+  const notifications = [];
+  agent.subscribe((event) => {
+    if (event.type === "agent.notification") notifications.push(event);
+  });
+
+  for (let i = 0; i < 3; i += 1) {
+    agent["handlePiEvent"]({
+      type: "tool_execution_start",
+      toolCallId: `c${i}`,
+      toolName: "read",
+      args: { path: "src/app.ts" }
+    });
+    agent["handlePiEvent"]({
+      type: "tool_execution_end",
+      toolCallId: `c${i}`,
+      toolName: "read",
+      result: { content: "same content" },
+      isError: false
+    });
+  }
+
+  const steer = commands.find((command) => command.type === "steer");
+  assert.ok(steer, "expected a steer command");
+  assert.match(steer.message, /read/);
+  assert.ok(notifications.some((notification) => /loop guard/i.test(notification.message)));
+});
+
+test("runtime does not intervene when the loop guard is disabled", async (t) => {
+  const commands = [];
+  t.mock.method(PiRpcProcess.prototype, "send", async (command) => {
+    commands.push(command);
+    return { success: true };
+  });
+
+  const agent = new PiAgentRuntime(runtimeOptions({ loopGuard: false }));
+  const unit = "alpha beta gamma delta epsilon";
+  for (let i = 0; i < 6; i += 1) {
+    agent["handlePiEvent"]({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: `${unit} ` }
+    });
+  }
+
+  assert.ok(!commands.some((command) => command.type === "abort"));
+  assert.ok(!commands.some((command) => command.type === "steer"));
+});

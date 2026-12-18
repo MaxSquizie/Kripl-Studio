@@ -26,6 +26,7 @@ import { writePiLocalCompatibility } from "./pi-local-compat.js";
 import { writePiPermissionGate } from "./pi-permission-gate.js";
 import { writePiTextToolBridge } from "./pi-text-tools.js";
 import { writePiWebTools } from "./pi-web-tools.js";
+import { LoopGuard, type LoopGuardOptions } from "./loop-guard.js";
 import { PiRpcProcess } from "./rpc-process.js";
 import { normalizePiSessionMessages } from "./pi-session-normalizer.js";
 
@@ -41,6 +42,8 @@ export interface PiAgentRuntimeOptions {
   permissionPolicy?: PermissionPolicy;
   toolBridge?: ToolBridgeConnection;
   factoryAccess?: PiFactoryAccess;
+  /** Loop protection for reasoning and tool calls. Pass false to disable. */
+  loopGuard?: LoopGuardOptions | false;
 }
 
 function responseError(response: JsonRecord): string | undefined {
@@ -74,8 +77,11 @@ export class PiAgentRuntime implements AgentRuntime {
   private readonly listeners = new Set<AgentEventListener>();
   private unsubscribeRpc: Unsubscribe | undefined;
   private factoryDisposed = false;
+  private readonly loopGuard: LoopGuard | undefined;
 
-  constructor(private readonly options: PiAgentRuntimeOptions) {}
+  constructor(private readonly options: PiAgentRuntimeOptions) {
+    this.loopGuard = options.loopGuard === false ? undefined : new LoopGuard(options.loopGuard ?? {});
+  }
 
   async start(options: AgentStartOptions): Promise<void> {
     if (this.factoryDisposed || (this.options.factoryAccess && options.sessionPath)) throw new Error("Factory requires a fresh runtime.");
@@ -101,21 +107,8 @@ export class PiAgentRuntime implements AgentRuntime {
       ]);
       if (this.factoryDisposed) throw new Error("Factory runtime was disposed during startup.");
 
-      this.unsubscribeRpc = this.rpc.subscribe((event) => {
-        this.emit({ type: "agent.raw", source: "pi", payload: event });
-        if (factoryAccess && event.type === "message_end" && event.message && typeof event.message === "object") {
-          const message = event.message as JsonRecord;
-          if (message.role === "assistant") {
-            if (!message.usage) this.emit({ type: "agent.usage" });
-            if (message.stopReason === "error" || message.stopReason === "aborted") {
-              this.emit({ type: "agent.status", status: "error", message: "Factory model turn did not complete." });
-            }
-          }
-        }
-        for (const normalized of normalizePiEvent(event)) {
-          this.emit(normalized);
-        }
-      });
+      this.loopGuard?.reset();
+      this.unsubscribeRpc = this.rpc.subscribe((event) => this.handlePiEvent(event));
 
       const rpcOptions = {
         agentDir: this.options.agentDir,
@@ -164,6 +157,7 @@ export class PiAgentRuntime implements AgentRuntime {
   async send(input: AgentInput): Promise<void> {
     const text = input.text.trim();
     if (!text) return;
+    this.loopGuard?.resetTurn();
 
     try {
       const response = await this.rpc.send({ type: "prompt", message: text });
@@ -248,10 +242,68 @@ export class PiAgentRuntime implements AgentRuntime {
 
   async dispose(): Promise<void> {
     if (this.options.factoryAccess) this.factoryDisposed = true;
+    this.loopGuard?.reset();
     this.unsubscribeRpc?.();
     this.unsubscribeRpc = undefined;
     await this.rpc.dispose();
     this.emit({ type: "agent.status", status: "stopped" });
+  }
+
+  private handlePiEvent(event: JsonRecord): void {
+    this.emit({ type: "agent.raw", source: "pi", payload: event });
+    if (this.options.factoryAccess && event.type === "message_end" && event.message && typeof event.message === "object") {
+      const message = event.message as JsonRecord;
+      if (message.role === "assistant") {
+        if (!message.usage) this.emit({ type: "agent.usage" });
+        if (message.stopReason === "error" || message.stopReason === "aborted") {
+          this.emit({ type: "agent.status", status: "error", message: "Factory model turn did not complete." });
+        }
+      }
+    }
+    for (const normalized of normalizePiEvent(event)) {
+      this.emit(normalized);
+      this.applyLoopGuard(normalized);
+    }
+  }
+
+  private applyLoopGuard(event: AgentEvent): void {
+    const guard = this.loopGuard;
+    if (!guard) return;
+
+    let action;
+    try {
+      action = guard.feed(event);
+    } catch {
+      // The guard must never take the agent stream down.
+      return;
+    }
+    if (!action) return;
+
+    if (action.kind === "abort-reasoning") {
+      this.emit({
+        type: "agent.notification",
+        level: "warning",
+        message: `Loop guard: ${action.detail}. Reasoning was stopped.`
+      });
+      void this.rpc.send({ type: "abort" }).catch(() => {});
+      return;
+    }
+
+    if (action.kind === "steer-correction") {
+      this.emit({
+        type: "agent.notification",
+        level: "warning",
+        message: `Loop guard: ${action.detail}. The agent plan was corrected.`
+      });
+      void this.rpc.send({ type: "steer", message: action.message }).catch(() => {});
+      return;
+    }
+
+    this.emit({
+      type: "agent.notification",
+      level: "error",
+      message: `Loop guard: ${action.detail}. Intervention limit reached for this turn.`
+    });
   }
 
   private emit(event: AgentEvent): void {

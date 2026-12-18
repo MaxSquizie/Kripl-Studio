@@ -3,6 +3,7 @@ export * from "./pi-session-normalizer.js";
 export * from "./pi-browser-tools.js";
 export * from "./pi-agent-runtime.js";
 export * from "./pi-event-normalizer.js";
+export * from "./loop-guard.js";
 export * from "./pi-local-config.js";
 export * from "./pi-local-compat.js";
 export * from "./pi-model-tuning.js";

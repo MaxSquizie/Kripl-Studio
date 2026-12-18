@@ -909,7 +909,12 @@ export function App() {
       }
 
       if (event.type === "agent.notification") {
-        if (event.level === "error" || event.level === "warning") {
+        // Loop guard interventions are recoverable (the agent is redirected and
+        // keeps going), so surface them as a transient toast instead of the
+        // persistent red error banner.
+        if (event.message.startsWith("Loop guard:")) {
+          pushToast("info", event.message);
+        } else if (event.level === "error" || event.level === "warning") {
           setAgentError(event.message);
         }
         return;
